@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+.cocoindex_code/*
+!.cocoindex_code/settings.yml
+data/
+backups/
+*.dump
+*.test
+backend/knowledge
+.DS_Store

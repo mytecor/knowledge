@@ -1,0 +1,106 @@
+-- name: ClaimBatchCandidateJobs :many
+WITH candidates AS (
+    SELECT ej.id
+    FROM extraction_jobs ej
+    WHERE ej.status = 'pending'
+      AND ej.next_run_at <= now()
+      AND ej.attempts < ej.max_attempts
+      AND ej.job_kind = 'extract_facts'
+      AND ej.profile_name = $1
+      AND ej.profile_version = $2
+    ORDER BY ej.next_run_at ASC, ej.id ASC
+    FOR UPDATE SKIP LOCKED
+    LIMIT $3
+)
+UPDATE extraction_jobs j
+SET status = 'batched',
+    attempts = j.attempts + 1,
+    batch_id = $4,
+    locked_until = NULL,
+    updated_at = now()
+FROM candidates
+WHERE j.id = candidates.id
+RETURNING j.id, j.job_kind, j.content_hash, j.document_id, j.revision_id,
+          j.profile_name, j.profile_version, j.attempts, j.max_attempts;
+
+-- name: CreateExtractionBatch :one
+INSERT INTO extraction_batches (profile_name, profile_version, model, status)
+VALUES ($1, $2, $3, 'collecting')
+RETURNING id, provider_batch_id, input_file_id, output_file_id, profile_name, profile_version,
+          model, status, last_error, created_at, updated_at, imported_at;
+
+-- name: InsertExtractionBatchItem :exec
+INSERT INTO extraction_batch_items (batch_id, custom_id, job_id, content_hash, document_id, revision_id, request_body)
+VALUES ($1, $2, $3, $4, $5, $6, $7);
+
+-- name: UpdateExtractionBatchPrepared :exec
+UPDATE extraction_batches
+SET provider_batch_id = $2,
+    model = $3,
+    status = 'prepared',
+    last_error = NULL,
+    updated_at = now()
+WHERE id = $1;
+
+-- name: UpdateExtractionBatchUploaded :exec
+UPDATE extraction_batches
+SET input_file_id = $2,
+    status = 'uploaded',
+    last_error = NULL,
+    updated_at = now()
+WHERE id = $1;
+
+-- name: UpdateExtractionBatchSubmitted :exec
+UPDATE extraction_batches
+SET provider_batch_id = COALESCE($2, provider_batch_id),
+    status = $3,
+    last_error = NULL,
+    updated_at = now()
+WHERE id = $1;
+
+-- name: UpdateExtractionBatchStatus :exec
+UPDATE extraction_batches
+SET status = $2,
+    output_file_id = COALESCE(NULLIF($3, ''), output_file_id),
+    last_error = $4,
+    updated_at = now()
+WHERE id = $1;
+
+-- name: MarkExtractionBatchImported :exec
+UPDATE extraction_batches
+SET status = $2,
+    output_file_id = COALESCE(NULLIF($3, ''), output_file_id),
+    last_error = $4,
+    updated_at = now(),
+    imported_at = now()
+WHERE id = $1;
+
+-- name: ListOpenExtractionBatches :many
+SELECT id, provider_batch_id, input_file_id, output_file_id, profile_name, profile_version,
+       model, status, last_error, created_at, updated_at, imported_at
+FROM extraction_batches
+WHERE imported_at IS NULL
+ORDER BY created_at ASC, id ASC
+LIMIT $1;
+
+-- name: ListExtractionBatchItems :many
+SELECT batch_id, custom_id, job_id, content_hash, document_id, revision_id,
+       request_body, status, last_error
+FROM extraction_batch_items
+WHERE batch_id = $1
+ORDER BY custom_id::int ASC;
+
+-- name: UpdateExtractionBatchItemStatus :exec
+UPDATE extraction_batch_items
+SET status = $3,
+    last_error = $4
+WHERE batch_id = $1 AND custom_id = $2;
+
+-- name: ListDistinctPendingBatchProfiles :many
+SELECT DISTINCT profile_name, profile_version
+FROM extraction_jobs
+WHERE status = 'pending'
+  AND next_run_at <= now()
+  AND attempts < max_attempts
+  AND job_kind = 'extract_facts'
+ORDER BY profile_name, profile_version;

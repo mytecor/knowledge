@@ -1,0 +1,525 @@
+package knowledge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"knowledge/backend/internal/db"
+	"knowledge/backend/internal/llmclient"
+)
+
+// BatchClient abstracts the OpenAI-compatible Batch API for testability.
+type BatchClient interface {
+	PrepareBatch(ctx context.Context, model string) (llmclient.PreparedBatch, error)
+	UploadBatchFile(ctx context.Context, workspaceID string, lines []llmclient.BatchRequestLine) (string, error)
+	CreateBatch(ctx context.Context, idempotencyKey, inputFileID, endpoint string) (llmclient.BatchStatus, error)
+	GetBatch(ctx context.Context, batchID string) (llmclient.BatchStatus, error)
+	DownloadBatchOutput(ctx context.Context, fileID string) ([]llmclient.BatchOutputLine, error)
+}
+
+// BatchWorkerConfig controls batch collection and polling cadence.
+type BatchWorkerConfig struct {
+	MaxBatchSize    int32
+	CollectInterval time.Duration
+	PollInterval    time.Duration
+	RetryDelay      time.Duration
+}
+
+// BatchExtractionWorker collects pending extraction_jobs into durable extraction_batches,
+// submits them via the Batch API, recovers from mid-submission crashes/504s,
+// polls status, and imports results with late-result protection.
+type BatchExtractionWorker struct {
+	svc    *Service
+	client BatchClient
+	logger *slog.Logger
+	cfg    BatchWorkerConfig
+}
+
+// NewBatchExtractionWorker creates a new BatchExtractionWorker.
+func NewBatchExtractionWorker(svc *Service, client BatchClient, logger *slog.Logger, cfg BatchWorkerConfig) *BatchExtractionWorker {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if cfg.MaxBatchSize <= 0 {
+		cfg.MaxBatchSize = 100
+	}
+	if cfg.CollectInterval <= 0 {
+		cfg.CollectInterval = 15 * time.Second
+	}
+	if cfg.PollInterval <= 0 {
+		cfg.PollInterval = 10 * time.Second
+	}
+	if cfg.RetryDelay <= 0 {
+		cfg.RetryDelay = 10 * time.Second
+	}
+	return &BatchExtractionWorker{
+		svc:    svc,
+		client: client,
+		logger: logger,
+		cfg:    cfg,
+	}
+}
+
+// Run loops collection and polling until ctx is cancelled.
+func (w *BatchExtractionWorker) Run(ctx context.Context) {
+	collectTicker := time.NewTicker(w.cfg.CollectInterval)
+	pollTicker := time.NewTicker(w.cfg.PollInterval)
+	defer collectTicker.Stop()
+	defer pollTicker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-collectTicker.C:
+			if _, err := w.CollectOnce(ctx); err != nil && ctx.Err() == nil {
+				w.logger.Error("batch collect failed", "error", err)
+			}
+		case <-pollTicker.C:
+			if _, err := w.PollOnce(ctx); err != nil && ctx.Err() == nil {
+				w.logger.Error("batch poll failed", "error", err)
+			}
+		}
+	}
+}
+
+// CollectOnce groups ready pending extraction_jobs by profile into durable extraction_batches
+// and advances each new batch through prepare -> upload -> submit.
+func (w *BatchExtractionWorker) CollectOnce(ctx context.Context) (int, error) {
+	profiles, err := w.svc.queries.ListDistinctPendingBatchProfiles(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("list pending batch profiles: %w", err)
+	}
+	created := 0
+	for _, p := range profiles {
+		batch, ok, err := w.collectProfileBatch(ctx, p.ProfileName, p.ProfileVersion)
+		if err != nil {
+			return created, err
+		}
+		if !ok {
+			continue
+		}
+		created++
+		if err := w.advanceBatch(ctx, batch); err != nil {
+			// Batch is already durably persisted in PostgreSQL; PollOnce will recover it.
+			return created, err
+		}
+	}
+	return created, nil
+}
+
+// PollOnce advances any incomplete batches (recovering from crashes/timeouts during submission),
+// polls in-progress batches, and imports completed outputs.
+func (w *BatchExtractionWorker) PollOnce(ctx context.Context) (int, error) {
+	batches, err := w.svc.queries.ListOpenExtractionBatches(ctx, 50)
+	if err != nil {
+		return 0, fmt.Errorf("list open extraction batches: %w", err)
+	}
+	processed := 0
+	for _, b := range batches {
+		processed++
+		switch b.Status {
+		case "collecting", "prepared", "uploaded":
+			if err := w.advanceBatch(ctx, b); err != nil {
+				return processed, err
+			}
+		case "submitted", "in_progress":
+			if err := w.pollSubmittedBatch(ctx, b); err != nil {
+				return processed, err
+			}
+		case "completed":
+			if err := w.importBatch(ctx, b, b.OutputFileID.String); err != nil {
+				return processed, err
+			}
+		}
+	}
+	return processed, nil
+}
+
+func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profileName string, profileVersion int32) (db.ExtractionBatch, bool, error) {
+	profile, err := w.svc.queries.GetExtractionProfile(ctx, db.GetExtractionProfileParams{
+		Name:    profileName,
+		Version: profileVersion,
+	})
+	if err != nil {
+		return db.ExtractionBatch{}, false, fmt.Errorf("load profile %s@%d: %w", profileName, profileVersion, err)
+	}
+
+	var cfg GLiNERProfileConfig
+	if err := json.Unmarshal(profile.Config, &cfg); err != nil {
+		return db.ExtractionBatch{}, false, fmt.Errorf("parse profile config: %w", err)
+	}
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		model = llmclient.DefaultGLiNERModel
+	}
+
+	tx, err := w.svc.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return db.ExtractionBatch{}, false, fmt.Errorf("begin batch collect tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+	q := w.svc.queries.WithTx(tx)
+
+	batch, err := q.CreateExtractionBatch(ctx, db.CreateExtractionBatchParams{
+		ProfileName:    profileName,
+		ProfileVersion: profileVersion,
+		Model:          model,
+	})
+	if err != nil {
+		return db.ExtractionBatch{}, false, fmt.Errorf("create extraction batch: %w", err)
+	}
+
+	jobs, err := q.ClaimBatchCandidateJobs(ctx, db.ClaimBatchCandidateJobsParams{
+		ProfileName:    profileName,
+		ProfileVersion: profileVersion,
+		Limit:          w.cfg.MaxBatchSize,
+		BatchID:        pgtype.Int8{Int64: batch.ID, Valid: true},
+	})
+	if err != nil {
+		return db.ExtractionBatch{}, false, fmt.Errorf("claim batch candidate jobs: %w", err)
+	}
+	if len(jobs) == 0 {
+		return db.ExtractionBatch{}, false, nil
+	}
+
+	itemCount := 0
+	for _, job := range jobs {
+		if !job.ContentHash.Valid {
+			_ = q.FailExtractionJob(ctx, db.FailExtractionJobParams{
+				ID:        job.ID,
+				LastError: pgtype.Text{String: "job missing content_hash", Valid: true},
+			})
+			continue
+		}
+		content, err := q.GetContent(ctx, job.ContentHash.String)
+		if err != nil {
+			return db.ExtractionBatch{}, false, fmt.Errorf("load content %s: %w", job.ContentHash.String, err)
+		}
+		if !content.TextBody.Valid || strings.TrimSpace(content.TextBody.String) == "" {
+			_ = q.CompleteExtractionJob(ctx, job.ID)
+			continue
+		}
+
+		body := buildBatchRequestBody(model, cfg, content.TextBody.String)
+		rawBody, err := json.Marshal(body)
+		if err != nil {
+			return db.ExtractionBatch{}, false, fmt.Errorf("marshal batch item body: %w", err)
+		}
+
+		itemCount++
+		customID := strconv.Itoa(itemCount)
+		if err := q.InsertExtractionBatchItem(ctx, db.InsertExtractionBatchItemParams{
+			BatchID:     batch.ID,
+			CustomID:    customID,
+			JobID:       job.ID,
+			ContentHash: job.ContentHash.String,
+			DocumentID:  job.DocumentID,
+			RevisionID:  job.RevisionID,
+			RequestBody: rawBody,
+		}); err != nil {
+			return db.ExtractionBatch{}, false, fmt.Errorf("insert extraction batch item: %w", err)
+		}
+	}
+
+	if itemCount == 0 {
+		return db.ExtractionBatch{}, false, nil
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return db.ExtractionBatch{}, false, fmt.Errorf("commit batch collect tx: %w", err)
+	}
+	return batch, true, nil
+}
+
+func buildBatchRequestBody(model string, cfg GLiNERProfileConfig, text string) map[string]any {
+	messages := []map[string]any{}
+	if cfg.SystemPrompt != "" {
+		messages = append(messages, map[string]any{"role": "system", "content": cfg.SystemPrompt})
+	}
+	messages = append(messages, map[string]any{"role": "user", "content": text})
+
+	body := map[string]any{
+		"model":    model,
+		"messages": messages,
+	}
+	if cfg.Extractor == "" || cfg.Extractor == "gliner" {
+		if len(cfg.Schema) > 0 {
+			body["schema"] = cfg.Schema
+		}
+		threshold := cfg.Threshold
+		if threshold <= 0 {
+			threshold = 0.5
+		}
+		body["threshold"] = threshold
+		if cfg.IncludeConfidence {
+			body["include_confidence"] = true
+		}
+		if cfg.IncludeSpans {
+			body["include_spans"] = true
+		}
+	}
+	return body
+}
+
+// advanceBatch drives a persisted batch through collecting -> prepared -> uploaded -> submitted.
+// Safe to re-run after crashes or 504 timeouts at any step.
+func (w *BatchExtractionWorker) advanceBatch(ctx context.Context, b db.ExtractionBatch) error {
+	// Step 1: Prepare workspace ID & resolved model.
+	if b.Status == "collecting" {
+		prep, err := w.client.PrepareBatch(ctx, b.Model)
+		if err != nil {
+			return fmt.Errorf("prepare batch %d: %w", b.ID, err)
+		}
+		if err := w.svc.queries.UpdateExtractionBatchPrepared(ctx, db.UpdateExtractionBatchPreparedParams{
+			ID:              b.ID,
+			ProviderBatchID: pgtype.Text{String: prep.ID, Valid: true},
+			Model:           prep.Model,
+		}); err != nil {
+			return fmt.Errorf("save prepared batch %d: %w", b.ID, err)
+		}
+		b.ProviderBatchID = pgtype.Text{String: prep.ID, Valid: true}
+		b.Model = prep.Model
+		b.Status = "prepared"
+	}
+
+	// Step 2: Upload JSONL input file.
+	if b.Status == "prepared" {
+		items, err := w.svc.queries.ListExtractionBatchItems(ctx, b.ID)
+		if err != nil {
+			return fmt.Errorf("list items for batch %d: %w", b.ID, err)
+		}
+		lines := make([]llmclient.BatchRequestLine, 0, len(items))
+		for _, item := range items {
+			var body map[string]any
+			if err := json.Unmarshal(item.RequestBody, &body); err != nil {
+				return fmt.Errorf("unmarshal request body for batch %d item %s: %w", b.ID, item.CustomID, err)
+			}
+			body["model"] = b.Model
+			lines = append(lines, llmclient.BatchRequestLine{
+				CustomID: item.CustomID,
+				Method:   http.MethodPost,
+				URL:      "/v1/chat/completions",
+				Body:     body,
+			})
+		}
+		fileID, err := w.client.UploadBatchFile(ctx, b.ProviderBatchID.String, lines)
+		if err != nil {
+			return fmt.Errorf("upload file for batch %d: %w", b.ID, err)
+		}
+		if err := w.svc.queries.UpdateExtractionBatchUploaded(ctx, db.UpdateExtractionBatchUploadedParams{
+			ID:          b.ID,
+			InputFileID: pgtype.Text{String: fileID, Valid: true},
+		}); err != nil {
+			return fmt.Errorf("save uploaded batch %d: %w", b.ID, err)
+		}
+		b.InputFileID = pgtype.Text{String: fileID, Valid: true}
+		b.Status = "uploaded"
+	}
+
+	// Step 3: Submit batch (with 504-recovery check via GetBatch first).
+	if b.Status == "uploaded" {
+		if b.ProviderBatchID.Valid && b.ProviderBatchID.String != "" {
+			if existing, err := w.client.GetBatch(ctx, b.ProviderBatchID.String); err == nil && existing.ID != "" {
+				return w.recordSubmittedAndHandle(ctx, b, existing)
+			} else if err != nil {
+				var apiErr *llmclient.APIError
+				if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusNotFound {
+					return fmt.Errorf("check existing batch %s: %w", b.ProviderBatchID.String, err)
+				}
+			}
+		}
+
+		st, err := w.client.CreateBatch(ctx, b.ProviderBatchID.String, b.InputFileID.String, "/v1/chat/completions")
+		if err != nil {
+			return fmt.Errorf("create batch %d: %w", b.ID, err)
+		}
+		return w.recordSubmittedAndHandle(ctx, b, st)
+	}
+	return nil
+}
+
+func (w *BatchExtractionWorker) recordSubmittedAndHandle(ctx context.Context, b db.ExtractionBatch, st llmclient.BatchStatus) error {
+	status := normalizeBatchStatus(st.Status)
+	if err := w.svc.queries.UpdateExtractionBatchSubmitted(ctx, db.UpdateExtractionBatchSubmittedParams{
+		ID:              b.ID,
+		ProviderBatchID: pgtype.Text{String: st.ID, Valid: st.ID != ""},
+		Status:          status,
+	}); err != nil {
+		return fmt.Errorf("save submitted batch %d: %w", b.ID, err)
+	}
+	b.ProviderBatchID = pgtype.Text{String: st.ID, Valid: st.ID != ""}
+	b.Status = status
+	if status == "completed" {
+		return w.importBatch(ctx, b, st.OutputFileID)
+	}
+	if status == "failed" || status == "expired" || status == "cancelled" {
+		return w.requeueFailedBatch(ctx, b, fmt.Sprintf("provider batch %s", status))
+	}
+	return nil
+}
+
+func (w *BatchExtractionWorker) pollSubmittedBatch(ctx context.Context, b db.ExtractionBatch) error {
+	st, err := w.client.GetBatch(ctx, b.ProviderBatchID.String)
+	if err != nil {
+		return fmt.Errorf("get batch %s: %w", b.ProviderBatchID.String, err)
+	}
+	status := normalizeBatchStatus(st.Status)
+	switch status {
+	case "completed":
+		return w.importBatch(ctx, b, st.OutputFileID)
+	case "failed", "expired", "cancelled":
+		return w.requeueFailedBatch(ctx, b, fmt.Sprintf("provider batch %s", status))
+	default:
+		return w.svc.queries.UpdateExtractionBatchStatus(ctx, db.UpdateExtractionBatchStatusParams{
+			ID:        b.ID,
+			Status:    status,
+			Column3:   st.OutputFileID,
+			LastError: pgtype.Text{},
+		})
+	}
+}
+
+func (w *BatchExtractionWorker) importBatch(ctx context.Context, b db.ExtractionBatch, outputFileID string) error {
+	if outputFileID == "" {
+		return w.requeueFailedBatch(ctx, b, "completed batch missing output_file_id")
+	}
+	lines, err := w.client.DownloadBatchOutput(ctx, outputFileID)
+	if err != nil {
+		return fmt.Errorf("download output for batch %d: %w", b.ID, err)
+	}
+	byCustomID := make(map[string]llmclient.BatchOutputLine, len(lines))
+	for _, line := range lines {
+		byCustomID[line.CustomID] = line
+	}
+
+	items, err := w.svc.queries.ListExtractionBatchItems(ctx, b.ID)
+	if err != nil {
+		return fmt.Errorf("list items for import batch %d: %w", b.ID, err)
+	}
+
+	for _, item := range items {
+		line, ok := byCustomID[item.CustomID]
+		if !ok {
+			w.failOrRetryItem(ctx, b.ID, item, "missing item in batch output")
+			continue
+		}
+		if !line.OK() {
+			msg := line.ErrorCode
+			if line.ErrorMessage != "" {
+				msg += ": " + line.ErrorMessage
+			}
+			if msg == "" {
+				msg = fmt.Sprintf("status %d", line.StatusCode)
+			}
+			w.failOrRetryItem(ctx, b.ID, item, msg)
+			continue
+		}
+
+		var raw map[string]any
+		if err := json.Unmarshal([]byte(line.Content), &raw); err != nil {
+			w.failOrRetryItem(ctx, b.ID, item, fmt.Sprintf("decode output json: %v", err))
+			continue
+		}
+
+		facts := ParseGLiNEROutput(raw)
+		req := ApplyExtractionRequest{
+			ContentHash:    item.ContentHash,
+			ProfileName:    b.ProfileName,
+			ProfileVersion: b.ProfileVersion,
+			Facts:          facts,
+		}
+		if item.DocumentID.Valid {
+			req.DocumentID = item.DocumentID.String
+		}
+		if item.RevisionID.Valid {
+			req.RevisionID = item.RevisionID.Int64
+		}
+
+		res, err := w.svc.ApplyContentExtraction(ctx, req)
+		if err != nil {
+			w.failOrRetryItem(ctx, b.ID, item, err.Error())
+			continue
+		}
+		if res.Stale {
+			_ = w.svc.queries.UpdateExtractionBatchItemStatus(ctx, db.UpdateExtractionBatchItemStatusParams{
+				BatchID:   b.ID,
+				CustomID:  item.CustomID,
+				Status:    "stale",
+				LastError: pgtype.Text{String: "content no longer in current revision", Valid: true},
+			})
+			_ = w.svc.queries.MarkExtractionJobStale(ctx, db.MarkExtractionJobStaleParams{
+				ID:        item.JobID,
+				LastError: pgtype.Text{String: "content no longer in current revision", Valid: true},
+			})
+			continue
+		}
+
+		_ = w.svc.queries.UpdateExtractionBatchItemStatus(ctx, db.UpdateExtractionBatchItemStatusParams{
+			BatchID:  b.ID,
+			CustomID: item.CustomID,
+			Status:   "completed",
+		})
+		_ = w.svc.queries.CompleteExtractionJob(ctx, item.JobID)
+	}
+
+	return w.svc.queries.MarkExtractionBatchImported(ctx, db.MarkExtractionBatchImportedParams{
+		ID:      b.ID,
+		Status:  "imported",
+		Column3: outputFileID,
+	})
+}
+
+func (w *BatchExtractionWorker) failOrRetryItem(ctx context.Context, batchID int64, item db.ExtractionBatchItem, reason string) {
+	_ = w.svc.queries.UpdateExtractionBatchItemStatus(ctx, db.UpdateExtractionBatchItemStatusParams{
+		BatchID:   batchID,
+		CustomID:  item.CustomID,
+		Status:    "failed",
+		LastError: pgtype.Text{String: reason, Valid: true},
+	})
+	_ = w.svc.queries.RetryExtractionJob(ctx, db.RetryExtractionJobParams{
+		ID:           item.JobID,
+		LastError:    pgtype.Text{String: reason, Valid: true},
+		DelaySeconds: w.cfg.RetryDelay.Seconds(),
+	})
+}
+
+func (w *BatchExtractionWorker) requeueFailedBatch(ctx context.Context, b db.ExtractionBatch, reason string) error {
+	items, err := w.svc.queries.ListExtractionBatchItems(ctx, b.ID)
+	if err != nil {
+		return err
+	}
+	for _, item := range items {
+		w.failOrRetryItem(ctx, b.ID, item, reason)
+	}
+	return w.svc.queries.MarkExtractionBatchImported(ctx, db.MarkExtractionBatchImportedParams{
+		ID:        b.ID,
+		Status:    b.Status,
+		Column3:   b.OutputFileID.String,
+		LastError: pgtype.Text{String: reason, Valid: true},
+	})
+}
+
+func normalizeBatchStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "completed":
+		return "completed"
+	case "failed":
+		return "failed"
+	case "expired":
+		return "expired"
+	case "cancelled", "canceled":
+		return "cancelled"
+	default:
+		return "in_progress"
+	}
+}

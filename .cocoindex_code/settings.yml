@@ -1,0 +1,12 @@
+include_patterns:
+  - '**/*.go'
+  - '**/*.sql'
+  - '**/*.md'
+  - '**/*.yaml'
+  - '**/*.yml'
+  - '**/*.toml'
+exclude_patterns:
+  - '**/.*'
+  - '**/vendor'
+  - 'data/**'
+  - 'backend/internal/db/**'

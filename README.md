@@ -1,0 +1,39 @@
+# Knowledge
+
+General-purpose service for extracting, versioning, storing, and searching knowledge from text, JSON, images, and video. Stores documents, revisions, temporal facts, and evidences. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for architecture and diagrams.
+
+The core `knowledge` service is built with Go, PostgreSQL (`PostGIS` + `pgvector`), an HTTP/JSON API, and background extraction workers (`sync` and `batch` modes via an OpenAI-compatible Chat Completions / Batch API).
+
+## HTTP API
+
+- `GET /healthz` — health check
+- `POST /v1/documents/{id}/revisions` — ingest a document revision, diff content, immediately invalidate unsupported facts, and reuse cached `content_facts`
+- `GET /v1/documents/{id}` — current document snapshot (`?as_of=RFC3339` for point-in-time snapshot, `?history=true` for full fact history)
+- `DELETE /v1/documents/{id}` — delete document, revoke evidences, and close active facts
+- `POST /v1/extractions` — apply asynchronous extraction results (with stale-revision protection)
+- `PUT /v1/profiles`, `GET /v1/profiles` — manage versioned Extraction Profiles
+- `POST /v1/embeddings` — store fact and content embeddings (`pgvector`)
+- `POST /v1/search` — search with exact typed filters, spatial (`PostGIS`), vector (`pgvector`), temporal (`as_of`), and three-valued boolean logic (`matched` / `not_matched` / `unknown`)
+- `GET /v1/events?after=<seq>&limit=<n>` — stateless cursor-based HTTP event stream (consumers manage their own cursors)
+
+## Local Setup
+
+Requires Docker Compose and Go 1.27.1.
+
+```sh
+make infra-config  # validate Compose configuration
+make infra         # start PostgreSQL (PostGIS + pgvector)
+make migrate       # apply database migrations
+make run           # start the knowledge HTTP API
+make test          # run unit and integration tests
+make infra-stop    # stop containers while preserving volumes
+```
+
+The `knowledge` Compose project uses isolated volumes and binds only to localhost. PostgreSQL listens on `127.0.0.1:55433` and the HTTP API defaults to `127.0.0.1:8080`. See [.env.example](.env.example) for local settings. If you change the database port via `.env`, export the updated `DATABASE_URL` before running `make migrate`.
+
+The Go module and `sqlc` configuration live in `backend/`. Run `make sqlc` after modifying queries under `backend/db/queries/`.
+
+```sh
+make ccc-index
+make ccc-doctor
+```

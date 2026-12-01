@@ -1,0 +1,238 @@
+package httpapi
+
+import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"knowledge/backend/internal/knowledge"
+)
+
+// Server exposes the knowledge HTTP/JSON API.
+type Server struct {
+	svc *knowledge.Service
+	mux *http.ServeMux
+}
+
+// NewServer constructs an HTTP API handler for the knowledge service.
+func NewServer(svc *knowledge.Service) *Server {
+	s := &Server{
+		svc: svc,
+		mux: http.NewServeMux(),
+	}
+	s.routes()
+	return s
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	s.mux.ServeHTTP(w, r)
+}
+
+func (s *Server) routes() {
+	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+
+	// Ingestion & Document lifecycle
+	s.mux.HandleFunc("POST /v1/documents/{id}/revisions", s.handleIngestRevision)
+	s.mux.HandleFunc("GET /v1/documents/{id}", s.handleGetDocument)
+	s.mux.HandleFunc("DELETE /v1/documents/{id}", s.handleDeleteDocument)
+
+	// Async / external extraction results (with late-result protection)
+	s.mux.HandleFunc("POST /v1/extractions", s.handleApplyExtraction)
+
+	// Extraction profiles
+	s.mux.HandleFunc("PUT /v1/profiles", s.handleUpsertProfile)
+	s.mux.HandleFunc("GET /v1/profiles", s.handleListProfiles)
+
+	// Embeddings
+	s.mux.HandleFunc("POST /v1/embeddings", s.handleUpsertEmbedding)
+
+	// Search (exact, spatial, vector, temporal, 3-valued boolean)
+	s.mux.HandleFunc("POST /v1/search", s.handleSearch)
+
+	// Stateless HTTP cursor Event Stream for downstream datasets
+	s.mux.HandleFunc("GET /v1/events", s.handleListEvents)
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleIngestRevision(w http.ResponseWriter, r *http.Request) {
+	var req knowledge.IngestRevisionRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if id := r.PathValue("id"); id != "" {
+		req.DocumentID = id
+	}
+	res, err := s.svc.IngestRevision(r.Context(), req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	status := http.StatusCreated
+	if res.Idempotent {
+		status = http.StatusOK
+	}
+	writeJSON(w, status, res)
+}
+
+func (s *Server) handleGetDocument(w http.ResponseWriter, r *http.Request) {
+	docID := r.PathValue("id")
+	var asOf *time.Time
+	if raw := strings.TrimSpace(r.URL.Query().Get("as_of")); raw != "" {
+		t, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "as_of must be RFC3339 timestamp")
+			return
+		}
+		asOf = &t
+	}
+	includeHistory := r.URL.Query().Get("history") == "true"
+
+	snap, err := s.svc.GetDocument(r.Context(), docID, asOf, includeHistory)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
+	docID := r.PathValue("id")
+	evt, err := s.svc.DeleteDocument(r.Context(), docID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, evt)
+}
+
+func (s *Server) handleApplyExtraction(w http.ResponseWriter, r *http.Request) {
+	var req knowledge.ApplyExtractionRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.svc.ApplyContentExtraction(r.Context(), req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleUpsertProfile(w http.ResponseWriter, r *http.Request) {
+	var req knowledge.ExtractionProfile
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.svc.UpsertProfile(r.Context(), req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListProfiles(w http.ResponseWriter, r *http.Request) {
+	profiles, err := s.svc.ListProfiles(r.Context())
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"profiles": profiles})
+}
+
+func (s *Server) handleUpsertEmbedding(w http.ResponseWriter, r *http.Request) {
+	var req knowledge.EmbeddingInput
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.svc.UpsertEmbedding(r.Context(), req); err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "stored"})
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	var q knowledge.SearchQuery
+	if err := decodeJSON(r, &q); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.svc.Search(r.Context(), q)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var after int64
+	if raw := strings.TrimSpace(q.Get("after")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			writeError(w, http.StatusBadRequest, "after must be a non-negative integer")
+			return
+		}
+		after = v
+	}
+	var limit int32 = 100
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		limit = int32(v)
+	}
+	eventType := strings.TrimSpace(q.Get("type"))
+	docID := strings.TrimSpace(q.Get("document_id"))
+
+	page, err := s.svc.ListEvents(r.Context(), after, limit, eventType, docID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 4<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}
+
+func writeServiceError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, knowledge.ErrInvalidInput):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, knowledge.ErrNotFound):
+		writeError(w, http.StatusNotFound, err.Error())
+	default:
+		writeError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
