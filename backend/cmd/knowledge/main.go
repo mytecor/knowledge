@@ -57,18 +57,20 @@ func main() {
 	svc := knowledge.NewService(pool)
 
 	// Optional background extraction worker when LLM_BASE_URL is configured.
-	if baseURL := strings.TrimSpace(os.Getenv("LLM_BASE_URL")); baseURL != "" {
+	llmBaseURL := strings.TrimSpace(os.Getenv("LLM_BASE_URL"))
+	llmAPIKey := os.Getenv("LLM_API_KEY")
+	if llmBaseURL != "" {
 		mode := strings.ToLower(strings.TrimSpace(*llmModeFlag))
 		client := llmclient.NewClient(llmclient.Config{
-			BaseURL: baseURL,
-			APIKey:  os.Getenv("LLM_API_KEY"),
+			BaseURL: llmBaseURL,
+			APIKey:  llmAPIKey,
 			Model:   os.Getenv("LLM_MODEL"),
 		})
 		switch mode {
 		case "sync":
 			worker := knowledge.NewExtractionWorker(svc, client, logger)
 			go worker.Run(ctx)
-			logger.Info("sync extraction worker enabled", "llm_base_url", baseURL)
+			logger.Info("sync extraction worker enabled", "llm_base_url", llmBaseURL)
 		case "batch":
 			cfg := knowledge.BatchWorkerConfig{
 				MaxBatchSize:    int32(envInt("LLM_BATCH_SIZE", 100)),
@@ -78,7 +80,7 @@ func main() {
 			worker := knowledge.NewBatchExtractionWorker(svc, client, logger, cfg)
 			go worker.Run(ctx)
 			logger.Info("batch extraction worker enabled",
-				"llm_base_url", baseURL,
+				"llm_base_url", llmBaseURL,
 				"max_batch_size", cfg.MaxBatchSize,
 				"collect_interval", cfg.CollectInterval,
 				"poll_interval", cfg.PollInterval,
@@ -88,6 +90,49 @@ func main() {
 		default:
 			logger.Error("invalid llm mode (expected sync, batch, or disabled)", "mode", mode)
 			os.Exit(1)
+		}
+	}
+
+	// Optional independent background embedding worker for active statement/string facts.
+	if embModel := strings.TrimSpace(os.Getenv("EMBEDDING_MODEL")); embModel != "" {
+		embDims := int32(envInt("EMBEDDING_DIMS", llmclient.DefaultEmbeddingDims))
+		svc.SetEmbeddingConfig(embModel, embDims)
+
+		embBaseURL := strings.TrimSpace(os.Getenv("EMBEDDING_BASE_URL"))
+		if embBaseURL == "" {
+			embBaseURL = llmBaseURL
+		}
+		embAPIKey := os.Getenv("EMBEDDING_API_KEY")
+		if embAPIKey == "" {
+			embAPIKey = llmAPIKey
+		}
+
+		if embBaseURL == "" {
+			logger.Warn("EMBEDDING_MODEL is set but neither EMBEDDING_BASE_URL nor LLM_BASE_URL is configured; embedding worker disabled",
+				"model", embModel,
+			)
+		} else {
+			embClient := llmclient.NewClient(llmclient.Config{
+				BaseURL:    embBaseURL,
+				APIKey:     embAPIKey,
+				Model:      embModel,
+				HTTPClient: &http.Client{Timeout: 5 * time.Minute},
+			})
+			embCfg := knowledge.EmbeddingWorkerConfig{
+				Model:        embModel,
+				Dims:         embDims,
+				BatchSize:    int32(envInt("EMBEDDING_BATCH_SIZE", 32)),
+				PollInterval: envDuration("EMBEDDING_POLL_INTERVAL", 2*time.Second),
+			}
+			embWorker := knowledge.NewEmbeddingWorker(svc, embClient, logger, embCfg)
+			go embWorker.Run(ctx)
+			logger.Info("embedding worker enabled",
+				"embedding_base_url", embBaseURL,
+				"model", embCfg.Model,
+				"dims", embCfg.Dims,
+				"batch_size", embCfg.BatchSize,
+				"poll_interval", embCfg.PollInterval,
+			)
 		}
 	}
 

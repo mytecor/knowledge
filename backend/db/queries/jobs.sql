@@ -7,7 +7,8 @@ ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running', 'batched') DO NO
 WITH next_job AS (
     SELECT id
     FROM extraction_jobs
-    WHERE (
+    WHERE job_kind = 'extract_facts'
+      AND (
         (status = 'pending' AND next_run_at <= now())
         OR (status = 'running' AND locked_until IS NOT NULL AND locked_until <= now())
     )
@@ -118,3 +119,122 @@ WHERE d.deleted_at IS NULL
   )
 ORDER BY d.id, rc.content_hash
 LIMIT sqlc.arg('limit_rows')::int;
+
+-- name: EnqueueFactEmbeddingJob :exec
+INSERT INTO extraction_jobs (
+    job_kind, document_fact_id, content_hash, document_id, revision_id,
+    profile_name, profile_version, dedupe_key
+)
+SELECT 'embed_fact',
+       sqlc.arg('document_fact_id')::bigint,
+       sqlc.narg('content_hash')::text,
+       sqlc.arg('document_id')::text,
+       sqlc.narg('revision_id')::bigint,
+       sqlc.arg('model')::text,
+       sqlc.arg('dims')::int,
+       sqlc.arg('dedupe_key')::text
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM embeddings e
+    WHERE e.document_fact_id = sqlc.arg('document_fact_id')::bigint
+      AND e.model = sqlc.arg('model')::text
+      AND e.dims = sqlc.arg('dims')::int
+)
+ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running', 'batched') DO NOTHING;
+
+-- name: ClaimNextFactEmbeddingJobs :many
+WITH next_jobs AS (
+    SELECT id
+    FROM extraction_jobs
+    WHERE job_kind = 'embed_fact'
+      AND profile_name = sqlc.arg('model')::text
+      AND (
+          (status = 'pending' AND next_run_at <= now())
+          OR (status = 'running' AND locked_until IS NOT NULL AND locked_until <= now())
+      )
+      AND attempts < max_attempts
+    ORDER BY next_run_at ASC, id ASC
+    FOR UPDATE SKIP LOCKED
+    LIMIT sqlc.arg('limit_rows')::int
+),
+claimed AS (
+    UPDATE extraction_jobs j
+    SET status = 'running',
+        attempts = j.attempts + 1,
+        locked_until = now() + make_interval(secs => sqlc.arg('lease_seconds')::double precision),
+        updated_at = now()
+    FROM next_jobs
+    WHERE j.id = next_jobs.id
+    RETURNING j.id, j.document_fact_id, j.document_id, j.content_hash,
+              j.profile_name, j.profile_version, j.attempts, j.max_attempts
+)
+SELECT c.id, c.document_fact_id, c.document_id, c.content_hash,
+       c.profile_name, c.profile_version, c.attempts, c.max_attempts,
+       df.fact_key, df.fact_type, df.value_text, df.valid_to, d.deleted_at
+FROM claimed c
+LEFT JOIN document_facts df ON df.id = c.document_fact_id
+LEFT JOIN documents d ON d.id = df.document_id
+ORDER BY c.id ASC;
+
+-- name: EnqueueIdleFactEmbeddingBackfill :execrows
+WITH candidates AS (
+    SELECT df.id AS document_fact_id,
+           df.document_id
+    FROM document_facts df
+    JOIN documents d ON d.id = df.document_id
+    WHERE d.deleted_at IS NULL
+      AND df.valid_to IS NULL
+      AND df.fact_type IN ('statement', 'string')
+      AND df.value_text IS NOT NULL
+      AND btrim(df.value_text) <> ''
+      AND NOT EXISTS (
+          SELECT 1
+          FROM embeddings e
+          WHERE e.document_fact_id = df.id
+            AND e.model = sqlc.arg('model')::text
+            AND e.dims = sqlc.arg('dims')::int
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM extraction_jobs j
+          WHERE j.job_kind = 'embed_fact'
+            AND j.document_fact_id = df.id
+            AND j.profile_name = sqlc.arg('model')::text
+            AND j.profile_version = sqlc.arg('dims')::int
+            AND j.status IN ('pending', 'running', 'failed')
+      )
+    ORDER BY df.id ASC
+    LIMIT sqlc.arg('limit_rows')::int
+)
+INSERT INTO extraction_jobs (
+    job_kind, document_fact_id, document_id, profile_name, profile_version, dedupe_key
+)
+SELECT 'embed_fact',
+       c.document_fact_id,
+       c.document_id,
+       sqlc.arg('model')::text,
+       sqlc.arg('dims')::int,
+       'embed_fact:' || c.document_fact_id::text || ':' || sqlc.arg('model')::text || ':' || sqlc.arg('dims')::text
+FROM candidates c
+ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running', 'batched') DO NOTHING;
+
+-- name: ListExtractionJobs :many
+SELECT id, job_kind, content_hash, document_id, revision_id, document_fact_id,
+       profile_name, profile_version, status, attempts, max_attempts,
+       last_error, dedupe_key, batch_id, next_run_at, locked_until, created_at, updated_at
+FROM extraction_jobs
+WHERE (sqlc.narg('status')::text IS NULL OR status = sqlc.narg('status')::text)
+  AND (sqlc.narg('job_kind')::text IS NULL OR job_kind = sqlc.narg('job_kind')::text)
+  AND (sqlc.narg('document_id')::text IS NULL OR document_id = sqlc.narg('document_id')::text)
+  AND (sqlc.narg('profile_name')::text IS NULL OR profile_name = sqlc.narg('profile_name')::text)
+ORDER BY id DESC
+LIMIT sqlc.arg('limit_rows')::int
+OFFSET sqlc.arg('offset_rows')::int;
+
+-- name: CountExtractionJobsByStatus :many
+SELECT status, COUNT(*)::bigint AS count
+FROM extraction_jobs
+WHERE (sqlc.narg('job_kind')::text IS NULL OR job_kind = sqlc.narg('job_kind')::text)
+  AND (sqlc.narg('document_id')::text IS NULL OR document_id = sqlc.narg('document_id')::text)
+  AND (sqlc.narg('profile_name')::text IS NULL OR profile_name = sqlc.narg('profile_name')::text)
+GROUP BY status;

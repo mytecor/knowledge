@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -56,9 +57,21 @@ func (s *Server) routes() {
 
 	// Stateless HTTP cursor Event Stream for downstream datasets
 	s.mux.HandleFunc("GET /v1/events", s.handleListEvents)
+
+	// Ops / queue monitoring
+	s.mux.HandleFunc("GET /v1/jobs", s.handleListJobs)
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if err := s.svc.Ping(ctx); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"status": "unhealthy",
+			"error":  err.Error(),
+		})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
@@ -227,6 +240,40 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, page)
+}
+
+func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	filter := knowledge.ListJobsFilter{
+		Status:      strings.TrimSpace(q.Get("status")),
+		JobKind:     strings.TrimSpace(q.Get("job_kind")),
+		DocumentID:  strings.TrimSpace(q.Get("document_id")),
+		ProfileName: strings.TrimSpace(q.Get("profile_name")),
+		Limit:       100,
+	}
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		filter.Limit = int32(v)
+	}
+	if raw := strings.TrimSpace(q.Get("offset")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			writeError(w, http.StatusBadRequest, "offset must be a non-negative integer")
+			return
+		}
+		filter.Offset = int32(v)
+	}
+
+	res, err := s.svc.ListJobs(r.Context(), filter)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func decodeJSON(r *http.Request, dst any) error {

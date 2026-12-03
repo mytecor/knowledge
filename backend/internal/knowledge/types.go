@@ -229,6 +229,44 @@ type EventPage struct {
 	NextCursor int64       `json:"next_cursor"`
 }
 
+// JobView represents a single record in extraction_jobs for ops monitoring.
+type JobView struct {
+	ID             int64      `json:"id"`
+	JobKind        string     `json:"job_kind"`
+	ContentHash    *string    `json:"content_hash,omitempty"`
+	DocumentID     *string    `json:"document_id,omitempty"`
+	RevisionID     *int64     `json:"revision_id,omitempty"`
+	DocumentFactID *int64     `json:"document_fact_id,omitempty"`
+	ProfileName    string     `json:"profile_name"`
+	ProfileVersion int32      `json:"profile_version"`
+	Status         string     `json:"status"`
+	Attempts       int32      `json:"attempts"`
+	MaxAttempts    int32      `json:"max_attempts"`
+	LastError      *string    `json:"last_error,omitempty"`
+	DedupeKey      string     `json:"dedupe_key"`
+	BatchID        *int64     `json:"batch_id,omitempty"`
+	NextRunAt      time.Time  `json:"next_run_at"`
+	LockedUntil    *time.Time `json:"locked_until,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
+// ListJobsFilter filters extraction_jobs for GET /v1/jobs.
+type ListJobsFilter struct {
+	Status      string
+	JobKind     string
+	DocumentID  string
+	ProfileName string
+	Limit       int32
+	Offset      int32
+}
+
+// JobListResult is returned by GET /v1/jobs.
+type JobListResult struct {
+	Jobs   []JobView        `json:"jobs"`
+	Counts map[string]int64 `json:"counts"`
+}
+
 // MatchState represents 3-valued logic outcome for a condition.
 type MatchState string
 

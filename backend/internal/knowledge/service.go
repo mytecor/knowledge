@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"knowledge/backend/internal/db"
+	"knowledge/backend/internal/llmclient"
 )
 
 var (
@@ -24,8 +25,10 @@ var (
 // Service implements the core knowledge engine: ingestion, revision diffing,
 // dependency-based invalidation, temporal fact storage, search, and event stream.
 type Service struct {
-	pool    *pgxpool.Pool
-	queries *db.Queries
+	pool           *pgxpool.Pool
+	queries        *db.Queries
+	embeddingModel string
+	embeddingDims  int32
 }
 
 // NewService constructs a Service backed by PostgreSQL.
@@ -34,6 +37,21 @@ func NewService(pool *pgxpool.Pool) *Service {
 		pool:    pool,
 		queries: db.New(pool),
 	}
+}
+
+// SetEmbeddingConfig enables automatic embed_fact job enqueueing for active
+// statement/string facts. Passing an empty model disables automatic enqueueing.
+func (s *Service) SetEmbeddingConfig(model string, dims int32) {
+	s.embeddingModel = strings.TrimSpace(model)
+	if dims <= 0 {
+		dims = llmclient.DefaultEmbeddingDims
+	}
+	s.embeddingDims = dims
+}
+
+// Ping verifies database connectivity.
+func (s *Service) Ping(ctx context.Context) error {
+	return s.pool.Ping(ctx)
 }
 
 // IngestRevision atomically applies a document revision, computes content diffs,
@@ -1046,6 +1064,109 @@ func (s *Service) ListEvents(ctx context.Context, afterSeq int64, limit int32, e
 	}, nil
 }
 
+// ListJobs returns filtered extraction_jobs along with aggregated counts by status.
+func (s *Service) ListJobs(ctx context.Context, filter ListJobsFilter) (*JobListResult, error) {
+	limit := filter.Limit
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	var status, jobKind, docID, profileName pgtype.Text
+	if s := strings.TrimSpace(filter.Status); s != "" {
+		status = pgtype.Text{String: s, Valid: true}
+	}
+	if k := strings.TrimSpace(filter.JobKind); k != "" {
+		jobKind = pgtype.Text{String: k, Valid: true}
+	}
+	if d := strings.TrimSpace(filter.DocumentID); d != "" {
+		docID = pgtype.Text{String: d, Valid: true}
+	}
+	if p := strings.TrimSpace(filter.ProfileName); p != "" {
+		profileName = pgtype.Text{String: p, Valid: true}
+	}
+
+	rows, err := s.queries.ListExtractionJobs(ctx, db.ListExtractionJobsParams{
+		Status:      status,
+		JobKind:     jobKind,
+		DocumentID:  docID,
+		ProfileName: profileName,
+		LimitRows:   limit,
+		OffsetRows:  offset,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list extraction jobs: %w", err)
+	}
+
+	countRows, err := s.queries.CountExtractionJobsByStatus(ctx, db.CountExtractionJobsByStatusParams{
+		JobKind:     jobKind,
+		DocumentID:  docID,
+		ProfileName: profileName,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("count extraction jobs: %w", err)
+	}
+
+	counts := make(map[string]int64, len(countRows))
+	for _, c := range countRows {
+		counts[c.Status] = c.Count
+	}
+
+	jobs := make([]JobView, 0, len(rows))
+	for _, r := range rows {
+		jv := JobView{
+			ID:             r.ID,
+			JobKind:        r.JobKind,
+			ProfileName:    r.ProfileName,
+			ProfileVersion: r.ProfileVersion,
+			Status:         r.Status,
+			Attempts:       r.Attempts,
+			MaxAttempts:    r.MaxAttempts,
+			DedupeKey:      r.DedupeKey,
+			NextRunAt:      r.NextRunAt.Time,
+			CreatedAt:      r.CreatedAt.Time,
+			UpdatedAt:      r.UpdatedAt.Time,
+		}
+		if r.ContentHash.Valid {
+			v := r.ContentHash.String
+			jv.ContentHash = &v
+		}
+		if r.DocumentID.Valid {
+			v := r.DocumentID.String
+			jv.DocumentID = &v
+		}
+		if r.RevisionID.Valid {
+			v := r.RevisionID.Int64
+			jv.RevisionID = &v
+		}
+		if r.DocumentFactID.Valid {
+			v := r.DocumentFactID.Int64
+			jv.DocumentFactID = &v
+		}
+		if r.LastError.Valid {
+			v := r.LastError.String
+			jv.LastError = &v
+		}
+		if r.BatchID.Valid {
+			v := r.BatchID.Int64
+			jv.BatchID = &v
+		}
+		if r.LockedUntil.Valid {
+			t := r.LockedUntil.Time
+			jv.LockedUntil = &t
+		}
+		jobs = append(jobs, jv)
+	}
+
+	return &JobListResult{
+		Jobs:   jobs,
+		Counts: counts,
+	}, nil
+}
+
 // --- Internal helpers ---
 
 func (s *Service) applyDeterministicFactTx(ctx context.Context, q *db.Queries, docID string, revID int64, f FactInput) error {
@@ -1099,6 +1220,9 @@ func (s *Service) applyDeterministicFactTx(ctx context.Context, q *db.Queries, d
 	if err != nil {
 		return fmt.Errorf("insert deterministic evidence: %w", err)
 	}
+	if err := s.maybeEnqueueFactEmbeddingTx(ctx, q, docID, revID, contentHash, df); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -1150,7 +1274,50 @@ func (s *Service) materializeContentFactToDocumentTx(ctx context.Context, q *db.
 		Extractor:      cf.Extractor,
 		Excerpt:        cf.Excerpt,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	return s.maybeEnqueueFactEmbeddingTx(ctx, q, docID, revID, pgtype.Text{String: cf.ContentHash, Valid: true}, df)
+}
+
+func (s *Service) maybeEnqueueFactEmbeddingTx(
+	ctx context.Context,
+	q *db.Queries,
+	docID string,
+	revID int64,
+	contentHash pgtype.Text,
+	df db.UpsertActiveDocumentFactRow,
+) error {
+	if s.embeddingModel == "" {
+		return nil
+	}
+	if !IsEmbeddableFactType(FactType(df.FactType)) {
+		return nil
+	}
+	if !df.ValueText.Valid || strings.TrimSpace(df.ValueText.String) == "" {
+		return nil
+	}
+	dims := s.embeddingDims
+	if dims <= 0 {
+		dims = llmclient.DefaultEmbeddingDims
+	}
+	var rev pgtype.Int8
+	if revID > 0 {
+		rev = pgtype.Int8{Int64: revID, Valid: true}
+	}
+	dedupeKey := fmt.Sprintf("embed_fact:%d:%s:%d", df.ID, s.embeddingModel, dims)
+	if err := q.EnqueueFactEmbeddingJob(ctx, db.EnqueueFactEmbeddingJobParams{
+		DocumentFactID: df.ID,
+		ContentHash:    contentHash,
+		DocumentID:     docID,
+		RevisionID:     rev,
+		Model:          s.embeddingModel,
+		Dims:           dims,
+		DedupeKey:      dedupeKey,
+	}); err != nil {
+		return fmt.Errorf("enqueue embed_fact job: %w", err)
+	}
+	return nil
 }
 
 func (s *Service) materializeContentFactRowToDocumentTx(ctx context.Context, q *db.Queries, docID string, revID int64, cf db.UpsertContentFactRow) error {

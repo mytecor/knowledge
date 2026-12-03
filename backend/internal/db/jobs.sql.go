@@ -15,7 +15,8 @@ const claimNextExtractionJob = `-- name: ClaimNextExtractionJob :one
 WITH next_job AS (
     SELECT id
     FROM extraction_jobs
-    WHERE (
+    WHERE job_kind = 'extract_facts'
+      AND (
         (status = 'pending' AND next_run_at <= now())
         OR (status = 'running' AND locked_until IS NOT NULL AND locked_until <= now())
     )
@@ -79,6 +80,97 @@ func (q *Queries) ClaimNextExtractionJob(ctx context.Context, leaseSeconds float
 	return i, err
 }
 
+const claimNextFactEmbeddingJobs = `-- name: ClaimNextFactEmbeddingJobs :many
+WITH next_jobs AS (
+    SELECT id
+    FROM extraction_jobs
+    WHERE job_kind = 'embed_fact'
+      AND profile_name = $1::text
+      AND (
+          (status = 'pending' AND next_run_at <= now())
+          OR (status = 'running' AND locked_until IS NOT NULL AND locked_until <= now())
+      )
+      AND attempts < max_attempts
+    ORDER BY next_run_at ASC, id ASC
+    FOR UPDATE SKIP LOCKED
+    LIMIT $2::int
+),
+claimed AS (
+    UPDATE extraction_jobs j
+    SET status = 'running',
+        attempts = j.attempts + 1,
+        locked_until = now() + make_interval(secs => $3::double precision),
+        updated_at = now()
+    FROM next_jobs
+    WHERE j.id = next_jobs.id
+    RETURNING j.id, j.document_fact_id, j.document_id, j.content_hash,
+              j.profile_name, j.profile_version, j.attempts, j.max_attempts
+)
+SELECT c.id, c.document_fact_id, c.document_id, c.content_hash,
+       c.profile_name, c.profile_version, c.attempts, c.max_attempts,
+       df.fact_key, df.fact_type, df.value_text, df.valid_to, d.deleted_at
+FROM claimed c
+LEFT JOIN document_facts df ON df.id = c.document_fact_id
+LEFT JOIN documents d ON d.id = df.document_id
+ORDER BY c.id ASC
+`
+
+type ClaimNextFactEmbeddingJobsParams struct {
+	Model        string  `json:"model"`
+	LimitRows    int32   `json:"limit_rows"`
+	LeaseSeconds float64 `json:"lease_seconds"`
+}
+
+type ClaimNextFactEmbeddingJobsRow struct {
+	ID             int64              `json:"id"`
+	DocumentFactID pgtype.Int8        `json:"document_fact_id"`
+	DocumentID     pgtype.Text        `json:"document_id"`
+	ContentHash    pgtype.Text        `json:"content_hash"`
+	ProfileName    string             `json:"profile_name"`
+	ProfileVersion int32              `json:"profile_version"`
+	Attempts       int32              `json:"attempts"`
+	MaxAttempts    int32              `json:"max_attempts"`
+	FactKey        pgtype.Text        `json:"fact_key"`
+	FactType       pgtype.Text        `json:"fact_type"`
+	ValueText      pgtype.Text        `json:"value_text"`
+	ValidTo        pgtype.Timestamptz `json:"valid_to"`
+	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
+}
+
+func (q *Queries) ClaimNextFactEmbeddingJobs(ctx context.Context, arg ClaimNextFactEmbeddingJobsParams) ([]ClaimNextFactEmbeddingJobsRow, error) {
+	rows, err := q.db.Query(ctx, claimNextFactEmbeddingJobs, arg.Model, arg.LimitRows, arg.LeaseSeconds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ClaimNextFactEmbeddingJobsRow{}
+	for rows.Next() {
+		var i ClaimNextFactEmbeddingJobsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.DocumentFactID,
+			&i.DocumentID,
+			&i.ContentHash,
+			&i.ProfileName,
+			&i.ProfileVersion,
+			&i.Attempts,
+			&i.MaxAttempts,
+			&i.FactKey,
+			&i.FactType,
+			&i.ValueText,
+			&i.ValidTo,
+			&i.DeletedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const completeExtractionJob = `-- name: CompleteExtractionJob :exec
 UPDATE extraction_jobs
 SET status = 'completed',
@@ -91,6 +183,46 @@ WHERE id = $1
 func (q *Queries) CompleteExtractionJob(ctx context.Context, id int64) error {
 	_, err := q.db.Exec(ctx, completeExtractionJob, id)
 	return err
+}
+
+const countExtractionJobsByStatus = `-- name: CountExtractionJobsByStatus :many
+SELECT status, COUNT(*)::bigint AS count
+FROM extraction_jobs
+WHERE ($1::text IS NULL OR job_kind = $1::text)
+  AND ($2::text IS NULL OR document_id = $2::text)
+  AND ($3::text IS NULL OR profile_name = $3::text)
+GROUP BY status
+`
+
+type CountExtractionJobsByStatusParams struct {
+	JobKind     pgtype.Text `json:"job_kind"`
+	DocumentID  pgtype.Text `json:"document_id"`
+	ProfileName pgtype.Text `json:"profile_name"`
+}
+
+type CountExtractionJobsByStatusRow struct {
+	Status string `json:"status"`
+	Count  int64  `json:"count"`
+}
+
+func (q *Queries) CountExtractionJobsByStatus(ctx context.Context, arg CountExtractionJobsByStatusParams) ([]CountExtractionJobsByStatusRow, error) {
+	rows, err := q.db.Query(ctx, countExtractionJobsByStatus, arg.JobKind, arg.DocumentID, arg.ProfileName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CountExtractionJobsByStatusRow{}
+	for rows.Next() {
+		var i CountExtractionJobsByStatusRow
+		if err := rows.Scan(&i.Status, &i.Count); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const enqueueExtractionJob = `-- name: EnqueueExtractionJob :exec
@@ -120,6 +252,109 @@ func (q *Queries) EnqueueExtractionJob(ctx context.Context, arg EnqueueExtractio
 		arg.DedupeKey,
 	)
 	return err
+}
+
+const enqueueFactEmbeddingJob = `-- name: EnqueueFactEmbeddingJob :exec
+INSERT INTO extraction_jobs (
+    job_kind, document_fact_id, content_hash, document_id, revision_id,
+    profile_name, profile_version, dedupe_key
+)
+SELECT 'embed_fact',
+       $1::bigint,
+       $2::text,
+       $3::text,
+       $4::bigint,
+       $5::text,
+       $6::int,
+       $7::text
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM embeddings e
+    WHERE e.document_fact_id = $1::bigint
+      AND e.model = $5::text
+      AND e.dims = $6::int
+)
+ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running', 'batched') DO NOTHING
+`
+
+type EnqueueFactEmbeddingJobParams struct {
+	DocumentFactID int64       `json:"document_fact_id"`
+	ContentHash    pgtype.Text `json:"content_hash"`
+	DocumentID     string      `json:"document_id"`
+	RevisionID     pgtype.Int8 `json:"revision_id"`
+	Model          string      `json:"model"`
+	Dims           int32       `json:"dims"`
+	DedupeKey      string      `json:"dedupe_key"`
+}
+
+func (q *Queries) EnqueueFactEmbeddingJob(ctx context.Context, arg EnqueueFactEmbeddingJobParams) error {
+	_, err := q.db.Exec(ctx, enqueueFactEmbeddingJob,
+		arg.DocumentFactID,
+		arg.ContentHash,
+		arg.DocumentID,
+		arg.RevisionID,
+		arg.Model,
+		arg.Dims,
+		arg.DedupeKey,
+	)
+	return err
+}
+
+const enqueueIdleFactEmbeddingBackfill = `-- name: EnqueueIdleFactEmbeddingBackfill :execrows
+WITH candidates AS (
+    SELECT df.id AS document_fact_id,
+           df.document_id
+    FROM document_facts df
+    JOIN documents d ON d.id = df.document_id
+    WHERE d.deleted_at IS NULL
+      AND df.valid_to IS NULL
+      AND df.fact_type IN ('statement', 'string')
+      AND df.value_text IS NOT NULL
+      AND btrim(df.value_text) <> ''
+      AND NOT EXISTS (
+          SELECT 1
+          FROM embeddings e
+          WHERE e.document_fact_id = df.id
+            AND e.model = $1::text
+            AND e.dims = $2::int
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM extraction_jobs j
+          WHERE j.job_kind = 'embed_fact'
+            AND j.document_fact_id = df.id
+            AND j.profile_name = $1::text
+            AND j.profile_version = $2::int
+            AND j.status IN ('pending', 'running', 'failed')
+      )
+    ORDER BY df.id ASC
+    LIMIT $3::int
+)
+INSERT INTO extraction_jobs (
+    job_kind, document_fact_id, document_id, profile_name, profile_version, dedupe_key
+)
+SELECT 'embed_fact',
+       c.document_fact_id,
+       c.document_id,
+       $1::text,
+       $2::int,
+       'embed_fact:' || c.document_fact_id::text || ':' || $1::text || ':' || $2::text
+FROM candidates c
+ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running', 'batched') DO NOTHING
+`
+
+type EnqueueIdleFactEmbeddingBackfillParams struct {
+	Model     string `json:"model"`
+	Dims      int32  `json:"dims"`
+	LimitRows int32  `json:"limit_rows"`
+}
+
+func (q *Queries) EnqueueIdleFactEmbeddingBackfill(ctx context.Context, arg EnqueueIdleFactEmbeddingBackfillParams) (int64, error) {
+	result, err := q.db.Exec(ctx, enqueueIdleFactEmbeddingBackfill, arg.Model, arg.Dims, arg.LimitRows)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const failExhaustedExpiredJobs = `-- name: FailExhaustedExpiredJobs :execrows
@@ -240,6 +475,96 @@ func (q *Queries) ListBackfillTargets(ctx context.Context, arg ListBackfillTarge
 			&i.RevisionID,
 			&i.ContentHash,
 			&i.ContentKind,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listExtractionJobs = `-- name: ListExtractionJobs :many
+SELECT id, job_kind, content_hash, document_id, revision_id, document_fact_id,
+       profile_name, profile_version, status, attempts, max_attempts,
+       last_error, dedupe_key, batch_id, next_run_at, locked_until, created_at, updated_at
+FROM extraction_jobs
+WHERE ($1::text IS NULL OR status = $1::text)
+  AND ($2::text IS NULL OR job_kind = $2::text)
+  AND ($3::text IS NULL OR document_id = $3::text)
+  AND ($4::text IS NULL OR profile_name = $4::text)
+ORDER BY id DESC
+LIMIT $6::int
+OFFSET $5::int
+`
+
+type ListExtractionJobsParams struct {
+	Status      pgtype.Text `json:"status"`
+	JobKind     pgtype.Text `json:"job_kind"`
+	DocumentID  pgtype.Text `json:"document_id"`
+	ProfileName pgtype.Text `json:"profile_name"`
+	OffsetRows  int32       `json:"offset_rows"`
+	LimitRows   int32       `json:"limit_rows"`
+}
+
+type ListExtractionJobsRow struct {
+	ID             int64              `json:"id"`
+	JobKind        string             `json:"job_kind"`
+	ContentHash    pgtype.Text        `json:"content_hash"`
+	DocumentID     pgtype.Text        `json:"document_id"`
+	RevisionID     pgtype.Int8        `json:"revision_id"`
+	DocumentFactID pgtype.Int8        `json:"document_fact_id"`
+	ProfileName    string             `json:"profile_name"`
+	ProfileVersion int32              `json:"profile_version"`
+	Status         string             `json:"status"`
+	Attempts       int32              `json:"attempts"`
+	MaxAttempts    int32              `json:"max_attempts"`
+	LastError      pgtype.Text        `json:"last_error"`
+	DedupeKey      string             `json:"dedupe_key"`
+	BatchID        pgtype.Int8        `json:"batch_id"`
+	NextRunAt      pgtype.Timestamptz `json:"next_run_at"`
+	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) ListExtractionJobs(ctx context.Context, arg ListExtractionJobsParams) ([]ListExtractionJobsRow, error) {
+	rows, err := q.db.Query(ctx, listExtractionJobs,
+		arg.Status,
+		arg.JobKind,
+		arg.DocumentID,
+		arg.ProfileName,
+		arg.OffsetRows,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListExtractionJobsRow{}
+	for rows.Next() {
+		var i ListExtractionJobsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.JobKind,
+			&i.ContentHash,
+			&i.DocumentID,
+			&i.RevisionID,
+			&i.DocumentFactID,
+			&i.ProfileName,
+			&i.ProfileVersion,
+			&i.Status,
+			&i.Attempts,
+			&i.MaxAttempts,
+			&i.LastError,
+			&i.DedupeKey,
+			&i.BatchID,
+			&i.NextRunAt,
+			&i.LockedUntil,
+			&i.CreatedAt,
+			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}

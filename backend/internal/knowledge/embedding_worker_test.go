@@ -1,0 +1,268 @@
+package knowledge_test
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"knowledge/backend/internal/knowledge"
+	"knowledge/backend/internal/llmclient"
+)
+
+type fakeFactEmbedder struct {
+	calls []llmclient.EmbeddingsRequest
+	fn    func(ctx context.Context, req llmclient.EmbeddingsRequest) ([][]float32, error)
+}
+
+func (f *fakeFactEmbedder) CreateEmbeddings(ctx context.Context, req llmclient.EmbeddingsRequest) ([][]float32, error) {
+	f.calls = append(f.calls, req)
+	if f.fn != nil {
+		return f.fn(ctx, req)
+	}
+	out := make([][]float32, len(req.Input))
+	for i := range req.Input {
+		out[i] = []float32{float32(i + 1), 0.5, 0.25, 0.125}
+	}
+	return out, nil
+}
+
+func TestEmbeddingWorker_AutoEnqueueAndBatch(t *testing.T) {
+	svc, pool := openTestService(t)
+	ctx := context.Background()
+
+	svc.SetEmbeddingConfig("embedding-gemma", 4)
+
+	_, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+		DocumentID:     "emb-doc-1",
+		Source:         "test",
+		SourceRevision: "r1",
+		Contents: []knowledge.ContentInput{
+			{ContentHash: "c1", Kind: knowledge.ContentKindText, TextBody: "Sunny flat with balcony"},
+		},
+		DeterministicFacts: []knowledge.FactInput{
+			{ContentHash: "c1", FactKey: "feature", FactType: knowledge.FactTypeStatement, ValueText: strPtr("balcony")},
+			{ContentHash: "c1", FactKey: "district", FactType: knowledge.FactTypeString, ValueText: strPtr("central")},
+			{ContentHash: "c1", FactKey: "price", FactType: knowledge.FactTypeNumber, ValueNum: numPtr(1000)},
+			{ContentHash: "c1", FactKey: "pets_allowed", FactType: knowledge.FactTypeBool, ValueBool: boolPtr(true)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+
+	// Only statement and string facts should enqueue embed_fact jobs.
+	jobsRes, err := svc.ListJobs(ctx, knowledge.ListJobsFilter{JobKind: "embed_fact"})
+	if err != nil {
+		t.Fatalf("list jobs: %v", err)
+	}
+	if len(jobsRes.Jobs) != 2 || jobsRes.Counts["pending"] != 2 {
+		t.Fatalf("expected 2 pending embed_fact jobs, got len=%d counts=%v", len(jobsRes.Jobs), jobsRes.Counts)
+	}
+
+	// ExtractionWorker must NOT claim embed_fact jobs.
+	extWorker := knowledge.NewExtractionWorker(svc, nil, nil)
+	processedExt, err := extWorker.ProcessOne(ctx)
+	if err != nil || processedExt {
+		t.Fatalf("expected ExtractionWorker to skip embed_fact jobs, got processed=%v err=%v", processedExt, err)
+	}
+
+	embedder := &fakeFactEmbedder{}
+	worker := knowledge.NewEmbeddingWorker(svc, embedder, nil, knowledge.EmbeddingWorkerConfig{
+		Model:     "embedding-gemma",
+		Dims:      4,
+		BatchSize: 32,
+	})
+
+	n, err := worker.ProcessBatch(ctx)
+	if err != nil || n != 2 {
+		t.Fatalf("ProcessBatch failed: n=%d err=%v", n, err)
+	}
+	if len(embedder.calls) != 1 {
+		t.Fatalf("expected 1 batched embedding call, got %d", len(embedder.calls))
+	}
+	call := embedder.calls[0]
+	if call.Model != "embedding-gemma" || call.Dimensions != 4 || call.TaskType != llmclient.TaskTypeRetrievalDocument || !call.Truncate {
+		t.Fatalf("unexpected embedding request config: %+v", call)
+	}
+	if len(call.Input) != 2 || call.Input[0] != "feature: balcony" || call.Input[1] != "district: central" {
+		t.Fatalf("unexpected formatted inputs: %+v", call.Input)
+	}
+
+	// Verify embeddings are stored and jobs are completed.
+	var embCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM embeddings WHERE target_kind = 'fact' AND model = 'embedding-gemma' AND dims = 4`).Scan(&embCount); err != nil {
+		t.Fatalf("count embeddings: %v", err)
+	}
+	if embCount != 2 {
+		t.Fatalf("expected 2 stored fact embeddings, got %d", embCount)
+	}
+
+	jobsRes, err = svc.ListJobs(ctx, knowledge.ListJobsFilter{JobKind: "embed_fact"})
+	if err != nil {
+		t.Fatalf("list jobs after batch: %v", err)
+	}
+	if jobsRes.Counts["completed"] != 2 {
+		t.Fatalf("expected 2 completed embed_fact jobs, got %v", jobsRes.Counts)
+	}
+}
+
+func TestEmbeddingWorker_StaleClosedFact(t *testing.T) {
+	svc, _ := openTestService(t)
+	ctx := context.Background()
+
+	svc.SetEmbeddingConfig("embedding-gemma", 4)
+
+	_, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+		DocumentID:     "stale-emb-doc",
+		SourceRevision: "r1",
+		Contents: []knowledge.ContentInput{
+			{ContentHash: "c-old", Kind: knowledge.ContentKindText, TextBody: "has pool"},
+		},
+		DeterministicFacts: []knowledge.FactInput{
+			{ContentHash: "c-old", FactKey: "feature", FactType: knowledge.FactTypeStatement, ValueText: strPtr("pool")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ingest r1: %v", err)
+	}
+
+	// Rev-2 removes c-old, immediately closing the fact before EmbeddingWorker runs.
+	_, err = svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+		DocumentID:     "stale-emb-doc",
+		SourceRevision: "r2",
+		Contents:       []knowledge.ContentInput{},
+	})
+	if err != nil {
+		t.Fatalf("ingest r2: %v", err)
+	}
+
+	embedder := &fakeFactEmbedder{}
+	worker := knowledge.NewEmbeddingWorker(svc, embedder, nil, knowledge.EmbeddingWorkerConfig{
+		Model: "embedding-gemma",
+		Dims:  4,
+	})
+	n, err := worker.ProcessBatch(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("ProcessBatch failed: n=%d err=%v", n, err)
+	}
+	if len(embedder.calls) != 0 {
+		t.Fatalf("expected 0 embedding calls for stale fact, got %d", len(embedder.calls))
+	}
+
+	jobsRes, err := svc.ListJobs(ctx, knowledge.ListJobsFilter{JobKind: "embed_fact"})
+	if err != nil {
+		t.Fatalf("list jobs: %v", err)
+	}
+	if jobsRes.Counts["stale"] != 1 {
+		t.Fatalf("expected 1 stale embed_fact job, got %v", jobsRes.Counts)
+	}
+}
+
+func TestEmbeddingWorker_IdleBackfill(t *testing.T) {
+	svc, pool := openTestService(t)
+	ctx := context.Background()
+
+	// Ingest facts WITHOUT embedding config enabled (simulating pre-existing data).
+	_, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+		DocumentID:     "backfill-doc",
+		SourceRevision: "r1",
+		Contents: []knowledge.ContentInput{
+			{ContentHash: "c1", Kind: knowledge.ContentKindText, TextBody: "Quiet street"},
+		},
+		DeterministicFacts: []knowledge.FactInput{
+			{ContentHash: "c1", FactKey: "note", FactType: knowledge.FactTypeStatement, ValueText: strPtr("quiet street")},
+			{ContentHash: "c1", FactKey: "area", FactType: knowledge.FactTypeNumber, ValueNum: numPtr(55)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+
+	embedder := &fakeFactEmbedder{}
+	worker := knowledge.NewEmbeddingWorker(svc, embedder, nil, knowledge.EmbeddingWorkerConfig{
+		Model: "embedding-gemma",
+		Dims:  4,
+	})
+
+	// First idle ProcessBatch should discover and backfill the missing statement fact.
+	n, err := worker.ProcessBatch(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("idle backfill ProcessBatch failed: n=%d err=%v", n, err)
+	}
+	if len(embedder.calls) != 1 || len(embedder.calls[0].Input) != 1 || embedder.calls[0].Input[0] != "note: quiet street" {
+		t.Fatalf("unexpected backfill calls: %+v", embedder.calls)
+	}
+
+	// Second ProcessBatch should find nothing left to backfill.
+	n, err = worker.ProcessBatch(ctx)
+	if err != nil || n != 0 {
+		t.Fatalf("expected 0 jobs on second idle pass, got n=%d err=%v", n, err)
+	}
+
+	var embCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM embeddings WHERE model = 'embedding-gemma'`).Scan(&embCount); err != nil {
+		t.Fatalf("count embeddings: %v", err)
+	}
+	if embCount != 1 {
+		t.Fatalf("expected 1 backfilled embedding, got %d", embCount)
+	}
+}
+
+func TestEmbeddingWorker_RetryAndSingleItemFallback(t *testing.T) {
+	svc, _ := openTestService(t)
+	ctx := context.Background()
+
+	svc.SetEmbeddingConfig("embedding-gemma", 4)
+
+	_, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+		DocumentID:     "fallback-doc",
+		SourceRevision: "r1",
+		Contents: []knowledge.ContentInput{
+			{ContentHash: "c1", Kind: knowledge.ContentKindText, TextBody: "data"},
+		},
+		DeterministicFacts: []knowledge.FactInput{
+			{ContentHash: "c1", FactKey: "good", FactType: knowledge.FactTypeStatement, ValueText: strPtr("valid text")},
+			{ContentHash: "c1", FactKey: "bad", FactType: knowledge.FactTypeStatement, ValueText: strPtr("poison input")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+
+	embedder := &fakeFactEmbedder{
+		fn: func(_ context.Context, req llmclient.EmbeddingsRequest) ([][]float32, error) {
+			for _, in := range req.Input {
+				if strings.Contains(in, "poison") {
+					return nil, &llmclient.APIError{StatusCode: http.StatusBadRequest, Code: "invalid_input", Message: "bad text"}
+				}
+			}
+			out := make([][]float32, len(req.Input))
+			for i := range req.Input {
+				out[i] = []float32{1, 0, 0, 0}
+			}
+			return out, nil
+		},
+	}
+
+	worker := knowledge.NewEmbeddingWorker(svc, embedder, nil, knowledge.EmbeddingWorkerConfig{
+		Model:     "embedding-gemma",
+		Dims:      4,
+		RetryBase: 10 * time.Millisecond,
+	})
+
+	_, err = worker.ProcessBatch(ctx)
+	if err == nil {
+		t.Fatalf("expected error from poison item")
+	}
+
+	// One valid fact should complete via single-item fallback, and only the poison fact should fail.
+	jobsRes, err := svc.ListJobs(ctx, knowledge.ListJobsFilter{JobKind: "embed_fact"})
+	if err != nil {
+		t.Fatalf("list jobs: %v", err)
+	}
+	if jobsRes.Counts["completed"] != 1 || jobsRes.Counts["failed"] != 1 {
+		t.Fatalf("expected 1 completed and 1 failed job, got %v", jobsRes.Counts)
+	}
+}

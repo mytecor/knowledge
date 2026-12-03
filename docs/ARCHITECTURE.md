@@ -197,7 +197,7 @@ sequenceDiagram
 ### Endpoints
 | Method & Path | Description |
 | --- | --- |
-| `GET /healthz` | Health check |
+| `GET /healthz` | Health check (pings PostgreSQL, returns `503` if unavailable) |
 | `POST /v1/documents/{id}/revisions` | Ingest revision, diff content, invalidate facts, enqueue jobs |
 | `GET /v1/documents/{id}` | Document snapshot (`?as_of=RFC3339`, `?history=true`) |
 | `DELETE /v1/documents/{id}` | Soft-delete document and close all active facts |
@@ -207,6 +207,7 @@ sequenceDiagram
 | `POST /v1/embeddings` | Store vector embeddings |
 | `POST /v1/search` | Combined search (exact, spatial, vector, temporal, 3VL) |
 | `GET /v1/events` | Cursor-based event stream (`after`, `limit`, `type`, `document_id`) |
+| `GET /v1/jobs` | Inspect `extraction_jobs` queue (`status`, `job_kind`, `document_id`, `profile_name`, `limit`, `offset`) + status counts |
 
 ### Environment Variables
 | Variable | Default | Description |
@@ -220,3 +221,9 @@ sequenceDiagram
 | `LLM_BATCH_SIZE` | `100` | Max jobs per batch |
 | `LLM_BATCH_COLLECT_INTERVAL` | `15s` | Batch collection interval |
 | `LLM_BATCH_POLL_INTERVAL` | `10s` | Batch polling and import interval |
+| `EMBEDDING_MODEL` | *(empty)* | Enables independent `embed_fact` worker for active `statement`/`string` facts (with idle background backfill) |
+| `EMBEDDING_BASE_URL` | `LLM_BASE_URL` | Base URL for `POST /v1/embeddings` (falls back to `LLM_BASE_URL`) |
+| `EMBEDDING_API_KEY` | `LLM_API_KEY` | Bearer token for embeddings API (falls back to `LLM_API_KEY`) |
+| `EMBEDDING_DIMS` | `768` | Requested embedding vector dimensionality |
+| `EMBEDDING_BATCH_SIZE` | `32` | Max `embed_fact` jobs per `/v1/embeddings` request (capped at 64) |
+| `EMBEDDING_POLL_INTERVAL` | `2s` | Polling interval when no `embed_fact` jobs are pending |

@@ -6,7 +6,7 @@ The core `knowledge` service is built with Go, PostgreSQL (`PostGIS` + `pgvector
 
 ## HTTP API
 
-- `GET /healthz` — health check
+- `GET /healthz` — health check (verifies PostgreSQL connectivity)
 - `POST /v1/documents/{id}/revisions` — ingest a document revision, diff content, immediately invalidate unsupported facts, and reuse cached `content_facts`
 - `GET /v1/documents/{id}` — current document snapshot (`?as_of=RFC3339` for point-in-time snapshot, `?history=true` for full fact history)
 - `DELETE /v1/documents/{id}` — delete document, revoke evidences, and close active facts
@@ -16,6 +16,7 @@ The core `knowledge` service is built with Go, PostgreSQL (`PostGIS` + `pgvector
 - `POST /v1/embeddings` — store fact and content embeddings (`pgvector`)
 - `POST /v1/search` — search with exact typed filters, spatial (`PostGIS`), vector (`pgvector`), temporal (`as_of`), and three-valued boolean logic (`matched` / `not_matched` / `unknown`)
 - `GET /v1/events?after=<seq>&limit=<n>` — stateless cursor-based HTTP event stream (consumers manage their own cursors)
+- `GET /v1/jobs` — inspect `extraction_jobs` queue with filters (`status`, `job_kind`, `document_id`, `profile_name`, `limit`, `offset`) and status counts
 
 ## Local Setup
 

@@ -116,4 +116,18 @@ func TestHTTPAPI_EndToEnd(t *testing.T) {
 	if bfRes.MatchedTargets != 1 || bfRes.EnqueuedCount != 1 {
 		t.Fatalf("unexpected backfill result: %+v", bfRes)
 	}
+
+	// 6. Ops queue monitoring (GET /v1/jobs)
+	resp, err = http.Get(srv.URL + "/v1/jobs?job_kind=extract_facts&status=pending&document_id=http-doc-1")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/jobs failed: status=%v err=%v", resp.StatusCode, err)
+	}
+	var jobsRes knowledge.JobListResult
+	if err := json.NewDecoder(resp.Body).Decode(&jobsRes); err != nil {
+		t.Fatalf("decode jobs: %v", err)
+	}
+	resp.Body.Close()
+	if len(jobsRes.Jobs) != 1 || jobsRes.Jobs[0].JobKind != "extract_facts" || jobsRes.Jobs[0].ProfileName != "llm_text" || jobsRes.Counts["pending"] != 1 {
+		t.Fatalf("unexpected jobs response: %+v", jobsRes)
+	}
 }

@@ -144,6 +144,7 @@ type ExtractionJob struct {
 	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
 	MaxAttempts    int32              `json:"max_attempts"`
 	BatchID        pgtype.Int8        `json:"batch_id"`
+	DocumentFactID pgtype.Int8        `json:"document_fact_id"`
 }
 
 type ExtractionProfile struct {
