@@ -145,3 +145,31 @@ SELECT id, document_fact_id, document_id, revision_id, content_hash, content_fac
 FROM fact_evidences
 WHERE document_fact_id = ANY($1::bigint[])
 ORDER BY id;
+
+-- name: UpsertContentExtraction :exec
+INSERT INTO content_extractions (content_hash, profile_name, profile_version, fact_count, extracted_at)
+VALUES ($1, $2, $3, $4, now())
+ON CONFLICT (content_hash, profile_name, profile_version) DO UPDATE
+SET fact_count = EXCLUDED.fact_count,
+    extracted_at = now();
+
+-- name: ListContentExtractionsByHash :many
+SELECT content_hash, profile_name, profile_version, fact_count, extracted_at
+FROM content_extractions
+WHERE content_hash = $1;
+
+-- name: GetContentExtraction :one
+SELECT content_hash, profile_name, profile_version, fact_count, extracted_at
+FROM content_extractions
+WHERE content_hash = $1 AND profile_name = $2 AND profile_version = $3;
+
+-- name: RevokeSupersededProfileEvidences :execrows
+UPDATE fact_evidences
+SET active = false,
+    revoked_at = now(),
+    revoked_reason = $5
+WHERE document_id = $1
+  AND content_hash = $2
+  AND profile_name = $3
+  AND profile_version <> $4
+  AND active = true;

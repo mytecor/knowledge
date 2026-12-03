@@ -96,7 +96,7 @@ func (q *Queries) CompleteExtractionJob(ctx context.Context, id int64) error {
 const enqueueExtractionJob = `-- name: EnqueueExtractionJob :exec
 INSERT INTO extraction_jobs (job_kind, content_hash, document_id, revision_id, profile_name, profile_version, dedupe_key)
 VALUES ($1, $2, $3, $4, $5, $6, $7)
-ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running') DO NOTHING
+ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running', 'batched') DO NOTHING
 `
 
 type EnqueueExtractionJobParams struct {
@@ -159,6 +159,96 @@ type FailExtractionJobParams struct {
 func (q *Queries) FailExtractionJob(ctx context.Context, arg FailExtractionJobParams) error {
 	_, err := q.db.Exec(ctx, failExtractionJob, arg.ID, arg.LastError)
 	return err
+}
+
+const listBackfillTargets = `-- name: ListBackfillTargets :many
+SELECT DISTINCT ON (d.id, rc.content_hash)
+       d.id AS document_id,
+       d.current_revision_id AS revision_id,
+       rc.content_hash,
+       c.kind AS content_kind
+FROM documents d
+JOIN revision_contents rc ON rc.revision_id = d.current_revision_id
+JOIN contents c ON c.content_hash = rc.content_hash
+WHERE d.deleted_at IS NULL
+  AND d.current_revision_id IS NOT NULL
+  AND ($1::text = 'any' OR c.kind = $1::text)
+  AND ($2::text IS NULL OR d.source = $2::text)
+  AND ($3::text[] IS NULL OR d.id = ANY($3::text[]))
+  AND (
+      NOT $4::bool
+      OR (
+          NOT EXISTS (
+              SELECT 1
+              FROM fact_evidences fe
+              WHERE fe.document_id = d.id
+                AND fe.content_hash = rc.content_hash
+                AND fe.profile_name = $5::text
+                AND fe.profile_version = $6::int
+                AND fe.active = true
+          )
+          AND NOT EXISTS (
+              SELECT 1
+              FROM content_extractions ce
+              WHERE ce.content_hash = rc.content_hash
+                AND ce.profile_name = $5::text
+                AND ce.profile_version = $6::int
+                AND ce.fact_count = 0
+          )
+      )
+  )
+ORDER BY d.id, rc.content_hash
+LIMIT $7::int
+`
+
+type ListBackfillTargetsParams struct {
+	ContentKind    string      `json:"content_kind"`
+	Source         pgtype.Text `json:"source"`
+	DocumentIds    []string    `json:"document_ids"`
+	OnlyMissing    bool        `json:"only_missing"`
+	ProfileName    string      `json:"profile_name"`
+	ProfileVersion int32       `json:"profile_version"`
+	LimitRows      int32       `json:"limit_rows"`
+}
+
+type ListBackfillTargetsRow struct {
+	DocumentID  string      `json:"document_id"`
+	RevisionID  pgtype.Int8 `json:"revision_id"`
+	ContentHash string      `json:"content_hash"`
+	ContentKind string      `json:"content_kind"`
+}
+
+func (q *Queries) ListBackfillTargets(ctx context.Context, arg ListBackfillTargetsParams) ([]ListBackfillTargetsRow, error) {
+	rows, err := q.db.Query(ctx, listBackfillTargets,
+		arg.ContentKind,
+		arg.Source,
+		arg.DocumentIds,
+		arg.OnlyMissing,
+		arg.ProfileName,
+		arg.ProfileVersion,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListBackfillTargetsRow{}
+	for rows.Next() {
+		var i ListBackfillTargetsRow
+		if err := rows.Scan(
+			&i.DocumentID,
+			&i.RevisionID,
+			&i.ContentHash,
+			&i.ContentKind,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const listPendingExtractionJobs = `-- name: ListPendingExtractionJobs :many

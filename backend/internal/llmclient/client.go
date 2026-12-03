@@ -3,11 +3,13 @@ package llmclient
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -96,6 +98,118 @@ func NewClient(cfg Config) *Client {
 		defaultModel: model,
 		httpClient:   httpClient,
 	}
+}
+
+// DefaultModel returns the configured default model name.
+func (c *Client) DefaultModel() string {
+	return c.defaultModel
+}
+
+// ChatCompletions sends an OpenAI-compatible /v1/chat/completions request body
+// (supporting GLiNER, LLM structured outputs, and VLM multimodal messages) and
+// returns choices[0].message.content.
+func (c *Client) ChatCompletions(ctx context.Context, reqBody map[string]any) (string, error) {
+	if c.baseURL == "" {
+		return "", errors.New("llm base URL is not configured")
+	}
+	if len(reqBody) == 0 {
+		return "", errors.New("request body is required")
+	}
+
+	bodyCopy := make(map[string]any, len(reqBody)+1)
+	for k, v := range reqBody {
+		bodyCopy[k] = v
+	}
+	if model, _ := bodyCopy["model"].(string); strings.TrimSpace(model) == "" {
+		bodyCopy["model"] = c.defaultModel
+	}
+
+	payload, err := json.Marshal(bodyCopy)
+	if err != nil {
+		return "", fmt.Errorf("marshal chat completions request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/chat/completions", bytes.NewReader(payload))
+	if err != nil {
+		return "", fmt.Errorf("create request: %w", err)
+	}
+	c.setCommonHeaders(req, true)
+
+	body, status, err := c.do(req)
+	if err != nil {
+		return "", err
+	}
+
+	var parsed chatCompletionResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		if status >= 400 {
+			return "", &APIError{StatusCode: status, Message: strings.TrimSpace(string(body))}
+		}
+		return "", fmt.Errorf("decode llm api response: %w", err)
+	}
+
+	if status >= 400 {
+		apiErr := &APIError{StatusCode: status, Message: http.StatusText(status)}
+		if parsed.Error != nil {
+			apiErr.Code = parsed.Error.Code
+			apiErr.Message = parsed.Error.Message
+		}
+		return "", apiErr
+	}
+
+	if len(parsed.Choices) == 0 {
+		return "", errors.New("llm api returned empty choices")
+	}
+	return parsed.Choices[0].Message.Content, nil
+}
+
+// FetchImageAsDataURI downloads an image from an http(s) URL and encodes it as
+// a base64 data URI. Local file paths and non-HTTP(S) schemes are rejected.
+func (c *Client) FetchImageAsDataURI(ctx context.Context, rawURL string, fallbackMIME string) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if strings.HasPrefix(trimmed, "data:") {
+		return trimmed, nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("inline image requires http(s) URL or data URI, got %q", rawURL)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, trimmed, nil)
+	if err != nil {
+		return "", fmt.Errorf("create image fetch request: %w", err)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("fetch image: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		return "", &APIError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("image fetch failed: %s", http.StatusText(resp.StatusCode))}
+	}
+
+	const maxImageBytes = 16 << 20 // 16 MiB
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read image body: %w", err)
+	}
+	if len(data) > maxImageBytes {
+		return "", fmt.Errorf("image exceeds maximum size of %d bytes", maxImageBytes)
+	}
+	if len(data) == 0 {
+		return "", errors.New("fetched image is empty")
+	}
+
+	mimeType := strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0])
+	if mimeType == "" || mimeType == "application/octet-stream" {
+		if strings.TrimSpace(fallbackMIME) != "" {
+			mimeType = strings.TrimSpace(fallbackMIME)
+		} else {
+			mimeType = http.DetectContentType(data)
+		}
+	}
+	return "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data), nil
 }
 
 // ExtractGLiNER sends text and a GLiNER schema to /v1/chat/completions and returns

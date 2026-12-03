@@ -92,3 +92,56 @@ func TestExtractGLiNER_Busy429IsRetryable(t *testing.T) {
 		t.Fatalf("expected retryable busy error, got %+v", apiErr)
 	}
 }
+
+func TestChatCompletions_ModelOverrideAndResponseFormat(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Fatalf("decode req: %v", err)
+		}
+		_, _ = w.Write([]byte(`{"id":"c1","choices":[{"index":0,"message":{"role":"assistant","content":"{\"facts\":[]}"}}]}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient(Config{BaseURL: srv.URL, Model: "default-model"})
+	out, err := client.ChatCompletions(context.Background(), map[string]any{
+		"model":    "qwen2.5-vl-72b",
+		"messages": []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if err != nil {
+		t.Fatalf("ChatCompletions: %v", err)
+	}
+	if out != `{"facts":[]}` {
+		t.Fatalf("unexpected content: %q", out)
+	}
+	if gotBody["model"] != "qwen2.5-vl-72b" {
+		t.Fatalf("expected model override, got %v", gotBody["model"])
+	}
+}
+
+func TestFetchImageAsDataURI(t *testing.T) {
+	imgBytes := []byte("\x89PNG\r\n\x1a\nfake-png-bytes")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "image/png; charset=binary")
+		_, _ = w.Write(imgBytes)
+	}))
+	defer srv.Close()
+
+	client := NewClient(Config{BaseURL: srv.URL})
+
+	uri, err := client.FetchImageAsDataURI(context.Background(), srv.URL+"/photo.png", "")
+	if err != nil {
+		t.Fatalf("FetchImageAsDataURI: %v", err)
+	}
+	if len(uri) == 0 || uri[:len("data:image/png;base64,")] != "data:image/png;base64," {
+		t.Fatalf("unexpected data URI: %q", uri)
+	}
+
+	// Reject local file paths for security.
+	if _, err := client.FetchImageAsDataURI(context.Background(), "/etc/passwd", ""); err == nil {
+		t.Fatalf("expected error for local file path")
+	}
+	if _, err := client.FetchImageAsDataURI(context.Background(), "file:///etc/passwd", ""); err == nil {
+		t.Fatalf("expected error for file:// URI")
+	}
+}

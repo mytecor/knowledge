@@ -93,4 +93,27 @@ func TestHTTPAPI_EndToEnd(t *testing.T) {
 	if len(ep.Events) != 1 || ep.NextCursor != ep.Events[0].Seq {
 		t.Fatalf("unexpected event page: %+v", ep)
 	}
+
+	// 5. Upsert profile + explicit Backfill API
+	profBody := `{"name":"llm_text","version":1,"content_kind":"text","active":true,"config":{"extractor":"llm","model":"gpt-4o-mini"}}`
+	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/v1/profiles", bytes.NewBufferString(profBody))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("put profile failed: resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+
+	resp, err = http.Post(srv.URL+"/v1/profiles/llm_text/1/backfill", "application/json", nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("backfill failed: status=%v err=%v", resp.StatusCode, err)
+	}
+	var bfRes knowledge.BackfillProfileResult
+	if err := json.NewDecoder(resp.Body).Decode(&bfRes); err != nil {
+		t.Fatalf("decode backfill: %v", err)
+	}
+	resp.Body.Close()
+	if bfRes.MatchedTargets != 1 || bfRes.EnqueuedCount != 1 {
+		t.Fatalf("unexpected backfill result: %+v", bfRes)
+	}
 }

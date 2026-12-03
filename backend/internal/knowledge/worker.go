@@ -2,7 +2,6 @@ package knowledge
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -29,16 +28,11 @@ type GLiNERExtractor interface {
 	) (map[string]any, error)
 }
 
-// GLiNERProfileConfig is the expected JSON config inside extraction_profiles.config
-// for profiles that use GLiNER or chat completions via an OpenAI-compatible API.
-type GLiNERProfileConfig struct {
-	Extractor         string         `json:"extractor"` // "gliner" (default) or "llm"
-	Model             string         `json:"model,omitempty"`
-	SystemPrompt      string         `json:"system_prompt,omitempty"`
-	Schema            map[string]any `json:"schema,omitempty"`
-	Threshold         float64        `json:"threshold,omitempty"`
-	IncludeConfidence bool           `json:"include_confidence,omitempty"`
-	IncludeSpans      bool           `json:"include_spans,omitempty"`
+// ChatExtractor abstracts generic OpenAI-compatible /v1/chat/completions calls
+// for GLiNER, LLM, and VLM extraction.
+type ChatExtractor interface {
+	ChatCompletions(ctx context.Context, reqBody map[string]any) (string, error)
+	DefaultModel() string
 }
 
 // ExtractionWorker polls PostgreSQL extraction_jobs and runs sync extraction requests.
@@ -150,7 +144,7 @@ func isRetryableExtractionError(err error) bool {
 
 func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtractionJobRow) error {
 	if !job.ContentHash.Valid {
-		return errors.New("job missing content_hash")
+		return fmt.Errorf("%w: job missing content_hash", ErrInvalidInput)
 	}
 	content, err := w.svc.queries.GetContent(ctx, job.ContentHash.String)
 	if err != nil {
@@ -164,31 +158,112 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 		return fmt.Errorf("load profile %s@%d: %w", job.ProfileName, job.ProfileVersion, err)
 	}
 
-	var cfg GLiNERProfileConfig
-	if err := json.Unmarshal(profile.Config, &cfg); err != nil {
-		return fmt.Errorf("parse profile config: %w", err)
-	}
-	if cfg.Extractor != "" && cfg.Extractor != "gliner" {
-		return fmt.Errorf("unsupported profile extractor %q", cfg.Extractor)
-	}
-	if !content.TextBody.Valid || strings.TrimSpace(content.TextBody.String) == "" {
-		// Nothing to extract for non-text content in GLiNER; mark complete.
-		return w.svc.queries.CompleteExtractionJob(ctx, job.ID)
-	}
-
-	raw, err := w.extractor.ExtractGLiNER(
-		ctx,
-		content.TextBody.String,
-		cfg.Schema,
-		cfg.Threshold,
-		cfg.IncludeConfidence,
-		cfg.IncludeSpans,
-	)
+	cfg, err := ParseProfileConfig(profile.Config)
 	if err != nil {
 		return err
 	}
+	ext := cfg.NormalizedExtractor()
 
-	facts := ParseGLiNEROutput(raw)
+	var facts []FactInput
+	switch ext {
+	case ExtractorJSONRules:
+		if content.Kind != string(ContentKindJSON) || len(content.JsonBody) == 0 {
+			_ = w.svc.queries.UpsertContentExtraction(ctx, db.UpsertContentExtractionParams{
+				ContentHash:    job.ContentHash.String,
+				ProfileName:    job.ProfileName,
+				ProfileVersion: job.ProfileVersion,
+				FactCount:      0,
+			})
+			return w.svc.queries.CompleteExtractionJob(ctx, job.ID)
+		}
+		facts, err = ExtractJSONRules(content.JsonBody, cfg.Rules)
+		if err != nil {
+			return err
+		}
+
+	case ExtractorGLiNER:
+		if chat, ok := w.extractor.(ChatExtractor); ok {
+			body, skip, err := BuildExtractionRequestBody(ctx, cfg, chat.DefaultModel(), content, nil)
+			if err != nil {
+				return err
+			}
+			if skip {
+				_ = w.svc.queries.UpsertContentExtraction(ctx, db.UpsertContentExtractionParams{
+					ContentHash:    job.ContentHash.String,
+					ProfileName:    job.ProfileName,
+					ProfileVersion: job.ProfileVersion,
+					FactCount:      0,
+				})
+				return w.svc.queries.CompleteExtractionJob(ctx, job.ID)
+			}
+			rawContent, err := chat.ChatCompletions(ctx, body)
+			if err != nil {
+				return err
+			}
+			facts, err = ParseExtractorOutput(ext, rawContent)
+			if err != nil {
+				return err
+			}
+		} else {
+			if w.extractor == nil {
+				return fmt.Errorf("%w: no extractor client configured", ErrInvalidInput)
+			}
+			text := extractTextForLLM(content)
+			if text == "" {
+				_ = w.svc.queries.UpsertContentExtraction(ctx, db.UpsertContentExtractionParams{
+					ContentHash:    job.ContentHash.String,
+					ProfileName:    job.ProfileName,
+					ProfileVersion: job.ProfileVersion,
+					FactCount:      0,
+				})
+				return w.svc.queries.CompleteExtractionJob(ctx, job.ID)
+			}
+			raw, err := w.extractor.ExtractGLiNER(
+				ctx,
+				text,
+				cfg.Schema,
+				cfg.Threshold,
+				cfg.IncludeConfidence,
+				cfg.IncludeSpans,
+			)
+			if err != nil {
+				return err
+			}
+			facts = ParseGLiNEROutput(raw)
+		}
+
+	case ExtractorLLM, ExtractorVLM:
+		chat, ok := w.extractor.(ChatExtractor)
+		if !ok {
+			return fmt.Errorf("%w: extractor %q requires ChatExtractor client", ErrInvalidInput, ext)
+		}
+		inliner, _ := w.extractor.(ImageInliner)
+		body, skip, err := BuildExtractionRequestBody(ctx, cfg, chat.DefaultModel(), content, inliner)
+		if err != nil {
+			return err
+		}
+		if skip {
+			_ = w.svc.queries.UpsertContentExtraction(ctx, db.UpsertContentExtractionParams{
+				ContentHash:    job.ContentHash.String,
+				ProfileName:    job.ProfileName,
+				ProfileVersion: job.ProfileVersion,
+				FactCount:      0,
+			})
+			return w.svc.queries.CompleteExtractionJob(ctx, job.ID)
+		}
+		rawContent, err := chat.ChatCompletions(ctx, body)
+		if err != nil {
+			return err
+		}
+		facts, err = ParseExtractorOutput(ext, rawContent)
+		if err != nil {
+			return err
+		}
+
+	default:
+		return fmt.Errorf("%w: unsupported profile extractor %q", ErrInvalidInput, ext)
+	}
+
 	req := ApplyExtractionRequest{
 		ContentHash:    job.ContentHash.String,
 		ProfileName:    job.ProfileName,

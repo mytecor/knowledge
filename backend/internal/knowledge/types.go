@@ -109,11 +109,29 @@ type ApplyExtractionRequest struct {
 
 // ApplyExtractionResult reports whether facts were applied or skipped as stale.
 type ApplyExtractionResult struct {
-	ContentHash       string  `json:"content_hash"`
-	StoredContentRows int     `json:"stored_content_rows"`
-	AppliedDocuments  int     `json:"applied_documents"`
-	Stale             bool    `json:"stale"`
-	EventSeqs         []int64 `json:"event_seqs,omitempty"`
+	ContentHash        string  `json:"content_hash"`
+	StoredContentRows  int     `json:"stored_content_rows"`
+	AppliedDocuments   int     `json:"applied_documents"`
+	Stale              bool    `json:"stale"`
+	InvalidatedFactIDs []int64 `json:"invalidated_fact_ids,omitempty"`
+	EventSeqs          []int64 `json:"event_seqs,omitempty"`
+}
+
+// BackfillProfileRequest controls explicit backfill of an extraction profile over existing documents.
+type BackfillProfileRequest struct {
+	Source      string   `json:"source,omitempty"`
+	DocumentIDs []string `json:"document_ids,omitempty"`
+	Limit       int32    `json:"limit,omitempty"`
+	Force       bool     `json:"force,omitempty"`
+}
+
+// BackfillProfileResult summarizes backfill targets reused from cache or enqueued for extraction.
+type BackfillProfileResult struct {
+	ProfileName    string `json:"profile_name"`
+	ProfileVersion int32  `json:"profile_version"`
+	MatchedTargets int    `json:"matched_targets"`
+	ReusedCount    int    `json:"reused_count"`
+	EnqueuedCount  int    `json:"enqueued_count"`
 }
 
 // ExtractionProfile defines a versioned extraction profile.

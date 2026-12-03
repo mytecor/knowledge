@@ -1,0 +1,749 @@
+package knowledge
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"knowledge/backend/internal/db"
+	"knowledge/backend/internal/llmclient"
+)
+
+const (
+	ExtractorGLiNER    = "gliner"
+	ExtractorLLM       = "llm"
+	ExtractorVLM       = "vlm"
+	ExtractorJSONRules = "json_rules"
+)
+
+// ProfileConfig is the expected JSON config inside extraction_profiles.config.
+type ProfileConfig struct {
+	Extractor         string         `json:"extractor"` // "gliner" (default) | "llm" | "vlm" | "json_rules"
+	Model             string         `json:"model,omitempty"`
+	SystemPrompt      string         `json:"system_prompt,omitempty"`
+	UserPrompt        string         `json:"user_prompt,omitempty"`
+	ResponseFormat    string         `json:"response_format,omitempty"` // "json_schema" (default) | "json_object"
+	Temperature       *float64       `json:"temperature,omitempty"`
+	InlineImage       bool           `json:"inline_image,omitempty"`
+	ImageDetail       string         `json:"image_detail,omitempty"` // "auto" | "low" | "high"
+	Schema            map[string]any `json:"schema,omitempty"`
+	Threshold         float64        `json:"threshold,omitempty"`
+	IncludeConfidence bool           `json:"include_confidence,omitempty"`
+	IncludeSpans      bool           `json:"include_spans,omitempty"`
+	Rules             []JSONRule     `json:"rules,omitempty"`
+}
+
+// GLiNERProfileConfig is kept as an alias for backward compatibility.
+type GLiNERProfileConfig = ProfileConfig
+
+// JSONRule maps a JSON path (dot notation with optional [*] array wildcard)
+// from a json content unit into a normalized FactInput.
+type JSONRule struct {
+	Path       string   `json:"path,omitempty"`
+	LatPath    string   `json:"lat_path,omitempty"`
+	LonPath    string   `json:"lon_path,omitempty"`
+	FactKey    string   `json:"fact_key"`
+	FactType   FactType `json:"fact_type,omitempty"`
+	Polarity   Polarity `json:"polarity,omitempty"`
+	Unit       string   `json:"unit,omitempty"`
+	UnitPath   string   `json:"unit_path,omitempty"`
+	Confidence float64  `json:"confidence,omitempty"`
+}
+
+// NormalizedExtractor returns the effective extractor type (defaults to "gliner").
+func (c ProfileConfig) NormalizedExtractor() string {
+	ext := strings.ToLower(strings.TrimSpace(c.Extractor))
+	if ext == "" {
+		return ExtractorGLiNER
+	}
+	return ext
+}
+
+// ParseProfileConfig decodes extraction_profiles.config JSON.
+func ParseProfileConfig(raw json.RawMessage) (ProfileConfig, error) {
+	var cfg ProfileConfig
+	if len(raw) == 0 {
+		return cfg, nil
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return ProfileConfig{}, fmt.Errorf("%w: parse profile config: %v", ErrInvalidInput, err)
+	}
+	return cfg, nil
+}
+
+// ImageInliner downloads an http(s) image URL and returns a base64 data URI.
+type ImageInliner interface {
+	FetchImageAsDataURI(ctx context.Context, rawURL string, fallbackMIME string) (string, error)
+}
+
+// ExtractJSONRules evaluates deterministic json_rules against a JSON document.
+func ExtractJSONRules(jsonBody json.RawMessage, rules []JSONRule) ([]FactInput, error) {
+	if len(jsonBody) == 0 || len(rules) == 0 {
+		return nil, nil
+	}
+	var root any
+	if err := json.Unmarshal(jsonBody, &root); err != nil {
+		return nil, fmt.Errorf("%w: invalid json_body: %v", ErrInvalidInput, err)
+	}
+
+	out := make([]FactInput, 0, len(rules))
+	for _, rule := range rules {
+		factKey := strings.TrimSpace(rule.FactKey)
+		if factKey == "" {
+			continue
+		}
+		polarity := rule.Polarity
+		if polarity == "" {
+			polarity = PolarityPositive
+		}
+		conf := rule.Confidence
+		if conf <= 0 || conf > 1 {
+			conf = 1.0
+		}
+
+		// Optional dynamic unit resolved from root.
+		unit := strings.TrimSpace(rule.Unit)
+		if unit == "" && strings.TrimSpace(rule.UnitPath) != "" {
+			if vals := resolveJSONPath(root, rule.UnitPath); len(vals) > 0 {
+				if s, ok := scalarToString(vals[0]); ok {
+					unit = s
+				}
+			}
+		}
+
+		if rule.FactType == FactTypeGeo || (rule.LatPath != "" && rule.LonPath != "") {
+			pts := extractGeoRulePoints(root, rule)
+			for _, pt := range pts {
+				p := pt
+				out = append(out, FactInput{
+					FactKey:    factKey,
+					FactType:   FactTypeGeo,
+					Polarity:   polarity,
+					ValueGeo:   &p,
+					Confidence: conf,
+					Extractor:  ExtractorJSONRules,
+				})
+			}
+			continue
+		}
+
+		if strings.TrimSpace(rule.Path) == "" {
+			continue
+		}
+		values := resolveJSONPath(root, rule.Path)
+		for _, val := range values {
+			if f, ok := buildJSONRuleFact(factKey, rule.FactType, polarity, unit, conf, val); ok {
+				out = append(out, f)
+			}
+		}
+	}
+	return out, nil
+}
+
+func extractGeoRulePoints(root any, rule JSONRule) []GeoPoint {
+	if rule.LatPath != "" && rule.LonPath != "" {
+		lats := resolveJSONPath(root, rule.LatPath)
+		lons := resolveJSONPath(root, rule.LonPath)
+		n := min(len(lats), len(lons))
+		pts := make([]GeoPoint, 0, n)
+		for i := 0; i < n; i++ {
+			lat, okLat := toFloat64(lats[i])
+			lon, okLon := toFloat64(lons[i])
+			if okLat && okLon {
+				pts = append(pts, GeoPoint{Lat: lat, Lon: lon})
+			}
+		}
+		return pts
+	}
+	if rule.Path == "" {
+		return nil
+	}
+	vals := resolveJSONPath(root, rule.Path)
+	pts := make([]GeoPoint, 0, len(vals))
+	for _, v := range vals {
+		m, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		latRaw, ok1 := m["lat"]
+		if !ok1 {
+			latRaw = m["latitude"]
+		}
+		lonRaw, ok2 := m["lon"]
+		if !ok2 {
+			lonRaw = m["lng"]
+		}
+		if lonRaw == nil {
+			lonRaw = m["longitude"]
+		}
+		lat, okLat := toFloat64(latRaw)
+		lon, okLon := toFloat64(lonRaw)
+		if okLat && okLon {
+			pts = append(pts, GeoPoint{Lat: lat, Lon: lon})
+		}
+	}
+	return pts
+}
+
+func resolveJSONPath(root any, path string) []any {
+	trimmed := strings.TrimSpace(path)
+	trimmed = strings.TrimPrefix(trimmed, "$.")
+	trimmed = strings.TrimPrefix(trimmed, "$")
+	if trimmed == "" {
+		if root == nil {
+			return nil
+		}
+		return []any{root}
+	}
+	segments := strings.Split(trimmed, ".")
+	current := []any{root}
+
+	for _, seg := range segments {
+		if seg == "" {
+			continue
+		}
+		next := make([]any, 0, len(current))
+		expandArray := strings.HasSuffix(seg, "[*]")
+		field := strings.TrimSuffix(seg, "[*]")
+
+		for _, node := range current {
+			if node == nil {
+				continue
+			}
+			val := node
+			if field != "" {
+				m, ok := node.(map[string]any)
+				if !ok {
+					continue
+				}
+				v, exists := m[field]
+				if !exists || v == nil {
+					continue
+				}
+				val = v
+			}
+			if expandArray {
+				arr, ok := val.([]any)
+				if !ok {
+					continue
+				}
+				for _, elem := range arr {
+					if elem != nil {
+						next = append(next, elem)
+					}
+				}
+			} else {
+				next = append(next, val)
+			}
+		}
+		current = next
+		if len(current) == 0 {
+			break
+		}
+	}
+	return current
+}
+
+func buildJSONRuleFact(factKey string, ft FactType, polarity Polarity, unit string, conf float64, val any) (FactInput, bool) {
+	if val == nil {
+		return FactInput{}, false
+	}
+	if ft == "" {
+		switch val.(type) {
+		case float64:
+			ft = FactTypeNumber
+		case bool:
+			ft = FactTypeBool
+		case string:
+			ft = FactTypeString
+		default:
+			ft = FactTypeJSON
+		}
+	}
+
+	var unitPtr *string
+	if unit != "" {
+		u := unit
+		unitPtr = &u
+	}
+
+	switch ft {
+	case FactTypeNumber:
+		n, ok := toFloat64(val)
+		if !ok {
+			return FactInput{}, false
+		}
+		txt := strconv.FormatFloat(n, 'f', -1, 64)
+		return FactInput{
+			FactKey:    factKey,
+			FactType:   FactTypeNumber,
+			Polarity:   polarity,
+			ValueNum:   &n,
+			ValueText:  &txt,
+			ValueUnit:  unitPtr,
+			Confidence: conf,
+			Extractor:  ExtractorJSONRules,
+		}, true
+	case FactTypeBool:
+		b, ok := toBool(val)
+		if !ok {
+			return FactInput{}, false
+		}
+		return FactInput{
+			FactKey:    factKey,
+			FactType:   FactTypeBool,
+			Polarity:   polarity,
+			ValueBool:  &b,
+			Confidence: conf,
+			Extractor:  ExtractorJSONRules,
+		}, true
+	case FactTypeString, FactTypeStatement:
+		s, ok := scalarToString(val)
+		if !ok || strings.TrimSpace(s) == "" {
+			return FactInput{}, false
+		}
+		trimmed := strings.TrimSpace(s)
+		return FactInput{
+			FactKey:    factKey,
+			FactType:   ft,
+			Polarity:   polarity,
+			ValueText:  &trimmed,
+			ValueUnit:  unitPtr,
+			Confidence: conf,
+			Extractor:  ExtractorJSONRules,
+		}, true
+	case FactTypeJSON:
+		raw, err := json.Marshal(val)
+		if err != nil {
+			return FactInput{}, false
+		}
+		return FactInput{
+			FactKey:    factKey,
+			FactType:   FactTypeJSON,
+			Polarity:   polarity,
+			ValueJSON:  raw,
+			Confidence: conf,
+			Extractor:  ExtractorJSONRules,
+		}, true
+	default:
+		return FactInput{}, false
+	}
+}
+
+func toFloat64(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(x), 64)
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func toBool(v any) (bool, bool) {
+	switch x := v.(type) {
+	case bool:
+		return x, true
+	case string:
+		b, err := strconv.ParseBool(strings.TrimSpace(strings.ToLower(x)))
+		return b, err == nil
+	default:
+		return false, false
+	}
+}
+
+func scalarToString(v any) (string, bool) {
+	switch x := v.(type) {
+	case string:
+		return x, true
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64), true
+	case bool:
+		return strconv.FormatBool(x), true
+	case json.Number:
+		return x.String(), true
+	default:
+		return "", false
+	}
+}
+
+// CanonicalFactsJSONSchema is the OpenAI response_format json_schema for LLM/VLM extraction.
+func CanonicalFactsJSONSchema() map[string]any {
+	return map[string]any{
+		"type": "json_schema",
+		"json_schema": map[string]any{
+			"name":   "knowledge_facts_extraction",
+			"strict": true,
+			"schema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"facts"},
+				"properties": map[string]any{
+					"facts": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type":                 "object",
+							"additionalProperties": false,
+							"required":             []string{"fact_key", "fact_type", "polarity"},
+							"properties": map[string]any{
+								"fact_key":   map[string]any{"type": "string"},
+								"fact_type":  map[string]any{"type": "string", "enum": []string{"string", "number", "bool", "geo", "json", "statement"}},
+								"polarity":   map[string]any{"type": "string", "enum": []string{"positive", "negative"}},
+								"value_text": map[string]any{"type": []string{"string", "null"}},
+								"value_num":  map[string]any{"type": []string{"number", "null"}},
+								"value_bool": map[string]any{"type": []string{"boolean", "null"}},
+								"value_unit": map[string]any{"type": []string{"string", "null"}},
+								"value_geo": map[string]any{
+									"type": []string{"object", "null"},
+									"properties": map[string]any{
+										"lat": map[string]any{"type": "number"},
+										"lon": map[string]any{"type": "number"},
+									},
+									"required":             []string{"lat", "lon"},
+									"additionalProperties": false,
+								},
+								"value_json": map[string]any{"type": []string{"object", "array", "null"}},
+								"confidence": map[string]any{"type": []string{"number", "null"}},
+								"excerpt":    map[string]any{"type": []string{"string", "null"}},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+const defaultCanonicalSystemPrompt = `Extract structured facts from the provided input.
+Return a JSON object with a single key "facts" containing an array of fact objects.
+Each fact object must have:
+- "fact_key": snake_case key
+- "fact_type": one of "string", "number", "bool", "geo", "json", "statement"
+- "polarity": "positive" (confirmed) or "negative" (explicitly refuted/absent)
+- typed value field matching fact_type ("value_text", "value_num", "value_bool", "value_geo": {"lat": ..., "lon": ...}, or "value_json")
+- optional "value_unit", "confidence" (0..1), and "excerpt"
+If no facts apply, return {"facts": []}.`
+
+// BuildExtractionRequestBody builds the OpenAI-compatible /v1/chat/completions payload
+// for both sync and batch execution. Returns (body, skip=true, nil) when the content
+// has no applicable payload for the profile extractor.
+func BuildExtractionRequestBody(
+	ctx context.Context,
+	cfg ProfileConfig,
+	defaultModel string,
+	content db.Content,
+	inliner ImageInliner,
+) (map[string]any, bool, error) {
+	extractor := cfg.NormalizedExtractor()
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		model = strings.TrimSpace(defaultModel)
+	}
+	if model == "" {
+		model = llmclient.DefaultGLiNERModel
+	}
+
+	switch extractor {
+	case ExtractorGLiNER:
+		text := extractTextForLLM(content)
+		if text == "" {
+			return nil, true, nil
+		}
+		messages := []map[string]any{}
+		if cfg.SystemPrompt != "" {
+			messages = append(messages, map[string]any{"role": "system", "content": cfg.SystemPrompt})
+		}
+		messages = append(messages, map[string]any{"role": "user", "content": text})
+
+		body := map[string]any{
+			"model":    model,
+			"messages": messages,
+		}
+		if len(cfg.Schema) > 0 {
+			body["schema"] = cfg.Schema
+		}
+		threshold := cfg.Threshold
+		if threshold <= 0 {
+			threshold = 0.5
+		}
+		body["threshold"] = threshold
+		if cfg.IncludeConfidence {
+			body["include_confidence"] = true
+		}
+		if cfg.IncludeSpans {
+			body["include_spans"] = true
+		}
+		return body, false, nil
+
+	case ExtractorLLM:
+		text := extractTextForLLM(content)
+		if text == "" {
+			return nil, true, nil
+		}
+		sysPrompt := strings.TrimSpace(cfg.SystemPrompt)
+		if sysPrompt == "" {
+			sysPrompt = defaultCanonicalSystemPrompt
+		}
+		userContent := text
+		if up := strings.TrimSpace(cfg.UserPrompt); up != "" {
+			userContent = up + "\n\n" + text
+		}
+		body := map[string]any{
+			"model": model,
+			"messages": []map[string]any{
+				{"role": "system", "content": sysPrompt},
+				{"role": "user", "content": userContent},
+			},
+			"response_format": buildResponseFormat(cfg),
+		}
+		if cfg.Temperature != nil {
+			body["temperature"] = *cfg.Temperature
+		} else {
+			body["temperature"] = 0
+		}
+		return body, false, nil
+
+	case ExtractorVLM:
+		if content.Kind != string(ContentKindImage) || !content.MediaRef.Valid || strings.TrimSpace(content.MediaRef.String) == "" {
+			return nil, true, nil
+		}
+		imgURL, err := resolveImageURL(ctx, content.MediaRef.String, content.MimeType, cfg.InlineImage, inliner)
+		if err != nil {
+			return nil, false, err
+		}
+		sysPrompt := strings.TrimSpace(cfg.SystemPrompt)
+		if sysPrompt == "" {
+			sysPrompt = defaultCanonicalSystemPrompt
+		}
+		userPrompt := strings.TrimSpace(cfg.UserPrompt)
+		if userPrompt == "" {
+			userPrompt = "Extract all relevant facts from this image."
+		}
+		imageObj := map[string]any{"url": imgURL}
+		if d := strings.TrimSpace(cfg.ImageDetail); d != "" {
+			imageObj["detail"] = d
+		}
+		userParts := []map[string]any{
+			{"type": "text", "text": userPrompt},
+			{"type": "image_url", "image_url": imageObj},
+		}
+		body := map[string]any{
+			"model": model,
+			"messages": []map[string]any{
+				{"role": "system", "content": sysPrompt},
+				{"role": "user", "content": userParts},
+			},
+			"response_format": buildResponseFormat(cfg),
+		}
+		if cfg.Temperature != nil {
+			body["temperature"] = *cfg.Temperature
+		} else {
+			body["temperature"] = 0
+		}
+		return body, false, nil
+
+	default:
+		return nil, false, fmt.Errorf("%w: unsupported profile extractor %q", ErrInvalidInput, extractor)
+	}
+}
+
+func buildResponseFormat(cfg ProfileConfig) map[string]any {
+	switch strings.ToLower(strings.TrimSpace(cfg.ResponseFormat)) {
+	case "json_object":
+		return map[string]any{"type": "json_object"}
+	default:
+		return CanonicalFactsJSONSchema()
+	}
+}
+
+func extractTextForLLM(content db.Content) string {
+	if content.TextBody.Valid && strings.TrimSpace(content.TextBody.String) != "" {
+		return content.TextBody.String
+	}
+	if len(content.JsonBody) > 0 {
+		trimmed := strings.TrimSpace(string(content.JsonBody))
+		if trimmed != "" && trimmed != "null" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func resolveImageURL(ctx context.Context, mediaRef, mimeType string, inline bool, inliner ImageInliner) (string, error) {
+	trimmed := strings.TrimSpace(mediaRef)
+	if strings.HasPrefix(trimmed, "data:") {
+		return trimmed, nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("%w: vlm media_ref must be http(s) URL or data URI, got %q", ErrInvalidInput, mediaRef)
+	}
+	if !inline {
+		return trimmed, nil
+	}
+	if inliner == nil {
+		return "", fmt.Errorf("%w: inline_image requested but no image fetcher configured", ErrInvalidInput)
+	}
+	return inliner.FetchImageAsDataURI(ctx, trimmed, mimeType)
+}
+
+// ParseExtractorOutput parses raw response text from GLiNER, LLM, or VLM into FactInput slices.
+func ParseExtractorOutput(extractor string, rawContent string) ([]FactInput, error) {
+	cleaned := stripMarkdownJSONFence(rawContent)
+	switch strings.ToLower(strings.TrimSpace(extractor)) {
+	case "", ExtractorGLiNER:
+		var raw map[string]any
+		if err := json.Unmarshal([]byte(cleaned), &raw); err != nil {
+			return nil, fmt.Errorf("decode gliner content json: %w", err)
+		}
+		return ParseGLiNEROutput(raw), nil
+	case ExtractorLLM, ExtractorVLM:
+		return ParseCanonicalFactsOutput(cleaned, strings.ToLower(strings.TrimSpace(extractor)))
+	default:
+		return nil, fmt.Errorf("%w: unsupported profile extractor %q", ErrInvalidInput, extractor)
+	}
+}
+
+type canonicalFactsEnvelope struct {
+	Facts []canonicalFactItem `json:"facts"`
+}
+
+type canonicalFactItem struct {
+	FactKey    string          `json:"fact_key"`
+	FactType   FactType        `json:"fact_type"`
+	Polarity   Polarity        `json:"polarity"`
+	ValueText  *string         `json:"value_text,omitempty"`
+	ValueNum   *float64        `json:"value_num,omitempty"`
+	ValueBool  *bool           `json:"value_bool,omitempty"`
+	ValueUnit  *string         `json:"value_unit,omitempty"`
+	ValueGeo   *GeoPoint       `json:"value_geo,omitempty"`
+	ValueJSON  json.RawMessage `json:"value_json,omitempty"`
+	Confidence *float64        `json:"confidence,omitempty"`
+	Excerpt    *string         `json:"excerpt,omitempty"`
+}
+
+// ParseCanonicalFactsOutput parses {"facts": [...]} (or a bare [...]) into normalized FactInputs.
+func ParseCanonicalFactsOutput(rawJSON string, extractor string) ([]FactInput, error) {
+	cleaned := stripMarkdownJSONFence(rawJSON)
+	if cleaned == "" {
+		return nil, fmt.Errorf("empty extractor output")
+	}
+
+	var items []canonicalFactItem
+	if strings.HasPrefix(cleaned, "[") {
+		if err := json.Unmarshal([]byte(cleaned), &items); err != nil {
+			return nil, fmt.Errorf("decode canonical facts array: %w", err)
+		}
+	} else {
+		var env canonicalFactsEnvelope
+		if err := json.Unmarshal([]byte(cleaned), &env); err != nil {
+			return nil, fmt.Errorf("decode canonical facts envelope: %w", err)
+		}
+		items = env.Facts
+	}
+
+	out := make([]FactInput, 0, len(items))
+	for _, item := range items {
+		key := strings.TrimSpace(item.FactKey)
+		if key == "" {
+			continue
+		}
+		ft := item.FactType
+		if ft == "" {
+			ft = inferCanonicalFactType(item)
+		}
+		polarity := item.Polarity
+		if polarity != PolarityPositive && polarity != PolarityNegative {
+			polarity = PolarityPositive
+		}
+		conf := 1.0
+		if item.Confidence != nil && *item.Confidence > 0 && *item.Confidence <= 1 {
+			conf = *item.Confidence
+		}
+		excerpt := ""
+		if item.Excerpt != nil {
+			excerpt = strings.TrimSpace(*item.Excerpt)
+		}
+		var valText *string
+		if item.ValueText != nil {
+			t := strings.TrimSpace(*item.ValueText)
+			if t != "" {
+				valText = &t
+			}
+		}
+		var valUnit *string
+		if item.ValueUnit != nil {
+			u := strings.TrimSpace(*item.ValueUnit)
+			if u != "" {
+				valUnit = &u
+			}
+		}
+		valJSON := item.ValueJSON
+		if len(valJSON) == 0 || string(valJSON) == "null" {
+			valJSON = nil
+		}
+
+		// Ensure number facts also have a string fallback if ValueText was omitted.
+		if ft == FactTypeNumber && item.ValueNum == nil && valText != nil {
+			if n, err := strconv.ParseFloat(*valText, 64); err == nil {
+				item.ValueNum = &n
+			}
+		}
+
+		out = append(out, FactInput{
+			FactKey:    key,
+			FactType:   ft,
+			Polarity:   polarity,
+			ValueText:  valText,
+			ValueNum:   item.ValueNum,
+			ValueBool:  item.ValueBool,
+			ValueUnit:  valUnit,
+			ValueGeo:   item.ValueGeo,
+			ValueJSON:  valJSON,
+			Confidence: conf,
+			Extractor:  extractor,
+			Excerpt:    excerpt,
+		})
+	}
+	return out, nil
+}
+
+func inferCanonicalFactType(item canonicalFactItem) FactType {
+	switch {
+	case item.ValueGeo != nil:
+		return FactTypeGeo
+	case item.ValueNum != nil:
+		return FactTypeNumber
+	case item.ValueBool != nil:
+		return FactTypeBool
+	case len(item.ValueJSON) > 0 && string(item.ValueJSON) != "null":
+		return FactTypeJSON
+	default:
+		return FactTypeStatement
+	}
+}
+
+func stripMarkdownJSONFence(raw string) string {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "```") {
+		return s
+	}
+	// Strip opening ``` or ```json line
+	if idx := strings.IndexByte(s, '\n'); idx >= 0 {
+		s = s[idx+1:]
+	}
+	s = strings.TrimSuffix(strings.TrimSpace(s), "```")
+	return strings.TrimSpace(s)
+}

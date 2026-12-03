@@ -155,14 +155,28 @@ func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profile
 		return db.ExtractionBatch{}, false, fmt.Errorf("load profile %s@%d: %w", profileName, profileVersion, err)
 	}
 
-	var cfg GLiNERProfileConfig
-	if err := json.Unmarshal(profile.Config, &cfg); err != nil {
+	cfg, err := ParseProfileConfig(profile.Config)
+	if err != nil {
 		return db.ExtractionBatch{}, false, fmt.Errorf("parse profile config: %w", err)
+	}
+
+	// Deterministic json_rules jobs are executed locally without creating an LLM batch.
+	if cfg.NormalizedExtractor() == ExtractorJSONRules {
+		if err := w.runLocalJSONRulesJobs(ctx, profileName, profileVersion, cfg); err != nil {
+			return db.ExtractionBatch{}, false, err
+		}
+		return db.ExtractionBatch{}, false, nil
+	}
+
+	defaultModel := llmclient.DefaultGLiNERModel
+	if dm, ok := w.client.(interface{ DefaultModel() string }); ok && strings.TrimSpace(dm.DefaultModel()) != "" {
+		defaultModel = strings.TrimSpace(dm.DefaultModel())
 	}
 	model := strings.TrimSpace(cfg.Model)
 	if model == "" {
-		model = llmclient.DefaultGLiNERModel
+		model = defaultModel
 	}
+	inliner, _ := w.client.(ImageInliner)
 
 	tx, err := w.svc.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -206,12 +220,34 @@ func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profile
 		if err != nil {
 			return db.ExtractionBatch{}, false, fmt.Errorf("load content %s: %w", job.ContentHash.String, err)
 		}
-		if !content.TextBody.Valid || strings.TrimSpace(content.TextBody.String) == "" {
+
+		body, skip, err := BuildExtractionRequestBody(ctx, cfg, defaultModel, content, inliner)
+		if err != nil {
+			if isRetryableExtractionError(err) {
+				_ = q.RetryExtractionJob(ctx, db.RetryExtractionJobParams{
+					ID:           job.ID,
+					LastError:    pgtype.Text{String: err.Error(), Valid: true},
+					DelaySeconds: w.cfg.RetryDelay.Seconds(),
+				})
+			} else {
+				_ = q.FailExtractionJob(ctx, db.FailExtractionJobParams{
+					ID:        job.ID,
+					LastError: pgtype.Text{String: err.Error(), Valid: true},
+				})
+			}
+			continue
+		}
+		if skip {
+			_ = q.UpsertContentExtraction(ctx, db.UpsertContentExtractionParams{
+				ContentHash:    job.ContentHash.String,
+				ProfileName:    profileName,
+				ProfileVersion: profileVersion,
+				FactCount:      0,
+			})
 			_ = q.CompleteExtractionJob(ctx, job.ID)
 			continue
 		}
 
-		body := buildBatchRequestBody(model, cfg, content.TextBody.String)
 		rawBody, err := json.Marshal(body)
 		if err != nil {
 			return db.ExtractionBatch{}, false, fmt.Errorf("marshal batch item body: %w", err)
@@ -233,6 +269,10 @@ func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profile
 	}
 
 	if itemCount == 0 {
+		// Commit job completions/failures if any were processed without batch items.
+		if err := tx.Commit(ctx); err != nil {
+			return db.ExtractionBatch{}, false, fmt.Errorf("commit empty batch collect tx: %w", err)
+		}
 		return db.ExtractionBatch{}, false, nil
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -241,34 +281,80 @@ func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profile
 	return batch, true, nil
 }
 
-func buildBatchRequestBody(model string, cfg GLiNERProfileConfig, text string) map[string]any {
-	messages := []map[string]any{}
-	if cfg.SystemPrompt != "" {
-		messages = append(messages, map[string]any{"role": "system", "content": cfg.SystemPrompt})
+func (w *BatchExtractionWorker) runLocalJSONRulesJobs(ctx context.Context, profileName string, profileVersion int32, cfg ProfileConfig) error {
+	jobs, err := w.svc.queries.ClaimBatchCandidateJobs(ctx, db.ClaimBatchCandidateJobsParams{
+		ProfileName:    profileName,
+		ProfileVersion: profileVersion,
+		Limit:          w.cfg.MaxBatchSize,
+		BatchID:        pgtype.Int8{},
+	})
+	if err != nil {
+		return fmt.Errorf("claim json_rules jobs: %w", err)
 	}
-	messages = append(messages, map[string]any{"role": "user", "content": text})
-
-	body := map[string]any{
-		"model":    model,
-		"messages": messages,
+	for _, job := range jobs {
+		if !job.ContentHash.Valid {
+			_ = w.svc.queries.FailExtractionJob(ctx, db.FailExtractionJobParams{
+				ID:        job.ID,
+				LastError: pgtype.Text{String: "job missing content_hash", Valid: true},
+			})
+			continue
+		}
+		content, err := w.svc.queries.GetContent(ctx, job.ContentHash.String)
+		if err != nil {
+			_ = w.svc.queries.FailExtractionJob(ctx, db.FailExtractionJobParams{
+				ID:        job.ID,
+				LastError: pgtype.Text{String: err.Error(), Valid: true},
+			})
+			continue
+		}
+		if content.Kind != string(ContentKindJSON) || len(content.JsonBody) == 0 {
+			_ = w.svc.queries.UpsertContentExtraction(ctx, db.UpsertContentExtractionParams{
+				ContentHash:    job.ContentHash.String,
+				ProfileName:    profileName,
+				ProfileVersion: profileVersion,
+				FactCount:      0,
+			})
+			_ = w.svc.queries.CompleteExtractionJob(ctx, job.ID)
+			continue
+		}
+		facts, err := ExtractJSONRules(content.JsonBody, cfg.Rules)
+		if err != nil {
+			_ = w.svc.queries.FailExtractionJob(ctx, db.FailExtractionJobParams{
+				ID:        job.ID,
+				LastError: pgtype.Text{String: err.Error(), Valid: true},
+			})
+			continue
+		}
+		req := ApplyExtractionRequest{
+			ContentHash:    job.ContentHash.String,
+			ProfileName:    profileName,
+			ProfileVersion: profileVersion,
+			Facts:          facts,
+		}
+		if job.DocumentID.Valid {
+			req.DocumentID = job.DocumentID.String
+		}
+		if job.RevisionID.Valid {
+			req.RevisionID = job.RevisionID.Int64
+		}
+		res, err := w.svc.ApplyContentExtraction(ctx, req)
+		if err != nil {
+			_ = w.svc.queries.FailExtractionJob(ctx, db.FailExtractionJobParams{
+				ID:        job.ID,
+				LastError: pgtype.Text{String: err.Error(), Valid: true},
+			})
+			continue
+		}
+		if res.Stale {
+			_ = w.svc.queries.MarkExtractionJobStale(ctx, db.MarkExtractionJobStaleParams{
+				ID:        job.ID,
+				LastError: pgtype.Text{String: "content no longer in current revision", Valid: true},
+			})
+			continue
+		}
+		_ = w.svc.queries.CompleteExtractionJob(ctx, job.ID)
 	}
-	if cfg.Extractor == "" || cfg.Extractor == "gliner" {
-		if len(cfg.Schema) > 0 {
-			body["schema"] = cfg.Schema
-		}
-		threshold := cfg.Threshold
-		if threshold <= 0 {
-			threshold = 0.5
-		}
-		body["threshold"] = threshold
-		if cfg.IncludeConfidence {
-			body["include_confidence"] = true
-		}
-		if cfg.IncludeSpans {
-			body["include_spans"] = true
-		}
-	}
-	return body
+	return nil
 }
 
 // advanceBatch drives a persisted batch through collecting -> prepared -> uploaded -> submitted.
@@ -407,6 +493,16 @@ func (w *BatchExtractionWorker) importBatch(ctx context.Context, b db.Extraction
 		return fmt.Errorf("list items for import batch %d: %w", b.ID, err)
 	}
 
+	extractorType := ExtractorGLiNER
+	if profile, err := w.svc.queries.GetExtractionProfile(ctx, db.GetExtractionProfileParams{
+		Name:    b.ProfileName,
+		Version: b.ProfileVersion,
+	}); err == nil {
+		if cfg, err := ParseProfileConfig(profile.Config); err == nil {
+			extractorType = cfg.NormalizedExtractor()
+		}
+	}
+
 	for _, item := range items {
 		line, ok := byCustomID[item.CustomID]
 		if !ok {
@@ -425,13 +521,11 @@ func (w *BatchExtractionWorker) importBatch(ctx context.Context, b db.Extraction
 			continue
 		}
 
-		var raw map[string]any
-		if err := json.Unmarshal([]byte(line.Content), &raw); err != nil {
-			w.failOrRetryItem(ctx, b.ID, item, fmt.Sprintf("decode output json: %v", err))
+		facts, err := ParseExtractorOutput(extractorType, line.Content)
+		if err != nil {
+			w.failOrRetryItem(ctx, b.ID, item, err.Error())
 			continue
 		}
-
-		facts := ParseGLiNEROutput(raw)
 		req := ApplyExtractionRequest{
 			ContentHash:    item.ContentHash,
 			ProfileName:    b.ProfileName,

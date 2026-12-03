@@ -108,6 +108,14 @@ flowchart LR
 
 The worker mode is selected at startup via `LLM_MODE` (`sync` | `batch` | `disabled`) or the `-llm-mode` flag.
 
+Supported profile extractors (configured via `extraction_profiles.config.extractor`):
+- `gliner` — text extraction via GLiNER schema.
+- `llm` — universal LLM extraction for `text` and `json` using the canonical `{"facts": [...]}` structured output (`json_schema` or `json_object`).
+- `vlm` — multimodal image extraction (`media_ref` passed as `image_url`, or downloaded over HTTP(S) and base64-inlined when `inline_image: true`).
+- `json_rules` — deterministic dot-path / array (`[*]`) rule mapping for `json` content; runs synchronously during `IngestRevision` and locally during backfill without LLM calls.
+
+All completed extractions (including 0-fact results) are cached in `content_extractions`. When a newer version of the same profile is applied to a `(document_id, content_hash)`, previous-version evidences are revoked and unsupported facts are closed (`profile_superseded`) atomically inside `ApplyContentExtraction` (zero-downtime replacement).
+
 ### 4.1. Job Lifecycle (`extraction_jobs`)
 
 ```mermaid
@@ -194,7 +202,8 @@ sequenceDiagram
 | `GET /v1/documents/{id}` | Document snapshot (`?as_of=RFC3339`, `?history=true`) |
 | `DELETE /v1/documents/{id}` | Soft-delete document and close all active facts |
 | `POST /v1/extractions` | Apply external extraction results (with stale protection) |
-| `PUT /v1/profiles`, `GET /v1/profiles` | Manage versioned Extraction Profiles |
+| `PUT /v1/profiles`, `GET /v1/profiles` | Manage versioned Extraction Profiles (`gliner`, `llm`, `vlm`, `json_rules`) |
+| `POST /v1/profiles/{name}/{version}/backfill` | Trigger explicit backfill over existing documents (zero-downtime replacement) |
 | `POST /v1/embeddings` | Store vector embeddings |
 | `POST /v1/search` | Combined search (exact, spatial, vector, temporal, 3VL) |
 | `GET /v1/events` | Cursor-based event stream (`after`, `limit`, `type`, `document_id`) |

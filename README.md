@@ -11,7 +11,8 @@ The core `knowledge` service is built with Go, PostgreSQL (`PostGIS` + `pgvector
 - `GET /v1/documents/{id}` — current document snapshot (`?as_of=RFC3339` for point-in-time snapshot, `?history=true` for full fact history)
 - `DELETE /v1/documents/{id}` — delete document, revoke evidences, and close active facts
 - `POST /v1/extractions` — apply asynchronous extraction results (with stale-revision protection)
-- `PUT /v1/profiles`, `GET /v1/profiles` — manage versioned Extraction Profiles
+- `PUT /v1/profiles`, `GET /v1/profiles` — manage versioned Extraction Profiles (`gliner`, `llm`, `vlm`, `json_rules`)
+- `POST /v1/profiles/{name}/{version}/backfill` — trigger explicit backfill for a profile over existing active documents (with zero-downtime version replacement)
 - `POST /v1/embeddings` — store fact and content embeddings (`pgvector`)
 - `POST /v1/search` — search with exact typed filters, spatial (`PostGIS`), vector (`pgvector`), temporal (`as_of`), and three-valued boolean logic (`matched` / `not_matched` / `unknown`)
 - `GET /v1/events?after=<seq>&limit=<n>` — stateless cursor-based HTTP event stream (consumers manage their own cursors)

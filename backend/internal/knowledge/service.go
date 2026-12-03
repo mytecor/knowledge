@@ -249,6 +249,18 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 		return nil, fmt.Errorf("list active profiles: %w", err)
 	}
 
+	activeProfileSet := make(map[string]struct{}, len(profiles))
+	profileConfigs := make(map[string]ProfileConfig, len(profiles))
+	for _, p := range profiles {
+		key := fmt.Sprintf("%s:%d", p.Name, p.Version)
+		activeProfileSet[key] = struct{}{}
+		cfg, err := ParseProfileConfig(p.Config)
+		if err != nil {
+			return nil, fmt.Errorf("profile %s@%d: %w", p.Name, p.Version, err)
+		}
+		profileConfigs[key] = cfg
+	}
+
 	reusedCount := 0
 	enqueuedCount := 0
 	for _, h := range added {
@@ -257,11 +269,26 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 		if err != nil {
 			return nil, fmt.Errorf("list cached content facts for %s: %w", h, err)
 		}
+		cachedExtractions, err := q.ListContentExtractionsByHash(ctx, h)
+		if err != nil {
+			return nil, fmt.Errorf("list cached content extractions for %s: %w", h, err)
+		}
 
-		// Track which (profile_name, profile_version) already produced facts for this content_hash.
-		cachedProfiles := make(map[string]struct{})
+		// Track which (profile_name, profile_version) already ran for this content_hash
+		// (including 0-fact extractions).
+		extractedProfiles := make(map[string]struct{}, len(cachedExtractions))
+		for _, ce := range cachedExtractions {
+			extractedProfiles[fmt.Sprintf("%s:%d", ce.ProfileName, ce.ProfileVersion)] = struct{}{}
+		}
 		for _, cf := range cachedFacts {
-			cachedProfiles[fmt.Sprintf("%s:%d", cf.ProfileName, cf.ProfileVersion)] = struct{}{}
+			key := fmt.Sprintf("%s:%d", cf.ProfileName, cf.ProfileVersion)
+			extractedProfiles[key] = struct{}{}
+			// Only materialize cached facts from deterministic extraction or currently active profiles.
+			if cf.ProfileName != "deterministic" {
+				if _, isActive := activeProfileSet[key]; !isActive {
+					continue
+				}
+			}
 			if err := s.materializeContentFactToDocumentTx(ctx, q, req.DocumentID, rev.ID, cf); err != nil {
 				return nil, err
 			}
@@ -273,9 +300,39 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 				continue
 			}
 			key := fmt.Sprintf("%s:%d", p.Name, p.Version)
-			if _, ok := cachedProfiles[key]; ok {
+			if _, ok := extractedProfiles[key]; ok {
 				continue
 			}
+			cfg := profileConfigs[key]
+			if cfg.NormalizedExtractor() == ExtractorJSONRules {
+				if c.Kind != ContentKindJSON || len(c.JSONBody) == 0 {
+					continue
+				}
+				facts, err := ExtractJSONRules(c.JSONBody, cfg.Rules)
+				if err != nil {
+					return nil, fmt.Errorf("extract json_rules %s@%d: %w", p.Name, p.Version, err)
+				}
+				for _, f := range facts {
+					cf, err := upsertContentFactTx(ctx, q, h, p.Name, p.Version, f)
+					if err != nil {
+						return nil, err
+					}
+					if err := s.materializeContentFactRowToDocumentTx(ctx, q, req.DocumentID, rev.ID, cf); err != nil {
+						return nil, err
+					}
+				}
+				if err := q.UpsertContentExtraction(ctx, db.UpsertContentExtractionParams{
+					ContentHash:    h,
+					ProfileName:    p.Name,
+					ProfileVersion: p.Version,
+					FactCount:      int32(len(facts)),
+				}); err != nil {
+					return nil, fmt.Errorf("record json_rules extraction: %w", err)
+				}
+				extractedProfiles[key] = struct{}{}
+				continue
+			}
+
 			dedupeKey := fmt.Sprintf("extract:%s:%s:%d:%s:%d", req.DocumentID, h, rev.ID, p.Name, p.Version)
 			if err := q.EnqueueExtractionJob(ctx, db.EnqueueExtractionJobParams{
 				JobKind:        "extract_facts",
@@ -361,6 +418,14 @@ func (s *Service) ApplyContentExtraction(ctx context.Context, req ApplyExtractio
 		}
 		stored = append(stored, cf)
 	}
+	if err := q.UpsertContentExtraction(ctx, db.UpsertContentExtractionParams{
+		ContentHash:    req.ContentHash,
+		ProfileName:    req.ProfileName,
+		ProfileVersion: req.ProfileVersion,
+		FactCount:      int32(len(stored)),
+	}); err != nil {
+		return nil, fmt.Errorf("record content extraction: %w", err)
+	}
 
 	res := &ApplyExtractionResult{
 		ContentHash:       req.ContentHash,
@@ -420,11 +485,41 @@ func (s *Service) ApplyContentExtraction(ctx context.Context, req ApplyExtractio
 				return nil, err
 			}
 		}
+
+		// Zero-downtime profile version replacement: revoke evidences from other versions
+		// of the same profile_name on this (document_id, content_hash), then close facts
+		// that have no remaining active evidences.
+		revoked, err := q.RevokeSupersededProfileEvidences(ctx, db.RevokeSupersededProfileEvidencesParams{
+			DocumentID:     t.docID,
+			ContentHash:    pgtype.Text{String: req.ContentHash, Valid: true},
+			ProfileName:    req.ProfileName,
+			ProfileVersion: req.ProfileVersion,
+			RevokedReason:  pgtype.Text{String: "profile_superseded", Valid: true},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("revoke superseded profile evidences: %w", err)
+		}
+		docInvalidatedIDs := make([]int64, 0)
+		if revoked > 0 {
+			invalidated, err := q.InvalidateUnsupportedDocumentFacts(ctx, db.InvalidateUnsupportedDocumentFactsParams{
+				DocumentID:        t.docID,
+				InvalidatedReason: pgtype.Text{String: "profile_superseded", Valid: true},
+			})
+			if err != nil {
+				return nil, fmt.Errorf("invalidate superseded facts: %w", err)
+			}
+			for _, row := range invalidated {
+				docInvalidatedIDs = append(docInvalidatedIDs, row.ID)
+				res.InvalidatedFactIDs = append(res.InvalidatedFactIDs, row.ID)
+			}
+		}
+
 		payload, _ := json.Marshal(map[string]any{
-			"content_hash":    req.ContentHash,
-			"profile_name":    req.ProfileName,
-			"profile_version": req.ProfileVersion,
-			"fact_count":      len(stored),
+			"content_hash":         req.ContentHash,
+			"profile_name":         req.ProfileName,
+			"profile_version":      req.ProfileVersion,
+			"fact_count":           len(stored),
+			"invalidated_fact_ids": docInvalidatedIDs,
 		})
 		evt, err := q.InsertKnowledgeEvent(ctx, db.InsertKnowledgeEventParams{
 			EventType:  "facts.updated",
@@ -652,6 +747,9 @@ func (s *Service) UpsertProfile(ctx context.Context, p ExtractionProfile) (*Extr
 	if len(p.Config) == 0 {
 		p.Config = json.RawMessage(`{}`)
 	}
+	if _, err := ParseProfileConfig(p.Config); err != nil {
+		return nil, err
+	}
 	row, err := s.queries.UpsertExtractionProfile(ctx, db.UpsertExtractionProfileParams{
 		Name:        p.Name,
 		Version:     p.Version,
@@ -690,6 +788,182 @@ func (s *Service) ListProfiles(ctx context.Context) ([]ExtractionProfile, error)
 		})
 	}
 	return out, nil
+}
+
+// BackfillProfile finds existing active documents matching the profile's content_kind
+// (and optional filters), reuses already cached content_facts when available, and
+// enqueues extraction_jobs for uncached content.
+func (s *Service) BackfillProfile(ctx context.Context, name string, version int32, req BackfillProfileRequest) (*BackfillProfileResult, error) {
+	if strings.TrimSpace(name) == "" || version <= 0 {
+		return nil, fmt.Errorf("%w: profile name and positive version are required", ErrInvalidInput)
+	}
+	profile, err := s.queries.GetExtractionProfile(ctx, db.GetExtractionProfileParams{
+		Name:    name,
+		Version: version,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("get extraction profile: %w", err)
+	}
+	if _, err := ParseProfileConfig(profile.Config); err != nil {
+		return nil, err
+	}
+
+	limit := req.Limit
+	if limit <= 0 || limit > 5000 {
+		limit = 500
+	}
+	var source pgtype.Text
+	if s := strings.TrimSpace(req.Source); s != "" {
+		source = pgtype.Text{String: s, Valid: true}
+	}
+	var docIDs []string
+	if len(req.DocumentIDs) > 0 {
+		docIDs = req.DocumentIDs
+	}
+
+	targets, err := s.queries.ListBackfillTargets(ctx, db.ListBackfillTargetsParams{
+		ContentKind:    profile.ContentKind,
+		Source:         source,
+		DocumentIds:    docIDs,
+		OnlyMissing:    !req.Force,
+		ProfileName:    profile.Name,
+		ProfileVersion: profile.Version,
+		LimitRows:      limit,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list backfill targets: %w", err)
+	}
+
+	res := &BackfillProfileResult{
+		ProfileName:    profile.Name,
+		ProfileVersion: profile.Version,
+		MatchedTargets: len(targets),
+	}
+
+	for _, t := range targets {
+		if !t.RevisionID.Valid {
+			continue
+		}
+		if !req.Force {
+			ce, err := s.queries.GetContentExtraction(ctx, db.GetContentExtractionParams{
+				ContentHash:    t.ContentHash,
+				ProfileName:    profile.Name,
+				ProfileVersion: profile.Version,
+			})
+			if err == nil {
+				if ce.FactCount > 0 {
+					if err := s.materializeCachedProfileForDocument(ctx, t.DocumentID, t.RevisionID.Int64, t.ContentHash, profile.Name, profile.Version); err != nil {
+						return nil, err
+					}
+					res.ReusedCount++
+				}
+				continue
+			} else if !errors.Is(err, pgx.ErrNoRows) {
+				return nil, fmt.Errorf("check content extraction cache: %w", err)
+			}
+		}
+
+		dedupeKey := fmt.Sprintf("extract:%s:%s:%d:%s:%d", t.DocumentID, t.ContentHash, t.RevisionID.Int64, profile.Name, profile.Version)
+		if err := s.queries.EnqueueExtractionJob(ctx, db.EnqueueExtractionJobParams{
+			JobKind:        "extract_facts",
+			ContentHash:    pgtype.Text{String: t.ContentHash, Valid: true},
+			DocumentID:     pgtype.Text{String: t.DocumentID, Valid: true},
+			RevisionID:     t.RevisionID,
+			ProfileName:    profile.Name,
+			ProfileVersion: profile.Version,
+			DedupeKey:      dedupeKey,
+		}); err != nil {
+			return nil, fmt.Errorf("enqueue backfill job: %w", err)
+		}
+		res.EnqueuedCount++
+	}
+	return res, nil
+}
+
+func (s *Service) materializeCachedProfileForDocument(ctx context.Context, docID string, revID int64, contentHash, profileName string, profileVersion int32) error {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return fmt.Errorf("begin backfill materialize tx: %w", err)
+	}
+	defer tx.Rollback(ctx)
+
+	q := s.queries.WithTx(tx)
+	doc, err := q.GetDocumentForUpdate(ctx, docID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("lock document: %w", err)
+	}
+	if doc.DeletedAt.Valid || !doc.CurrentRevisionID.Valid {
+		return nil
+	}
+	isCurrent, err := q.IsContentInCurrentRevision(ctx, db.IsContentInCurrentRevisionParams{
+		ID:          docID,
+		ContentHash: contentHash,
+	})
+	if err != nil || !isCurrent {
+		return err
+	}
+
+	cached, err := q.ListContentFactsByHashAndProfile(ctx, db.ListContentFactsByHashAndProfileParams{
+		ContentHash:    contentHash,
+		ProfileName:    profileName,
+		ProfileVersion: profileVersion,
+	})
+	if err != nil {
+		return fmt.Errorf("list cached content facts: %w", err)
+	}
+	for _, cf := range cached {
+		row := db.ListAllContentFactsByHashRow(cf)
+		if err := s.materializeContentFactToDocumentTx(ctx, q, docID, doc.CurrentRevisionID.Int64, row); err != nil {
+			return err
+		}
+	}
+
+	revoked, err := q.RevokeSupersededProfileEvidences(ctx, db.RevokeSupersededProfileEvidencesParams{
+		DocumentID:     docID,
+		ContentHash:    pgtype.Text{String: contentHash, Valid: true},
+		ProfileName:    profileName,
+		ProfileVersion: profileVersion,
+		RevokedReason:  pgtype.Text{String: "profile_superseded", Valid: true},
+	})
+	if err != nil {
+		return fmt.Errorf("revoke superseded profile evidences: %w", err)
+	}
+	invalidatedIDs := make([]int64, 0)
+	if revoked > 0 {
+		invalidated, err := q.InvalidateUnsupportedDocumentFacts(ctx, db.InvalidateUnsupportedDocumentFactsParams{
+			DocumentID:        docID,
+			InvalidatedReason: pgtype.Text{String: "profile_superseded", Valid: true},
+		})
+		if err != nil {
+			return fmt.Errorf("invalidate superseded facts: %w", err)
+		}
+		for _, r := range invalidated {
+			invalidatedIDs = append(invalidatedIDs, r.ID)
+		}
+	}
+
+	payload, _ := json.Marshal(map[string]any{
+		"content_hash":         contentHash,
+		"profile_name":         profileName,
+		"profile_version":      profileVersion,
+		"fact_count":           len(cached),
+		"invalidated_fact_ids": invalidatedIDs,
+	})
+	if _, err := q.InsertKnowledgeEvent(ctx, db.InsertKnowledgeEventParams{
+		EventType:  "facts.updated",
+		DocumentID: docID,
+		RevisionID: doc.CurrentRevisionID,
+		Payload:    payload,
+	}); err != nil {
+		return fmt.Errorf("insert facts.updated event: %w", err)
+	}
+	return tx.Commit(ctx)
 }
 
 // UpsertEmbedding stores a vector embedding for a fact or content unit.

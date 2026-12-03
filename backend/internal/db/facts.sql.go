@@ -11,6 +11,31 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const getContentExtraction = `-- name: GetContentExtraction :one
+SELECT content_hash, profile_name, profile_version, fact_count, extracted_at
+FROM content_extractions
+WHERE content_hash = $1 AND profile_name = $2 AND profile_version = $3
+`
+
+type GetContentExtractionParams struct {
+	ContentHash    string `json:"content_hash"`
+	ProfileName    string `json:"profile_name"`
+	ProfileVersion int32  `json:"profile_version"`
+}
+
+func (q *Queries) GetContentExtraction(ctx context.Context, arg GetContentExtractionParams) (ContentExtraction, error) {
+	row := q.db.QueryRow(ctx, getContentExtraction, arg.ContentHash, arg.ProfileName, arg.ProfileVersion)
+	var i ContentExtraction
+	err := row.Scan(
+		&i.ContentHash,
+		&i.ProfileName,
+		&i.ProfileVersion,
+		&i.FactCount,
+		&i.ExtractedAt,
+	)
+	return i, err
+}
+
 const insertFactEvidence = `-- name: InsertFactEvidence :one
 INSERT INTO fact_evidences (
     document_fact_id, document_id, revision_id, content_hash, content_fact_id,
@@ -246,6 +271,38 @@ func (q *Queries) ListAllContentFactsByHash(ctx context.Context, contentHash str
 			&i.Extractor,
 			&i.Excerpt,
 			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listContentExtractionsByHash = `-- name: ListContentExtractionsByHash :many
+SELECT content_hash, profile_name, profile_version, fact_count, extracted_at
+FROM content_extractions
+WHERE content_hash = $1
+`
+
+func (q *Queries) ListContentExtractionsByHash(ctx context.Context, contentHash string) ([]ContentExtraction, error) {
+	rows, err := q.db.Query(ctx, listContentExtractionsByHash, contentHash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ContentExtraction{}
+	for rows.Next() {
+		var i ContentExtraction
+		if err := rows.Scan(
+			&i.ContentHash,
+			&i.ProfileName,
+			&i.ProfileVersion,
+			&i.FactCount,
+			&i.ExtractedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -575,6 +632,40 @@ func (q *Queries) RevokeEvidencesByContentHashes(ctx context.Context, arg Revoke
 	return result.RowsAffected(), nil
 }
 
+const revokeSupersededProfileEvidences = `-- name: RevokeSupersededProfileEvidences :execrows
+UPDATE fact_evidences
+SET active = false,
+    revoked_at = now(),
+    revoked_reason = $5
+WHERE document_id = $1
+  AND content_hash = $2
+  AND profile_name = $3
+  AND profile_version <> $4
+  AND active = true
+`
+
+type RevokeSupersededProfileEvidencesParams struct {
+	DocumentID     string      `json:"document_id"`
+	ContentHash    pgtype.Text `json:"content_hash"`
+	ProfileName    string      `json:"profile_name"`
+	ProfileVersion int32       `json:"profile_version"`
+	RevokedReason  pgtype.Text `json:"revoked_reason"`
+}
+
+func (q *Queries) RevokeSupersededProfileEvidences(ctx context.Context, arg RevokeSupersededProfileEvidencesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, revokeSupersededProfileEvidences,
+		arg.DocumentID,
+		arg.ContentHash,
+		arg.ProfileName,
+		arg.ProfileVersion,
+		arg.RevokedReason,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const upsertActiveDocumentFact = `-- name: UpsertActiveDocumentFact :one
 INSERT INTO document_facts (
     document_id, fact_key, fact_type, polarity, value_fingerprint,
@@ -674,6 +765,31 @@ func (q *Queries) UpsertActiveDocumentFact(ctx context.Context, arg UpsertActive
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const upsertContentExtraction = `-- name: UpsertContentExtraction :exec
+INSERT INTO content_extractions (content_hash, profile_name, profile_version, fact_count, extracted_at)
+VALUES ($1, $2, $3, $4, now())
+ON CONFLICT (content_hash, profile_name, profile_version) DO UPDATE
+SET fact_count = EXCLUDED.fact_count,
+    extracted_at = now()
+`
+
+type UpsertContentExtractionParams struct {
+	ContentHash    string `json:"content_hash"`
+	ProfileName    string `json:"profile_name"`
+	ProfileVersion int32  `json:"profile_version"`
+	FactCount      int32  `json:"fact_count"`
+}
+
+func (q *Queries) UpsertContentExtraction(ctx context.Context, arg UpsertContentExtractionParams) error {
+	_, err := q.db.Exec(ctx, upsertContentExtraction,
+		arg.ContentHash,
+		arg.ProfileName,
+		arg.ProfileVersion,
+		arg.FactCount,
+	)
+	return err
 }
 
 const upsertContentFact = `-- name: UpsertContentFact :one

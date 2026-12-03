@@ -20,6 +20,14 @@ type Content struct {
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 }
 
+type ContentExtraction struct {
+	ContentHash    string             `json:"content_hash"`
+	ProfileName    string             `json:"profile_name"`
+	ProfileVersion int32              `json:"profile_version"`
+	FactCount      int32              `json:"fact_count"`
+	ExtractedAt    pgtype.Timestamptz `json:"extracted_at"`
+}
+
 type ContentFact struct {
 	ID               int64              `json:"id"`
 	ContentHash      string             `json:"content_hash"`

@@ -3,6 +3,7 @@ package httpapi
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -45,6 +46,7 @@ func (s *Server) routes() {
 	// Extraction profiles
 	s.mux.HandleFunc("PUT /v1/profiles", s.handleUpsertProfile)
 	s.mux.HandleFunc("GET /v1/profiles", s.handleListProfiles)
+	s.mux.HandleFunc("POST /v1/profiles/{name}/{version}/backfill", s.handleBackfillProfile)
 
 	// Embeddings
 	s.mux.HandleFunc("POST /v1/embeddings", s.handleUpsertEmbedding)
@@ -147,6 +149,26 @@ func (s *Server) handleListProfiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"profiles": profiles})
+}
+
+func (s *Server) handleBackfillProfile(w http.ResponseWriter, r *http.Request) {
+	name := strings.TrimSpace(r.PathValue("name"))
+	ver, err := strconv.Atoi(strings.TrimSpace(r.PathValue("version")))
+	if err != nil || ver <= 0 {
+		writeError(w, http.StatusBadRequest, "version must be a positive integer")
+		return
+	}
+	var req knowledge.BackfillProfileRequest
+	if err := decodeJSON(r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.svc.BackfillProfile(r.Context(), name, int32(ver), req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleUpsertEmbedding(w http.ResponseWriter, r *http.Request) {
