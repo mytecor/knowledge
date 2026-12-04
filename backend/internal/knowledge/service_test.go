@@ -34,6 +34,7 @@ func openTestService(t *testing.T) (*knowledge.Service, *pgxpool.Pool) {
 	// Clean tables for deterministic test runs.
 	_, err = pool.Exec(ctx, `
 		TRUNCATE TABLE
+			query_embedding_cache,
 			knowledge_events,
 			extraction_batch_items,
 			extraction_batches,

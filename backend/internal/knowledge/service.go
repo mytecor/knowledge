@@ -29,6 +29,8 @@ type Service struct {
 	queries        *db.Queries
 	embeddingModel string
 	embeddingDims  int32
+	queryParser    QueryParser
+	queryEmbedder  FactEmbedder
 }
 
 // NewService constructs a Service backed by PostgreSQL.
@@ -47,6 +49,21 @@ func (s *Service) SetEmbeddingConfig(model string, dims int32) {
 		dims = llmclient.DefaultEmbeddingDims
 	}
 	s.embeddingDims = dims
+}
+
+// SetSearchPipeline wires the natural-language query parser (GLiNER2.5) and
+// query leaf batch embedder (EmbeddingGemma) used by Search when SearchQuery.Query is set.
+func (s *Service) SetSearchPipeline(parser QueryParser, embedder FactEmbedder) {
+	s.queryParser = parser
+	s.queryEmbedder = embedder
+}
+
+// ParseQuery parses a natural-language query into a recursive boolean QueryAST.
+func (s *Service) ParseQuery(ctx context.Context, query string) (*QueryAST, error) {
+	if s.queryParser == nil {
+		return nil, fmt.Errorf("natural-language query parser is not configured")
+	}
+	return s.queryParser.ParseQuery(ctx, query)
 }
 
 // Ping verifies database connectivity.

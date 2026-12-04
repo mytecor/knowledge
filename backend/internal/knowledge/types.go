@@ -276,12 +276,27 @@ const (
 	MatchUnknown    MatchState = "unknown"
 )
 
-// SearchQuery supports nested boolean conditions (3-valued logic), typed filters,
-// spatial filters, vector similarity, content hash lookup, and temporal as_of queries.
+// NotMode controls negation semantics when evidence for a condition is absent.
+const (
+	// NotModeKleene uses strict Kleene 3-valued logic: NOT(unknown) = unknown.
+	NotModeKleene = "kleene"
+	// NotModeExclude uses set-complement semantics: NOT(unknown) = matched,
+	// excluding only documents where the negated predicate matched.
+	NotModeExclude = "exclude"
+)
+
+// SearchQuery supports natural-language queries (parsed via GLiNER2.5 + batch embeddings),
+// nested boolean conditions (3-valued logic), typed filters, spatial filters,
+// vector similarity, content hash lookup, collection scoping, and temporal as_of queries.
 type SearchQuery struct {
+	Query          string     `json:"query,omitempty"`
 	Condition      *Condition `json:"condition,omitempty"`
+	Source         string     `json:"source,omitempty"`
 	AsOf           *time.Time `json:"as_of,omitempty"`
 	IncludeUnknown bool       `json:"include_unknown,omitempty"`
+	NotMode        string     `json:"not_mode,omitempty"` // kleene | exclude
+	MinSimilarity  float64    `json:"min_similarity,omitempty"`
+	TopK           int        `json:"top_k,omitempty"`
 	Limit          int        `json:"limit,omitempty"`
 	Offset         int        `json:"offset,omitempty"`
 }
@@ -347,6 +362,7 @@ type MatchedEvidence struct {
 
 // SearchResult is the response of Search.
 type SearchResult struct {
-	Total int         `json:"total"`
-	Hits  []SearchHit `json:"hits"`
+	Total       int         `json:"total"`
+	ParsedQuery *QueryAST   `json:"parsed_query,omitempty"`
+	Hits        []SearchHit `json:"hits"`
 }

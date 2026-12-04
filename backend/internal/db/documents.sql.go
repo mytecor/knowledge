@@ -12,7 +12,7 @@ import (
 )
 
 const findDocumentsByContentHash = `-- name: FindDocumentsByContentHash :many
-SELECT DISTINCT d.id AS document_id, d.current_revision_id
+SELECT DISTINCT d.id AS document_id, d.source, d.current_revision_id
 FROM documents d
 JOIN revision_contents rc ON rc.revision_id = d.current_revision_id
 WHERE d.deleted_at IS NULL
@@ -22,6 +22,7 @@ ORDER BY d.id
 
 type FindDocumentsByContentHashRow struct {
 	DocumentID        string      `json:"document_id"`
+	Source            string      `json:"source"`
 	CurrentRevisionID pgtype.Int8 `json:"current_revision_id"`
 }
 
@@ -34,7 +35,7 @@ func (q *Queries) FindDocumentsByContentHash(ctx context.Context, contentHash st
 	items := []FindDocumentsByContentHashRow{}
 	for rows.Next() {
 		var i FindDocumentsByContentHashRow
-		if err := rows.Scan(&i.DocumentID, &i.CurrentRevisionID); err != nil {
+		if err := rows.Scan(&i.DocumentID, &i.Source, &i.CurrentRevisionID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

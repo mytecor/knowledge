@@ -183,6 +183,15 @@ type KnowledgeEvent struct {
 	Txid       pgtype.Uint64      `json:"txid"`
 }
 
+type QueryEmbeddingCache struct {
+	Model     string             `json:"model"`
+	Dims      int32              `json:"dims"`
+	TaskType  string             `json:"task_type"`
+	QueryText string             `json:"query_text"`
+	Embedding pgvector.Vector    `json:"embedding"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
 type RevisionContent struct {
 	RevisionID  int64  `json:"revision_id"`
 	ContentHash string `json:"content_hash"`

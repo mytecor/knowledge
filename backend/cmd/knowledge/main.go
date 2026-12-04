@@ -56,9 +56,10 @@ func main() {
 
 	svc := knowledge.NewService(pool)
 
-	// Optional background extraction worker when LLM_BASE_URL is configured.
+	// Optional background extraction worker and realtime GLiNER query parser when LLM_BASE_URL is configured.
 	llmBaseURL := strings.TrimSpace(os.Getenv("LLM_BASE_URL"))
 	llmAPIKey := os.Getenv("LLM_API_KEY")
+	var queryParser knowledge.QueryParser
 	if llmBaseURL != "" {
 		mode := strings.ToLower(strings.TrimSpace(*llmModeFlag))
 		client := llmclient.NewClient(llmclient.Config{
@@ -66,6 +67,19 @@ func main() {
 			APIKey:  llmAPIKey,
 			Model:   os.Getenv("LLM_MODEL"),
 		})
+
+		queryParserModel := strings.TrimSpace(os.Getenv("SEARCH_GLINER_MODEL"))
+		if queryParserModel == "" {
+			queryParserModel = strings.TrimSpace(os.Getenv("LLM_MODEL"))
+		}
+		queryParserClient := llmclient.NewClient(llmclient.Config{
+			BaseURL:    llmBaseURL,
+			APIKey:     llmAPIKey,
+			Model:      queryParserModel,
+			HTTPClient: &http.Client{Timeout: 30 * time.Second},
+		})
+		queryParser = knowledge.NewGLiNERQueryParser(queryParserClient, envFloat("SEARCH_GLINER_THRESHOLD", 0.25))
+
 		switch mode {
 		case "sync":
 			worker := knowledge.NewExtractionWorker(svc, client, logger)
@@ -93,7 +107,8 @@ func main() {
 		}
 	}
 
-	// Optional independent background embedding worker for active statement/string facts.
+	// Optional independent background embedding worker and realtime query leaf embedder.
+	var queryEmbedder knowledge.FactEmbedder
 	if embModel := strings.TrimSpace(os.Getenv("EMBEDDING_MODEL")); embModel != "" {
 		embDims := int32(envInt("EMBEDDING_DIMS", llmclient.DefaultEmbeddingDims))
 		svc.SetEmbeddingConfig(embModel, embDims)
@@ -118,6 +133,12 @@ func main() {
 				Model:      embModel,
 				HTTPClient: &http.Client{Timeout: 5 * time.Minute},
 			})
+			queryEmbedder = llmclient.NewClient(llmclient.Config{
+				BaseURL:    embBaseURL,
+				APIKey:     embAPIKey,
+				Model:      embModel,
+				HTTPClient: &http.Client{Timeout: 30 * time.Second},
+			})
 			embCfg := knowledge.EmbeddingWorkerConfig{
 				Model:        embModel,
 				Dims:         embDims,
@@ -134,6 +155,18 @@ func main() {
 				"poll_interval", embCfg.PollInterval,
 			)
 		}
+	}
+	if queryParser != nil || queryEmbedder != nil {
+		if gp, ok := queryParser.(*knowledge.GLiNERQueryParser); ok && queryEmbedder != nil {
+			embModel := strings.TrimSpace(os.Getenv("EMBEDDING_MODEL"))
+			embDims := envInt("EMBEDDING_DIMS", llmclient.DefaultEmbeddingDims)
+			gp.SetOperatorClassifier(knowledge.NewSemanticOperatorClassifier(queryEmbedder, embModel, embDims))
+		}
+		svc.SetSearchPipeline(queryParser, queryEmbedder)
+		logger.Info("semantic query search pipeline configured",
+			"query_parser_enabled", queryParser != nil,
+			"query_embedder_enabled", queryEmbedder != nil,
+		)
 	}
 
 	srv := &http.Server{
@@ -162,6 +195,18 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	v, err := strconv.Atoi(raw)
+	if err != nil || v <= 0 {
+		return fallback
+	}
+	return v
+}
+
+func envFloat(key string, fallback float64) float64 {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseFloat(raw, 64)
 	if err != nil || v <= 0 {
 		return fallback
 	}

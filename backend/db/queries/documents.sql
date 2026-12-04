@@ -100,7 +100,7 @@ SELECT EXISTS (
 ) AS is_current;
 
 -- name: FindDocumentsByContentHash :many
-SELECT DISTINCT d.id AS document_id, d.current_revision_id
+SELECT DISTINCT d.id AS document_id, d.source, d.current_revision_id
 FROM documents d
 JOIN revision_contents rc ON rc.revision_id = d.current_revision_id
 WHERE d.deleted_at IS NULL

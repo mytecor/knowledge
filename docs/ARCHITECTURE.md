@@ -152,18 +152,27 @@ stateDiagram-v2
 
 ## 5. Search and Three-Valued Logic (Kleene K3)
 
-`POST /v1/search` evaluates nested `and` / `or` / `not` predicates per document. Passing `as_of` evaluates historical facts valid at that timestamp (`valid_from <= as_of AND (valid_to IS NULL OR valid_to > as_of)`).
+`POST /v1/search` supports both structured `condition` trees and natural-language `query` strings (EN / RU / VI), which can be combined with `source` scoping and `as_of` temporal snapshots (`valid_from <= as_of AND (valid_to IS NULL OR valid_to > as_of)`).
+
+For natural-language queries:
+1. **GLiNER2.5 Multi** extracts domain-agnostic polarity spans (`wanted condition`, `excluded condition`, `alternative condition`) in a single call (`include_spans: true`).
+2. **Unified `RETRIEVAL_QUERY` Batch + Span Reconciliation** embeds all uncached inter-span connectors, paren prefix words, and query leaves in one `/v1/embeddings` call, classifies operators against 5 universal English prototypes (`OR`, `NOT`, `AND`, `NOUN`, `PREP`) with zero language dictionaries, merges prepositional spans (e.g. `"Лестница на второй этаж"`), recovers uncovered negated modifiers (e.g. `"без ошибок базы"` -> `NOT("ошибок базы")`), and builds an arbitrary-depth recursive AST over balanced parentheses.
+3. **Parallel Vector Search & Exact Candidate-Scoped `NOT`** evaluates positive branches concurrently against PostgreSQL (`pgvector` + partial 768d HNSW index), then evaluates `NOT` branches via exact cosine similarity over the narrowed candidate document IDs to prevent ANN `top_k` recall false positives.
 
 ```mermaid
 flowchart LR
-    P1["Typed Facts"] --> K3["Kleene K3 (AND / OR / NOT)"]
-    P2["PostGIS geo_near"] --> K3
-    P3["pgvector similarity"] --> K3
-    P4["content_hash"] --> K3
-    K3 --> Out["document_id + state + score + matches"]
+    NL["NL Query (EN/RU/VI)"] --> GLiNER["GLiNER2.5 Multi (spans)"]
+    GLiNER --> AST["Deterministic AST Builder"]
+    AST --> Emb["Batch Leaf Embeddings (768d)"]
+    Emb --> Vec["Parallel pgvector / HNSW"]
+    P1["Typed Facts / Geo / Hash"] --> Bool["Boolean Engine (K3 / Exclude)"]
+    Vec --> Bool
+    Bool --> Out["document_id + state + score + matches"]
 ```
 
-Missing evidence evaluates to `unknown`, not `not_matched`. Negation preserves uncertainty: `NOT(unknown) = unknown`.
+Negation semantics are controlled via `not_mode`:
+- `kleene` (default for structured `condition`): missing evidence evaluates to `unknown`, and `NOT(unknown) = unknown`.
+- `exclude` (default for natural-language `query`): set-complement negation over the search scope, excluding documents where the negated predicate matched.
 
 | `A` | `NOT A` | `A AND matched` | `A AND unknown` | `A AND not_matched` | `A OR matched` | `A OR unknown` | `A OR not_matched` |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -205,7 +214,8 @@ sequenceDiagram
 | `PUT /v1/profiles`, `GET /v1/profiles` | Manage versioned Extraction Profiles (`gliner`, `llm`, `vlm`, `json_rules`) |
 | `POST /v1/profiles/{name}/{version}/backfill` | Trigger explicit backfill over existing documents (zero-downtime replacement) |
 | `POST /v1/embeddings` | Store vector embeddings |
-| `POST /v1/search` | Combined search (exact, spatial, vector, temporal, 3VL) |
+| `POST /v1/search` | Combined search (NL GLiNER + batch embeddings, exact, spatial, vector, temporal, 3VL) |
+| `POST /v1/search/parse` | Parse a natural-language query into a recursive boolean `QueryAST` via GLiNER2.5 |
 | `GET /v1/events` | Cursor-based event stream (`after`, `limit`, `type`, `document_id`) |
 | `GET /v1/jobs` | Inspect `extraction_jobs` queue (`status`, `job_kind`, `document_id`, `profile_name`, `limit`, `offset`) + status counts |
 
@@ -227,3 +237,5 @@ sequenceDiagram
 | `EMBEDDING_DIMS` | `768` | Requested embedding vector dimensionality |
 | `EMBEDDING_BATCH_SIZE` | `32` | Max `embed_fact` jobs per `/v1/embeddings` request (capped at 64) |
 | `EMBEDDING_POLL_INTERVAL` | `2s` | Polling interval when no `embed_fact` jobs are pending |
+| `SEARCH_GLINER_MODEL` | `LLM_MODEL` | GLiNER model name for realtime query parsing (`POST /v1/search`, `POST /v1/search/parse`) |
+| `SEARCH_GLINER_THRESHOLD` | `0.35` | Span confidence threshold for GLiNER query parsing |

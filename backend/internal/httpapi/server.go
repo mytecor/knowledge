@@ -52,8 +52,9 @@ func (s *Server) routes() {
 	// Embeddings
 	s.mux.HandleFunc("POST /v1/embeddings", s.handleUpsertEmbedding)
 
-	// Search (exact, spatial, vector, temporal, 3-valued boolean)
+	// Search (natural-language GLiNER + batch embeddings, exact, spatial, vector, temporal, 3VL)
 	s.mux.HandleFunc("POST /v1/search", s.handleSearch)
+	s.mux.HandleFunc("POST /v1/search/parse", s.handleParseQuery)
 
 	// Stateless HTTP cursor Event Stream for downstream datasets
 	s.mux.HandleFunc("GET /v1/events", s.handleListEvents)
@@ -209,6 +210,25 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleParseQuery(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Query string `json:"query"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	ast, err := s.svc.ParseQuery(r.Context(), req.Query)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ast":    ast,
+		"leaves": ast.Leaves(),
+	})
 }
 
 func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
