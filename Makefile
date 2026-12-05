@@ -1,6 +1,6 @@
 .DEFAULT_GOAL := infra-config
 
-.PHONY: infra-config infra db infra-stop migrate sqlc run test ccc-index ccc-doctor
+.PHONY: infra-config infra db up down infra-stop migrate sqlc build run test ccc-index ccc-doctor
 
 export DATABASE_URL ?= postgres://knowledge:knowledge@127.0.0.1:55433/knowledge?sslmode=disable
 
@@ -10,12 +10,18 @@ infra:
 	docker compose up -d --build --wait db
 db:
 	docker compose up -d --build --wait db
+up:
+	docker compose up -d --build --wait
+down:
+	docker compose down
 infra-stop:
 	docker compose down
 migrate:
-	cd backend && GOOSE_DRIVER=postgres GOOSE_MIGRATION_DIR=db/migrations GOOSE_DBSTRING="$$DATABASE_URL" go run github.com/pressly/goose/v3/cmd/goose@v3.28.0 up
+	cd backend && go run ./cmd/knowledge migrate
 sqlc:
 	cd backend && go run github.com/sqlc-dev/sqlc/cmd/sqlc@v1.31.1 generate
+build:
+	cd backend && go build -o knowledge ./cmd/knowledge
 run:
 	cd backend && go run ./cmd/knowledge
 test:

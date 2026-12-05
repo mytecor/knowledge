@@ -43,10 +43,16 @@ type BatchWorkerConfig struct {
 // submits them via the Batch API, recovers from mid-submission crashes/504s,
 // polls status, and imports results with late-result protection.
 type BatchExtractionWorker struct {
-	svc    *Service
-	client BatchClient
-	logger *slog.Logger
-	cfg    BatchWorkerConfig
+	svc     *Service
+	client  BatchClient
+	logger  *slog.Logger
+	metrics WorkerMetrics
+	cfg     BatchWorkerConfig
+}
+
+// SetMetrics attaches an optional WorkerMetrics observer.
+func (w *BatchExtractionWorker) SetMetrics(m WorkerMetrics) {
+	w.metrics = m
 }
 
 // NewBatchExtractionWorker creates a new BatchExtractionWorker.
@@ -87,10 +93,16 @@ func (w *BatchExtractionWorker) Run(ctx context.Context) {
 			return
 		case <-collectTicker.C:
 			if _, err := w.CollectOnce(ctx); err != nil && ctx.Err() == nil {
+				if w.metrics != nil {
+					w.metrics.IncWorkerError("batch_extract", "collect")
+				}
 				w.logger.Error("batch collect failed", "error", err)
 			}
 		case <-pollTicker.C:
 			if _, err := w.PollOnce(ctx); err != nil && ctx.Err() == nil {
+				if w.metrics != nil {
+					w.metrics.IncWorkerError("batch_extract", "poll")
+				}
 				w.logger.Error("batch poll failed", "error", err)
 			}
 		}
@@ -573,6 +585,9 @@ func (w *BatchExtractionWorker) importBatch(ctx context.Context, b db.Extraction
 				ID:        item.JobID,
 				LastError: pgtype.Text{String: "content no longer in current revision", Valid: true},
 			})
+			if w.metrics != nil {
+				w.metrics.ObserveWorkerJob("batch_extract", "stale", 0)
+			}
 			continue
 		}
 
@@ -582,6 +597,9 @@ func (w *BatchExtractionWorker) importBatch(ctx context.Context, b db.Extraction
 			Status:   "completed",
 		})
 		_ = w.svc.queries.CompleteExtractionJob(ctx, item.JobID)
+		if w.metrics != nil {
+			w.metrics.ObserveWorkerJob("batch_extract", "completed", 0)
+		}
 	}
 
 	return w.svc.queries.MarkExtractionBatchImported(ctx, db.MarkExtractionBatchImportedParams{
@@ -603,6 +621,10 @@ func (w *BatchExtractionWorker) failOrRetryItem(ctx context.Context, batchID int
 		LastError:    pgtype.Text{String: reason, Valid: true},
 		DelaySeconds: w.cfg.RetryDelay.Seconds(),
 	})
+	if w.metrics != nil {
+		w.metrics.ObserveWorkerJob("batch_extract", "retried", 0)
+		w.metrics.IncWorkerError("batch_extract", "import")
+	}
 }
 
 func (w *BatchExtractionWorker) requeueFailedBatch(ctx context.Context, b db.ExtractionBatch, reason string) error {

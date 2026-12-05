@@ -1,0 +1,7 @@
+.git
+.env
+.cocoindex_code
+docs
+README.md
+Makefile
+compose.yaml

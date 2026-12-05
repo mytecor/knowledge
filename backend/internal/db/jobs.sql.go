@@ -412,6 +412,38 @@ func (q *Queries) CountEmbeddingJobsByDocIDs(ctx context.Context, dollar_1 []str
 	return items, nil
 }
 
+const countExtractionJobsByKindAndStatus = `-- name: CountExtractionJobsByKindAndStatus :many
+SELECT job_kind, status, COUNT(*)::bigint AS count
+FROM extraction_jobs
+GROUP BY job_kind, status
+`
+
+type CountExtractionJobsByKindAndStatusRow struct {
+	JobKind string `json:"job_kind"`
+	Status  string `json:"status"`
+	Count   int64  `json:"count"`
+}
+
+func (q *Queries) CountExtractionJobsByKindAndStatus(ctx context.Context) ([]CountExtractionJobsByKindAndStatusRow, error) {
+	rows, err := q.db.Query(ctx, countExtractionJobsByKindAndStatus)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CountExtractionJobsByKindAndStatusRow{}
+	for rows.Next() {
+		var i CountExtractionJobsByKindAndStatusRow
+		if err := rows.Scan(&i.JobKind, &i.Status, &i.Count); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const countExtractionJobsByStatus = `-- name: CountExtractionJobsByStatus :many
 SELECT status, COUNT(*)::bigint AS count
 FROM extraction_jobs

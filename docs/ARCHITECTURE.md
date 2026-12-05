@@ -217,7 +217,8 @@ sequenceDiagram
 ### Endpoints
 | Method & Path | Description |
 | --- | --- |
-| `GET /healthz` | Health check (pings PostgreSQL, returns `503` if unavailable) |
+| `GET /healthz` | Health check (pings PostgreSQL, returns `503` if unavailable; always unauthenticated) |
+| `GET /metrics` | Prometheus metrics (HTTP request counters/histograms, worker job/error metrics, live queue depth) |
 | `GET /v1/documents` | Cursor-paginated document list (`source`, `after_id`, `limit`, `include_deleted`) with MVCC-safe `snapshot_event_seq` watermark |
 | `POST /v1/documents/batch` | Batch-fetch document snapshots in input order with optional `fact_keys`, `include_contents`, `include_facts`, `include_evidences`, `as_of` |
 | `POST /v1/documents/{id}/revisions` | Ingest revision, diff content, enforce monotonic ordering, invalidate facts, enqueue jobs |
@@ -241,7 +242,17 @@ sequenceDiagram
 | Variable | Default | Description |
 | --- | --- | --- |
 | `DATABASE_URL` | `postgres://knowledge:knowledge@127.0.0.1:55433/knowledge?sslmode=disable` | PostgreSQL connection string |
-| `HTTP_ADDR` | `127.0.0.1:8080` | HTTP server listen address |
+| `HTTP_ADDR` | `127.0.0.1:8080` | HTTP server listen address (in `worker` role, set `disabled` to omit `/healthz` and `/metrics` listener) |
+| `KNOWLEDGE_ROLE` | `all` | Process role: `all` \| `api` \| `worker` (or `-role` flag) |
+| `AUTO_MIGRATE` | `false` | Apply embedded `goose` SQL migrations automatically on startup (`true` in `compose.yaml`; also `knowledge migrate`) |
+| `API_KEY` / `API_KEYS` | *(empty)* | Optional Bearer token(s) (comma-separated in `API_KEYS`) protecting `/v1/*` and `/metrics` |
+| `HTTP_READ_TIMEOUT` | `30s` | HTTP server `ReadTimeout` |
+| `HTTP_WRITE_TIMEOUT` | `3m` | HTTP server `WriteTimeout` |
+| `HTTP_IDLE_TIMEOUT` | `60s` | HTTP server `IdleTimeout` |
+| `SHUTDOWN_TIMEOUT` | `30s` | Graceful shutdown budget for HTTP server and in-flight background workers |
+| `LLM_INTERACTIVE_TIMEOUT` | `30s` | HTTP timeout for interactive search query parser and query embedder |
+| `LLM_WORKER_TIMEOUT` | `4m` | HTTP timeout for sync/batch extraction worker API calls |
+| `EMBEDDING_WORKER_TIMEOUT` | `5m` | HTTP timeout for background `embed_fact` worker `/v1/embeddings` calls |
 | `LLM_BASE_URL` | *(empty)* | OpenAI-compatible API base URL; worker stays disabled if empty |
 | `LLM_API_KEY` | *(empty)* | Interactive Bearer token (used by realtime query parser, and worker fallback) |
 | `LLM_WORKER_API_KEY` | `LLM_API_KEY` | Background worker Bearer token (separates background extraction priority from interactive search) |

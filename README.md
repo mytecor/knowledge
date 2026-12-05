@@ -6,7 +6,8 @@ The core `knowledge` service is built with Go, PostgreSQL (`PostGIS` + `pgvector
 
 ## HTTP API
 
-- `GET /healthz` — health check (verifies PostgreSQL connectivity)
+- `GET /healthz` — health check (verifies PostgreSQL connectivity; always open even when Bearer auth is enabled)
+- `GET /metrics` — Prometheus metrics (HTTP latency/counters, worker job outcomes/errors, and live PostgreSQL `extraction_jobs` / `extraction_batches` queue depth)
 - `GET /v1/documents` — cursor-paginated document listing (`source`, `after_id`, `limit`, `include_deleted`) with MVCC-safe `snapshot_event_seq` watermark for consumer bootstrap
 - `POST /v1/documents/batch` — batch-fetch multiple document snapshots in one transaction with optional projection (`fact_keys`, `include_contents`, `include_facts`, `include_evidences`, `include_processing`, `as_of`)
 - `POST /v1/documents/{id}/revisions` — ingest a document revision, enforce monotonic ordering (`source_sequence`, `source_updated_at`, `expected_revision`), diff content, immediately invalidate unsupported facts, and reuse cached `content_facts`
@@ -26,6 +27,20 @@ The core `knowledge` service is built with Go, PostgreSQL (`PostGIS` + `pgvector
 - `POST /v1/jobs/{id}/cancel`, `POST /v1/jobs/cancel` — cancel `pending` jobs (single or filtered bulk)
 - `GET /v1/batches`, `GET /v1/batches/{id}` — inspect `extraction_batches` and their items (`?include_requests=true`)
 
+## Docker Deployment
+
+```sh
+cp .env.example .env  # configure POSTGRES_PASSWORD, API_KEY, LLM_*, EMBEDDING_*
+make up               # build and start PostgreSQL + knowledge (runs embedded migrations on startup)
+make down             # stop containers while preserving volumes
+```
+
+The `knowledge` binary embeds all SQL migrations (`goose` with a PostgreSQL advisory lock) and supports:
+- `knowledge migrate` — apply pending migrations and exit (`AUTO_MIGRATE=true` runs them automatically on startup in Docker Compose)
+- `knowledge healthcheck` — probe `GET /healthz` for container healthchecks
+- `KNOWLEDGE_ROLE=all|api|worker` (or `-role`) — run as a single container (`all`, default), API-only (`api`), or background workers only (`worker`, exposing only `/healthz` and `/metrics` unless `HTTP_ADDR=disabled`)
+- `API_KEY` / `API_KEYS` — optional Bearer token authentication for `/v1/*` and `/metrics` (`/healthz` stays open; empty disables auth for local dev)
+
 ## Local Setup
 
 Requires Docker Compose and Go 1.27.1.
@@ -33,7 +48,7 @@ Requires Docker Compose and Go 1.27.1.
 ```sh
 make infra-config  # validate Compose configuration
 make infra         # start PostgreSQL (PostGIS + pgvector)
-make migrate       # apply database migrations
+make migrate       # apply embedded database migrations
 make run           # start the knowledge HTTP API
 make test          # run unit and integration tests
 make infra-stop    # stop containers while preserving volumes

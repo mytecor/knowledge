@@ -41,6 +41,7 @@ type ExtractionWorker struct {
 	svc         *Service
 	extractor   GLiNERExtractor
 	logger      *slog.Logger
+	metrics     WorkerMetrics
 	pollEvery   time.Duration
 	leaseEvery  time.Duration
 	retryBase   time.Duration
@@ -74,6 +75,11 @@ func (w *ExtractionWorker) SetConcurrency(n int) {
 // SetRetryBase overrides the base retry backoff duration (useful in tests).
 func (w *ExtractionWorker) SetRetryBase(d time.Duration) {
 	w.retryBase = d
+}
+
+// SetMetrics attaches an optional WorkerMetrics observer.
+func (w *ExtractionWorker) SetMetrics(m WorkerMetrics) {
+	w.metrics = m
 }
 
 // Run polls for pending jobs with the configured concurrency until ctx is cancelled.
@@ -127,10 +133,19 @@ func (w *ExtractionWorker) ProcessOne(ctx context.Context) (bool, error) {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}
+		if w.metrics != nil {
+			w.metrics.IncWorkerError("sync_extract", "claim")
+		}
 		return false, fmt.Errorf("claim extraction job: %w", err)
 	}
 
-	if err := w.executeJob(ctx, job); err != nil {
+	started := time.Now()
+	outcome, err := w.executeJob(ctx, job)
+	duration := time.Since(started)
+	if err != nil {
+		if w.metrics != nil {
+			w.metrics.IncWorkerError("sync_extract", "execute")
+		}
 		if isRetryableExtractionError(err) {
 			delay := w.backoffDelay(job.Attempts)
 			_ = w.svc.queries.RetryExtractionJob(ctx, db.RetryExtractionJobParams{
@@ -138,13 +153,22 @@ func (w *ExtractionWorker) ProcessOne(ctx context.Context) (bool, error) {
 				LastError:    pgtype.Text{String: err.Error(), Valid: true},
 				DelaySeconds: delay.Seconds(),
 			})
+			if w.metrics != nil {
+				w.metrics.ObserveWorkerJob("sync_extract", "retried", duration)
+			}
 			return true, err
 		}
 		_ = w.svc.queries.FailExtractionJob(ctx, db.FailExtractionJobParams{
 			ID:        job.ID,
 			LastError: pgtype.Text{String: err.Error(), Valid: true},
 		})
+		if w.metrics != nil {
+			w.metrics.ObserveWorkerJob("sync_extract", "failed", duration)
+		}
 		return true, err
+	}
+	if w.metrics != nil {
+		w.metrics.ObserveWorkerJob("sync_extract", outcome, duration)
 	}
 	return true, nil
 }
@@ -170,25 +194,25 @@ func isRetryableExtractionError(err error) bool {
 	return !errors.Is(err, ErrInvalidInput)
 }
 
-func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtractionJobRow) error {
+func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtractionJobRow) (string, error) {
 	if !job.ContentHash.Valid {
-		return fmt.Errorf("%w: job missing content_hash", ErrInvalidInput)
+		return "", fmt.Errorf("%w: job missing content_hash", ErrInvalidInput)
 	}
 	content, err := w.svc.queries.GetContent(ctx, job.ContentHash.String)
 	if err != nil {
-		return fmt.Errorf("load content %s: %w", job.ContentHash.String, err)
+		return "", fmt.Errorf("load content %s: %w", job.ContentHash.String, err)
 	}
 	profile, err := w.svc.queries.GetExtractionProfile(ctx, db.GetExtractionProfileParams{
 		Name:    job.ProfileName,
 		Version: job.ProfileVersion,
 	})
 	if err != nil {
-		return fmt.Errorf("load profile %s@%d: %w", job.ProfileName, job.ProfileVersion, err)
+		return "", fmt.Errorf("load profile %s@%d: %w", job.ProfileName, job.ProfileVersion, err)
 	}
 
 	cfg, err := ParseProfileConfig(profile.Config)
 	if err != nil {
-		return err
+		return "", err
 	}
 	ext := cfg.NormalizedExtractor()
 
@@ -202,18 +226,18 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 				ProfileVersion: job.ProfileVersion,
 				FactCount:      0,
 			})
-			return w.svc.queries.CompleteExtractionJob(ctx, job.ID)
+			return "skipped", w.svc.queries.CompleteExtractionJob(ctx, job.ID)
 		}
 		facts, err = ExtractJSONRules(content.JsonBody, cfg.Rules)
 		if err != nil {
-			return err
+			return "", err
 		}
 
 	case ExtractorGLiNER:
 		if chat, ok := w.extractor.(ChatExtractor); ok {
 			body, skip, err := BuildExtractionRequestBody(ctx, cfg, chat.DefaultModel(), content, nil)
 			if err != nil {
-				return err
+				return "", err
 			}
 			if skip {
 				_ = w.svc.queries.UpsertContentExtraction(ctx, db.UpsertContentExtractionParams{
@@ -222,19 +246,19 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 					ProfileVersion: job.ProfileVersion,
 					FactCount:      0,
 				})
-				return w.svc.queries.CompleteExtractionJob(ctx, job.ID)
+				return "skipped", w.svc.queries.CompleteExtractionJob(ctx, job.ID)
 			}
 			rawContent, err := chat.ChatCompletions(ctx, body)
 			if err != nil {
-				return err
+				return "", err
 			}
 			facts, err = ParseExtractorOutput(ext, rawContent)
 			if err != nil {
-				return err
+				return "", err
 			}
 		} else {
 			if w.extractor == nil {
-				return fmt.Errorf("%w: no extractor client configured", ErrInvalidInput)
+				return "", fmt.Errorf("%w: no extractor client configured", ErrInvalidInput)
 			}
 			text := extractTextForLLM(content)
 			if text == "" {
@@ -244,7 +268,7 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 					ProfileVersion: job.ProfileVersion,
 					FactCount:      0,
 				})
-				return w.svc.queries.CompleteExtractionJob(ctx, job.ID)
+				return "skipped", w.svc.queries.CompleteExtractionJob(ctx, job.ID)
 			}
 			raw, err := w.extractor.ExtractGLiNER(
 				ctx,
@@ -255,7 +279,7 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 				cfg.IncludeSpans,
 			)
 			if err != nil {
-				return err
+				return "", err
 			}
 			facts = ParseGLiNEROutput(raw)
 		}
@@ -263,12 +287,12 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 	case ExtractorLLM, ExtractorVLM:
 		chat, ok := w.extractor.(ChatExtractor)
 		if !ok {
-			return fmt.Errorf("%w: extractor %q requires ChatExtractor client", ErrInvalidInput, ext)
+			return "", fmt.Errorf("%w: extractor %q requires ChatExtractor client", ErrInvalidInput, ext)
 		}
 		inliner, _ := w.extractor.(ImageInliner)
 		body, skip, err := BuildExtractionRequestBody(ctx, cfg, chat.DefaultModel(), content, inliner)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if skip {
 			_ = w.svc.queries.UpsertContentExtraction(ctx, db.UpsertContentExtractionParams{
@@ -277,19 +301,19 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 				ProfileVersion: job.ProfileVersion,
 				FactCount:      0,
 			})
-			return w.svc.queries.CompleteExtractionJob(ctx, job.ID)
+			return "skipped", w.svc.queries.CompleteExtractionJob(ctx, job.ID)
 		}
 		rawContent, err := chat.ChatCompletions(ctx, body)
 		if err != nil {
-			return err
+			return "", err
 		}
 		facts, err = ParseExtractorOutput(ext, rawContent)
 		if err != nil {
-			return err
+			return "", err
 		}
 
 	default:
-		return fmt.Errorf("%w: unsupported profile extractor %q", ErrInvalidInput, ext)
+		return "", fmt.Errorf("%w: unsupported profile extractor %q", ErrInvalidInput, ext)
 	}
 
 	if cfg.RequireVerbatimExcerpt && (ext == ExtractorLLM || ext == ExtractorGLiNER) {
@@ -307,15 +331,15 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 
 	res, err := w.svc.ApplyContentExtraction(ctx, req)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if res.Stale {
-		return w.svc.queries.MarkExtractionJobStale(ctx, db.MarkExtractionJobStaleParams{
+		return "stale", w.svc.queries.MarkExtractionJobStale(ctx, db.MarkExtractionJobStaleParams{
 			ID:        job.ID,
 			LastError: pgtype.Text{String: "content no longer in current revision", Valid: true},
 		})
 	}
-	return w.svc.queries.CompleteExtractionJob(ctx, job.ID)
+	return "completed", w.svc.queries.CompleteExtractionJob(ctx, job.ID)
 }
 
 // ParseGLiNEROutput converts GLiNER2.5 JSON responses (entities, classifications, or structures)

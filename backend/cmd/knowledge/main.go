@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -18,29 +21,66 @@ import (
 	"knowledge/backend/internal/httpapi"
 	"knowledge/backend/internal/knowledge"
 	"knowledge/backend/internal/llmclient"
+	"knowledge/backend/internal/metrics"
+	"knowledge/backend/internal/migrate"
+)
+
+const (
+	defaultDatabaseURL = "postgres://knowledge:knowledge@127.0.0.1:55433/knowledge?sslmode=disable"
+	defaultHTTPAddr    = "127.0.0.1:8080"
 )
 
 func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "migrate":
+			os.Exit(runMigrateCommand(logger))
+		case "healthcheck":
+			os.Exit(runHealthcheckCommand())
+		}
+	}
+
 	defaultMode := strings.ToLower(strings.TrimSpace(os.Getenv("LLM_MODE")))
 	if defaultMode == "" {
 		defaultMode = "sync"
 	}
+	defaultRole := strings.ToLower(strings.TrimSpace(os.Getenv("KNOWLEDGE_ROLE")))
+	if defaultRole == "" {
+		defaultRole = "all"
+	}
+	defaultAutoMigrate := envBool("AUTO_MIGRATE", false)
+
 	llmModeFlag := flag.String("llm-mode", defaultMode, "extraction worker mode: sync | batch | hybrid | disabled")
+	roleFlag := flag.String("role", defaultRole, "process role: all | api | worker")
+	autoMigrateFlag := flag.Bool("auto-migrate", defaultAutoMigrate, "apply embedded SQL migrations on startup")
 	flag.Parse()
 
-	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
-	if dbURL == "" {
-		dbURL = "postgres://knowledge:knowledge@127.0.0.1:55433/knowledge?sslmode=disable"
+	role := strings.ToLower(strings.TrimSpace(*roleFlag))
+	if role != "all" && role != "api" && role != "worker" {
+		logger.Error("invalid role (expected all, api, or worker)", "role", role)
+		os.Exit(1)
 	}
-	httpAddr := strings.TrimSpace(os.Getenv("HTTP_ADDR"))
-	if httpAddr == "" {
-		httpAddr = "127.0.0.1:8080"
-	}
+	enableAPI := role == "all" || role == "api"
+	enableWorkers := role == "all" || role == "worker"
+
+	dbURL := databaseURLFromEnv()
+	httpAddr := httpAddrFromEnv()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if *autoMigrateFlag {
+		migCtx, migCancel := context.WithTimeout(ctx, 2*time.Minute)
+		results, err := migrate.Up(migCtx, dbURL)
+		migCancel()
+		if err != nil {
+			logger.Error("auto-migrate failed", "error", err)
+			os.Exit(1)
+		}
+		logger.Info("database migrations up to date", "applied", len(results))
+	}
 
 	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
@@ -55,6 +95,16 @@ func main() {
 	}
 
 	svc := knowledge.NewService(pool)
+	promMetrics := metrics.New(svc)
+
+	// Shared timeout configuration.
+	llmInteractiveTimeout := envDuration("LLM_INTERACTIVE_TIMEOUT", 30*time.Second)
+	llmWorkerTimeout := envDuration("LLM_WORKER_TIMEOUT", 4*time.Minute)
+	embWorkerTimeout := envDuration("EMBEDDING_WORKER_TIMEOUT", 5*time.Minute)
+	httpReadTimeout := envDuration("HTTP_READ_TIMEOUT", 30*time.Second)
+	httpWriteTimeout := envDuration("HTTP_WRITE_TIMEOUT", 3*time.Minute)
+	httpIdleTimeout := envDuration("HTTP_IDLE_TIMEOUT", 60*time.Second)
+	shutdownTimeout := envDuration("SHUTDOWN_TIMEOUT", 30*time.Second)
 
 	// Optional background extraction worker(s) and realtime GLiNER query parser when LLM_BASE_URL is configured.
 	// Interactive search uses LLM_API_KEY; background workers prefer LLM_WORKER_API_KEY when set.
@@ -64,74 +114,96 @@ func main() {
 	if llmWorkerAPIKey == "" {
 		llmWorkerAPIKey = llmAPIKey
 	}
+
+	workerCtx, cancelWorkers := context.WithCancel(ctx)
+	defer cancelWorkers()
+	var workerWG sync.WaitGroup
+
 	var queryParser knowledge.QueryParser
 	if llmBaseURL != "" {
-		mode := strings.ToLower(strings.TrimSpace(*llmModeFlag))
-		workerClient := llmclient.NewClient(llmclient.Config{
-			BaseURL: llmBaseURL,
-			APIKey:  llmWorkerAPIKey,
-			Model:   os.Getenv("LLM_MODEL"),
-		})
-
-		queryParserModel := strings.TrimSpace(os.Getenv("SEARCH_GLINER_MODEL"))
-		if queryParserModel == "" {
-			queryParserModel = strings.TrimSpace(os.Getenv("LLM_MODEL"))
-		}
-		queryParserClient := llmclient.NewClient(llmclient.Config{
-			BaseURL:    llmBaseURL,
-			APIKey:     llmAPIKey,
-			Model:      queryParserModel,
-			HTTPClient: &http.Client{Timeout: 30 * time.Second},
-		})
-		queryParser = knowledge.NewGLiNERQueryParser(queryParserClient, envFloat("SEARCH_GLINER_THRESHOLD", 0.25))
-
-		startSync := func() {
-			concurrency := envInt("LLM_SYNC_CONCURRENCY", 1)
-			worker := knowledge.NewExtractionWorker(svc, workerClient, logger)
-			worker.SetConcurrency(concurrency)
-			go worker.Run(ctx)
-			logger.Info("sync extraction worker enabled",
-				"llm_base_url", llmBaseURL,
-				"concurrency", concurrency,
-			)
-		}
-		startBatch := func(onlyExplicitBatch bool) {
-			cfg := knowledge.BatchWorkerConfig{
-				MinBatchSize:      int32(envInt("LLM_BATCH_MIN_SIZE", 1)),
-				MaxBatchSize:      int32(envInt("LLM_BATCH_SIZE", 100)),
-				MaxBatchWait:      envDuration("LLM_BATCH_MAX_WAIT", 0),
-				MaxOpenBatches:    int32(envInt("LLM_BATCH_MAX_OPEN", 0)),
-				OnlyExplicitBatch: onlyExplicitBatch,
-				CollectInterval:   envDuration("LLM_BATCH_COLLECT_INTERVAL", 15*time.Second),
-				PollInterval:      envDuration("LLM_BATCH_POLL_INTERVAL", 10*time.Second),
+		if enableAPI {
+			queryParserModel := strings.TrimSpace(os.Getenv("SEARCH_GLINER_MODEL"))
+			if queryParserModel == "" {
+				queryParserModel = strings.TrimSpace(os.Getenv("LLM_MODEL"))
 			}
-			worker := knowledge.NewBatchExtractionWorker(svc, workerClient, logger, cfg)
-			go worker.Run(ctx)
-			logger.Info("batch extraction worker enabled",
-				"llm_base_url", llmBaseURL,
-				"min_batch_size", cfg.MinBatchSize,
-				"max_batch_size", cfg.MaxBatchSize,
-				"max_batch_wait", cfg.MaxBatchWait,
-				"max_open_batches", cfg.MaxOpenBatches,
-				"only_explicit_batch", cfg.OnlyExplicitBatch,
-				"collect_interval", cfg.CollectInterval,
-				"poll_interval", cfg.PollInterval,
-			)
+			queryParserClient := llmclient.NewClient(llmclient.Config{
+				BaseURL:    llmBaseURL,
+				APIKey:     llmAPIKey,
+				Model:      queryParserModel,
+				HTTPClient: &http.Client{Timeout: llmInteractiveTimeout},
+			})
+			queryParser = knowledge.NewGLiNERQueryParser(queryParserClient, envFloat("SEARCH_GLINER_THRESHOLD", 0.25))
 		}
 
-		switch mode {
-		case "sync":
-			startSync()
-		case "batch":
-			startBatch(false)
-		case "hybrid":
-			startSync()
-			startBatch(true)
-		case "disabled":
-			logger.Info("extraction worker disabled by config")
-		default:
-			logger.Error("invalid llm mode (expected sync, batch, hybrid, or disabled)", "mode", mode)
-			os.Exit(1)
+		if enableWorkers {
+			mode := strings.ToLower(strings.TrimSpace(*llmModeFlag))
+			workerClient := llmclient.NewClient(llmclient.Config{
+				BaseURL:    llmBaseURL,
+				APIKey:     llmWorkerAPIKey,
+				Model:      os.Getenv("LLM_MODEL"),
+				HTTPClient: &http.Client{Timeout: llmWorkerTimeout},
+			})
+
+			startSync := func() {
+				concurrency := envInt("LLM_SYNC_CONCURRENCY", 1)
+				worker := knowledge.NewExtractionWorker(svc, workerClient, logger)
+				worker.SetConcurrency(concurrency)
+				worker.SetMetrics(promMetrics)
+				workerWG.Add(1)
+				go func() {
+					defer workerWG.Done()
+					worker.Run(workerCtx)
+				}()
+				logger.Info("sync extraction worker enabled",
+					"llm_base_url", llmBaseURL,
+					"concurrency", concurrency,
+					"timeout", llmWorkerTimeout,
+				)
+			}
+			startBatch := func(onlyExplicitBatch bool) {
+				cfg := knowledge.BatchWorkerConfig{
+					MinBatchSize:      int32(envInt("LLM_BATCH_MIN_SIZE", 1)),
+					MaxBatchSize:      int32(envInt("LLM_BATCH_SIZE", 100)),
+					MaxBatchWait:      envDuration("LLM_BATCH_MAX_WAIT", 0),
+					MaxOpenBatches:    int32(envInt("LLM_BATCH_MAX_OPEN", 0)),
+					OnlyExplicitBatch: onlyExplicitBatch,
+					CollectInterval:   envDuration("LLM_BATCH_COLLECT_INTERVAL", 15*time.Second),
+					PollInterval:      envDuration("LLM_BATCH_POLL_INTERVAL", 10*time.Second),
+				}
+				worker := knowledge.NewBatchExtractionWorker(svc, workerClient, logger, cfg)
+				worker.SetMetrics(promMetrics)
+				workerWG.Add(1)
+				go func() {
+					defer workerWG.Done()
+					worker.Run(workerCtx)
+				}()
+				logger.Info("batch extraction worker enabled",
+					"llm_base_url", llmBaseURL,
+					"min_batch_size", cfg.MinBatchSize,
+					"max_batch_size", cfg.MaxBatchSize,
+					"max_batch_wait", cfg.MaxBatchWait,
+					"max_open_batches", cfg.MaxOpenBatches,
+					"only_explicit_batch", cfg.OnlyExplicitBatch,
+					"collect_interval", cfg.CollectInterval,
+					"poll_interval", cfg.PollInterval,
+					"timeout", llmWorkerTimeout,
+				)
+			}
+
+			switch mode {
+			case "sync":
+				startSync()
+			case "batch":
+				startBatch(false)
+			case "hybrid":
+				startSync()
+				startBatch(true)
+			case "disabled":
+				logger.Info("extraction worker disabled by config")
+			default:
+				logger.Error("invalid llm mode (expected sync, batch, hybrid, or disabled)", "mode", mode)
+				os.Exit(1)
+			}
 		}
 	}
 
@@ -159,40 +231,51 @@ func main() {
 		}
 
 		if embBaseURL == "" {
-			logger.Warn("EMBEDDING_MODEL is set but neither EMBEDDING_BASE_URL nor LLM_BASE_URL is configured; embedding worker disabled",
+			logger.Warn("EMBEDDING_MODEL is set but neither EMBEDDING_BASE_URL nor LLM_BASE_URL is configured; embedding client disabled",
 				"model", embModel,
 			)
 		} else {
-			embClient := llmclient.NewClient(llmclient.Config{
-				BaseURL:    embBaseURL,
-				APIKey:     embWorkerAPIKey,
-				Model:      embModel,
-				HTTPClient: &http.Client{Timeout: 5 * time.Minute},
-			})
-			queryEmbedder = llmclient.NewClient(llmclient.Config{
-				BaseURL:    embBaseURL,
-				APIKey:     embInteractiveAPIKey,
-				Model:      embModel,
-				HTTPClient: &http.Client{Timeout: 30 * time.Second},
-			})
-			embCfg := knowledge.EmbeddingWorkerConfig{
-				Model:        embModel,
-				Dims:         embDims,
-				BatchSize:    int32(envInt("EMBEDDING_BATCH_SIZE", 32)),
-				PollInterval: envDuration("EMBEDDING_POLL_INTERVAL", 2*time.Second),
+			if enableAPI {
+				queryEmbedder = llmclient.NewClient(llmclient.Config{
+					BaseURL:    embBaseURL,
+					APIKey:     embInteractiveAPIKey,
+					Model:      embModel,
+					HTTPClient: &http.Client{Timeout: llmInteractiveTimeout},
+				})
 			}
-			embWorker := knowledge.NewEmbeddingWorker(svc, embClient, logger, embCfg)
-			go embWorker.Run(ctx)
-			logger.Info("embedding worker enabled",
-				"embedding_base_url", embBaseURL,
-				"model", embCfg.Model,
-				"dims", embCfg.Dims,
-				"batch_size", embCfg.BatchSize,
-				"poll_interval", embCfg.PollInterval,
-			)
+			if enableWorkers {
+				embClient := llmclient.NewClient(llmclient.Config{
+					BaseURL:    embBaseURL,
+					APIKey:     embWorkerAPIKey,
+					Model:      embModel,
+					HTTPClient: &http.Client{Timeout: embWorkerTimeout},
+				})
+				embCfg := knowledge.EmbeddingWorkerConfig{
+					Model:        embModel,
+					Dims:         embDims,
+					BatchSize:    int32(envInt("EMBEDDING_BATCH_SIZE", 32)),
+					PollInterval: envDuration("EMBEDDING_POLL_INTERVAL", 2*time.Second),
+				}
+				embWorker := knowledge.NewEmbeddingWorker(svc, embClient, logger, embCfg)
+				embWorker.SetMetrics(promMetrics)
+				workerWG.Add(1)
+				go func() {
+					defer workerWG.Done()
+					embWorker.Run(workerCtx)
+				}()
+				logger.Info("embedding worker enabled",
+					"embedding_base_url", embBaseURL,
+					"model", embCfg.Model,
+					"dims", embCfg.Dims,
+					"batch_size", embCfg.BatchSize,
+					"poll_interval", embCfg.PollInterval,
+					"timeout", embWorkerTimeout,
+				)
+			}
 		}
 	}
-	if queryParser != nil || queryEmbedder != nil {
+
+	if enableAPI && (queryParser != nil || queryEmbedder != nil) {
 		if gp, ok := queryParser.(*knowledge.GLiNERQueryParser); ok && queryEmbedder != nil {
 			embModel := strings.TrimSpace(os.Getenv("EMBEDDING_MODEL"))
 			embDims := envInt("EMBEDDING_DIMS", llmclient.DefaultEmbeddingDims)
@@ -205,24 +288,170 @@ func main() {
 		)
 	}
 
-	srv := &http.Server{
-		Addr:              httpAddr,
-		Handler:           httpapi.NewServer(svc),
-		ReadHeaderTimeout: 10 * time.Second,
+	apiKeys := apiKeysFromEnv()
+	var srv *http.Server
+	httpErrCh := make(chan error, 1)
+
+	serveHTTP := enableAPI || !strings.EqualFold(httpAddr, "disabled")
+	if serveHTTP {
+		handler := httpapi.NewServerWithOptions(svc, httpapi.ServerOptions{
+			APIKeys:    apiKeys,
+			Metrics:    promMetrics,
+			WorkerOnly: !enableAPI,
+		})
+		srv = &http.Server{
+			Addr:              httpAddr,
+			Handler:           handler,
+			ReadHeaderTimeout: 10 * time.Second,
+			ReadTimeout:       httpReadTimeout,
+			WriteTimeout:      httpWriteTimeout,
+			IdleTimeout:       httpIdleTimeout,
+		}
+		go func() {
+			logger.Info("knowledge http server listening",
+				"addr", httpAddr,
+				"role", role,
+				"auth_enabled", len(apiKeys) > 0,
+				"worker_only_http", !enableAPI,
+			)
+			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				httpErrCh <- err
+			}
+		}()
+	} else {
+		logger.Info("knowledge worker started without http listener", "role", role)
 	}
 
+	exitCode := 0
+	select {
+	case <-ctx.Done():
+		logger.Info("shutdown signal received", "role", role, "timeout", shutdownTimeout)
+	case err := <-httpErrCh:
+		logger.Error("http server failed", "error", err)
+		exitCode = 1
+	}
+
+	// Signal workers to stop and drain both HTTP server and background workers cleanly.
+	cancelWorkers()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer shutdownCancel()
+
+	if srv != nil {
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			logger.Warn("http server graceful shutdown incomplete", "error", err)
+			_ = srv.Close()
+		}
+	}
+
+	workersDone := make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutdownCtx)
+		workerWG.Wait()
+		close(workersDone)
 	}()
 
-	logger.Info("knowledge api listening", "addr", httpAddr)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		logger.Error("http server failed", "error", err)
-		os.Exit(1)
+	select {
+	case <-workersDone:
+		logger.Info("all background workers stopped cleanly")
+	case <-shutdownCtx.Done():
+		logger.Warn("timed out waiting for background workers to stop", "timeout", shutdownTimeout)
 	}
+
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
+}
+
+func runMigrateCommand(logger *slog.Logger) int {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	results, err := migrate.Up(ctx, databaseURLFromEnv())
+	if err != nil {
+		logger.Error("migration failed", "error", err)
+		return 1
+	}
+	for _, r := range results {
+		if r != nil && r.Source != nil {
+			logger.Info("applied migration", "version", r.Source.Version, "path", r.Source.Path, "duration", r.Duration)
+		}
+	}
+	logger.Info("migrations complete", "applied", len(results))
+	return 0
+}
+
+func runHealthcheckCommand() int {
+	addr := httpAddrFromEnv()
+	if strings.EqualFold(addr, "disabled") {
+		return 0
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid HTTP_ADDR %q: %v\n", addr, err)
+		return 1
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	target := fmt.Sprintf("http://%s/healthz", net.JoinHostPort(host, port))
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(target)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "healthcheck request failed: %v\n", err)
+		return 1
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		fmt.Fprintf(os.Stderr, "healthcheck returned status %d\n", resp.StatusCode)
+		return 1
+	}
+	return 0
+}
+
+func databaseURLFromEnv() string {
+	if dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL")); dbURL != "" {
+		return dbURL
+	}
+	return defaultDatabaseURL
+}
+
+func httpAddrFromEnv() string {
+	if addr := strings.TrimSpace(os.Getenv("HTTP_ADDR")); addr != "" {
+		return addr
+	}
+	return defaultHTTPAddr
+}
+
+func apiKeysFromEnv() []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(raw string) {
+		for _, part := range strings.Split(raw, ",") {
+			k := strings.TrimSpace(part)
+			if k == "" {
+				continue
+			}
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			out = append(out, k)
+		}
+	}
+	add(os.Getenv("API_KEY"))
+	add(os.Getenv("API_KEYS"))
+	return out
+}
+
+func envBool(key string, fallback bool) bool {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return fallback
+	}
+	return v
 }
 
 func envInt(key string, fallback int) int {

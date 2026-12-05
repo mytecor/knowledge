@@ -245,6 +245,11 @@ WHERE (sqlc.narg('job_kind')::text IS NULL OR job_kind = sqlc.narg('job_kind')::
   AND (sqlc.narg('profile_name')::text IS NULL OR profile_name = sqlc.narg('profile_name')::text)
 GROUP BY status;
 
+-- name: CountExtractionJobsByKindAndStatus :many
+SELECT job_kind, status, COUNT(*)::bigint AS count
+FROM extraction_jobs
+GROUP BY job_kind, status;
+
 -- name: GetExtractionJob :one
 SELECT id, job_kind, content_hash, document_id, revision_id, document_fact_id,
        profile_name, profile_version, status, attempts, max_attempts,

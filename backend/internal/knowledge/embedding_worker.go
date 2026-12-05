@@ -37,10 +37,16 @@ type EmbeddingWorkerConfig struct {
 // embeddings.updated events per affected document, and performs idle background
 // backfill for active statement/string facts missing embeddings.
 type EmbeddingWorker struct {
-	svc    *Service
-	client FactEmbedder
-	logger *slog.Logger
-	cfg    EmbeddingWorkerConfig
+	svc     *Service
+	client  FactEmbedder
+	logger  *slog.Logger
+	metrics WorkerMetrics
+	cfg     EmbeddingWorkerConfig
+}
+
+// SetMetrics attaches an optional WorkerMetrics observer.
+func (w *EmbeddingWorker) SetMetrics(m WorkerMetrics) {
+	w.metrics = m
 }
 
 // NewEmbeddingWorker constructs an independent background worker for embed_fact jobs.
@@ -138,6 +144,9 @@ func (w *EmbeddingWorker) ProcessBatch(ctx context.Context) (int, error) {
 		LeaseSeconds: w.cfg.LeaseEvery.Seconds(),
 	})
 	if err != nil {
+		if w.metrics != nil {
+			w.metrics.IncWorkerError("embed_fact", "claim")
+		}
 		return 0, fmt.Errorf("claim embed_fact jobs: %w", err)
 	}
 
@@ -149,6 +158,9 @@ func (w *EmbeddingWorker) ProcessBatch(ctx context.Context) (int, error) {
 			LimitRows: w.cfg.BatchSize,
 		})
 		if err != nil {
+			if w.metrics != nil {
+				w.metrics.IncWorkerError("embed_fact", "backfill")
+			}
 			return 0, fmt.Errorf("enqueue idle fact embedding backfill: %w", err)
 		}
 		if enqueued == 0 {
@@ -160,6 +172,9 @@ func (w *EmbeddingWorker) ProcessBatch(ctx context.Context) (int, error) {
 			LeaseSeconds: w.cfg.LeaseEvery.Seconds(),
 		})
 		if err != nil {
+			if w.metrics != nil {
+				w.metrics.IncWorkerError("embed_fact", "claim")
+			}
 			return 0, fmt.Errorf("claim backfilled embed_fact jobs: %w", err)
 		}
 		if len(jobs) == 0 {
@@ -183,15 +198,24 @@ func (w *EmbeddingWorker) ProcessBatch(ctx context.Context) (int, error) {
 				ID:        job.ID,
 				LastError: pgtype.Text{String: "fact is closed or document deleted", Valid: true},
 			})
+			if w.metrics != nil {
+				w.metrics.ObserveWorkerJob("embed_fact", "stale", 0)
+			}
 			continue
 		}
 		if !job.FactType.Valid || !IsEmbeddableFactType(FactType(job.FactType.String)) || !job.ValueText.Valid {
 			_ = w.svc.queries.CompleteExtractionJob(ctx, job.ID)
+			if w.metrics != nil {
+				w.metrics.ObserveWorkerJob("embed_fact", "skipped", 0)
+			}
 			continue
 		}
 		text := FormatFactForEmbedding(job.FactKey.String, job.ValueText.String)
 		if text == "" {
 			_ = w.svc.queries.CompleteExtractionJob(ctx, job.ID)
+			if w.metrics != nil {
+				w.metrics.ObserveWorkerJob("embed_fact", "skipped", 0)
+			}
 			continue
 		}
 		th := hashEmbeddingText(text)
@@ -257,6 +281,7 @@ func (w *EmbeddingWorker) embedAndStoreGroups(
 	groups map[string][]db.ClaimNextFactEmbeddingJobsRow,
 	updatedByDoc map[string][]int64,
 ) error {
+	started := time.Now()
 	vectors, err := w.client.CreateEmbeddings(ctx, llmclient.EmbeddingsRequest{
 		Model:      w.cfg.Model,
 		Input:      texts,
@@ -264,7 +289,11 @@ func (w *EmbeddingWorker) embedAndStoreGroups(
 		TaskType:   llmclient.TaskTypeRetrievalDocument,
 		Truncate:   true,
 	})
+	elapsed := time.Since(started)
 	if err != nil {
+		if w.metrics != nil {
+			w.metrics.IncWorkerError("embed_fact", "embed")
+		}
 		if isRetryableExtractionError(err) {
 			for _, th := range hashes {
 				for _, job := range groups[th] {
@@ -274,6 +303,9 @@ func (w *EmbeddingWorker) embedAndStoreGroups(
 						LastError:    pgtype.Text{String: err.Error(), Valid: true},
 						DelaySeconds: delay.Seconds(),
 					})
+					if w.metrics != nil {
+						w.metrics.ObserveWorkerJob("embed_fact", "retried", elapsed)
+					}
 				}
 			}
 			return err
@@ -296,6 +328,9 @@ func (w *EmbeddingWorker) embedAndStoreGroups(
 				ID:        job.ID,
 				LastError: pgtype.Text{String: err.Error(), Valid: true},
 			})
+			if w.metrics != nil {
+				w.metrics.ObserveWorkerJob("embed_fact", "failed", elapsed)
+			}
 		}
 		return err
 	}
@@ -316,6 +351,9 @@ func (w *EmbeddingWorker) embedAndStoreGroups(
 			}
 		}
 	}
+	if w.metrics != nil && len(hashes) > 0 {
+		w.metrics.ObserveWorkerJob("embed_fact", "batch_embed", elapsed)
+	}
 	return nil
 }
 
@@ -331,6 +369,9 @@ func (w *EmbeddingWorker) storeJobEmbeddingVectorStr(
 			ID:        job.ID,
 			LastError: pgtype.Text{String: "embed_fact job missing document_id", Valid: true},
 		})
+		if w.metrics != nil {
+			w.metrics.ObserveWorkerJob("embed_fact", "failed", 0)
+		}
 		return 0, false
 	}
 	if _, err := w.svc.queries.UpsertFactEmbedding(ctx, db.UpsertFactEmbeddingParams{
@@ -347,9 +388,16 @@ func (w *EmbeddingWorker) storeJobEmbeddingVectorStr(
 			LastError:    pgtype.Text{String: err.Error(), Valid: true},
 			DelaySeconds: delay.Seconds(),
 		})
+		if w.metrics != nil {
+			w.metrics.ObserveWorkerJob("embed_fact", "retried", 0)
+			w.metrics.IncWorkerError("embed_fact", "store")
+		}
 		return 0, false
 	}
 	_ = w.svc.queries.CompleteExtractionJob(ctx, job.ID)
+	if w.metrics != nil {
+		w.metrics.ObserveWorkerJob("embed_fact", "completed", 0)
+	}
 	return job.DocumentFactID.Int64, true
 }
 

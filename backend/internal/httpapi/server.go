@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -11,30 +12,102 @@ import (
 	"time"
 
 	"knowledge/backend/internal/knowledge"
+	"knowledge/backend/internal/metrics"
 )
+
+// ServerOptions configures optional authentication, metrics, and role scoping for Server.
+type ServerOptions struct {
+	// APIKeys enables Bearer token authentication when non-empty. GET /healthz always remains open.
+	APIKeys []string
+	// Metrics registers GET /metrics and records per-route HTTP request counts and latencies.
+	Metrics *metrics.Metrics
+	// WorkerOnly exposes only GET /healthz and GET /metrics (for worker-only containers).
+	WorkerOnly bool
+}
 
 // Server exposes the knowledge HTTP/JSON API.
 type Server struct {
-	svc *knowledge.Service
-	mux *http.ServeMux
+	svc     *knowledge.Service
+	mux     *http.ServeMux
+	apiKeys []string
+	metrics *metrics.Metrics
 }
 
-// NewServer constructs an HTTP API handler for the knowledge service.
+// NewServer constructs an HTTP API handler for the knowledge service with default options.
 func NewServer(svc *knowledge.Service) *Server {
-	s := &Server{
-		svc: svc,
-		mux: http.NewServeMux(),
+	return NewServerWithOptions(svc, ServerOptions{})
+}
+
+// NewServerWithOptions constructs an HTTP API handler with optional Bearer auth, Prometheus metrics, and role scoping.
+func NewServerWithOptions(svc *knowledge.Service, opts ServerOptions) *Server {
+	keys := make([]string, 0, len(opts.APIKeys))
+	for _, raw := range opts.APIKeys {
+		if k := strings.TrimSpace(raw); k != "" {
+			keys = append(keys, k)
+		}
 	}
-	s.routes()
+	s := &Server{
+		svc:     svc,
+		mux:     http.NewServeMux(),
+		apiKeys: keys,
+		metrics: opts.Metrics,
+	}
+	s.routes(opts.WorkerOnly)
 	return s
 }
 
-func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	s.mux.ServeHTTP(w, r)
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
 }
 
-func (s *Server) routes() {
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+
+	if len(s.apiKeys) > 0 && !(r.Method == http.MethodGet && r.URL.Path == "/healthz") {
+		if !s.authorized(r) {
+			rec.Header().Set("WWW-Authenticate", "Bearer")
+			writeError(rec, http.StatusUnauthorized, "unauthorized")
+			s.metrics.ObserveHTTPRequest(r.Method, "unauthorized", rec.status, time.Since(started))
+			return
+		}
+	}
+
+	s.mux.ServeHTTP(rec, r)
+	s.metrics.ObserveHTTPRequest(r.Method, r.Pattern, rec.status, time.Since(started))
+}
+
+func (s *Server) authorized(r *http.Request) bool {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) < len("Bearer ") || !strings.EqualFold(auth[:len("Bearer ")], "Bearer ") {
+		return false
+	}
+	token := strings.TrimSpace(auth[len("Bearer "):])
+	if token == "" {
+		return false
+	}
+	for _, key := range s.apiKeys {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(key)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) routes(workerOnly bool) {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
+	if s.metrics != nil {
+		s.mux.Handle("GET /metrics", s.metrics.Handler())
+	}
+	if workerOnly {
+		return
+	}
 
 	// Ingestion & Document lifecycle
 	s.mux.HandleFunc("GET /v1/documents", s.handleListDocuments)
@@ -76,6 +149,13 @@ func (s *Server) routes() {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if s.svc == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"status": "unhealthy",
+			"error":  "service not initialized",
+		})
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	if err := s.svc.Ping(ctx); err != nil {
