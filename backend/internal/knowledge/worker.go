@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -37,12 +38,13 @@ type ChatExtractor interface {
 
 // ExtractionWorker polls PostgreSQL extraction_jobs and runs sync extraction requests.
 type ExtractionWorker struct {
-	svc        *Service
-	extractor  GLiNERExtractor
-	logger     *slog.Logger
-	pollEvery  time.Duration
-	leaseEvery time.Duration
-	retryBase  time.Duration
+	svc         *Service
+	extractor   GLiNERExtractor
+	logger      *slog.Logger
+	pollEvery   time.Duration
+	leaseEvery  time.Duration
+	retryBase   time.Duration
+	concurrency int
 }
 
 // NewExtractionWorker constructs a background worker for extraction_jobs.
@@ -51,13 +53,22 @@ func NewExtractionWorker(svc *Service, extractor GLiNERExtractor, logger *slog.L
 		logger = slog.Default()
 	}
 	return &ExtractionWorker{
-		svc:        svc,
-		extractor:  extractor,
-		logger:     logger,
-		pollEvery:  1 * time.Second,
-		leaseEvery: 60 * time.Second,
-		retryBase:  2 * time.Second,
+		svc:         svc,
+		extractor:   extractor,
+		logger:      logger,
+		pollEvery:   1 * time.Second,
+		leaseEvery:  60 * time.Second,
+		retryBase:   2 * time.Second,
+		concurrency: 1,
 	}
+}
+
+// SetConcurrency sets the number of concurrent sync extraction loops (default 1).
+func (w *ExtractionWorker) SetConcurrency(n int) {
+	if n < 1 {
+		n = 1
+	}
+	w.concurrency = n
 }
 
 // SetRetryBase overrides the base retry backoff duration (useful in tests).
@@ -65,8 +76,25 @@ func (w *ExtractionWorker) SetRetryBase(d time.Duration) {
 	w.retryBase = d
 }
 
-// Run polls for pending jobs until ctx is cancelled.
+// Run polls for pending jobs with the configured concurrency until ctx is cancelled.
 func (w *ExtractionWorker) Run(ctx context.Context) {
+	n := w.concurrency
+	if n <= 1 {
+		w.runLoop(ctx)
+		return
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.runLoop(ctx)
+		}()
+	}
+	wg.Wait()
+}
+
+func (w *ExtractionWorker) runLoop(ctx context.Context) {
 	ticker := time.NewTicker(w.pollEvery)
 	defer ticker.Stop()
 
@@ -264,17 +292,17 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 		return fmt.Errorf("%w: unsupported profile extractor %q", ErrInvalidInput, ext)
 	}
 
+	if cfg.RequireVerbatimExcerpt && (ext == ExtractorLLM || ext == ExtractorGLiNER) {
+		facts = FilterVerbatimExcerptFacts(facts, extractTextForLLM(content))
+	}
+
+	// Broadcast to all currently active matching documents referencing content_hash
+	// so content-deduplicated jobs fan out to every referencing document atomically.
 	req := ApplyExtractionRequest{
 		ContentHash:    job.ContentHash.String,
 		ProfileName:    job.ProfileName,
 		ProfileVersion: job.ProfileVersion,
 		Facts:          facts,
-	}
-	if job.DocumentID.Valid {
-		req.DocumentID = job.DocumentID.String
-	}
-	if job.RevisionID.Valid {
-		req.RevisionID = job.RevisionID.Int64
 	}
 
 	res, err := w.svc.ApplyContentExtraction(ctx, req)

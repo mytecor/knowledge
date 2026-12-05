@@ -90,6 +90,10 @@ flowchart LR
 
 - Facts that still have at least one surviving evidence (`kept`) stay active.
 - Facts with zero active evidences are closed immediately (`valid_to = now()`), before new content finishes processing.
+- Revision-scoped `deterministic` evidences (`content_hash IS NULL`) from prior revisions are superseded when a new revision arrives (while content-scoped deterministic facts follow their `content_hash` lifecycle, and external/manual facts survive across revisions).
+- Soft-deleted documents re-materialize cached facts cleanly on reactivation (`added` hashes) instead of treating prior hashes as `kept`.
+- Optional `source_sequence`, `source_updated_at`, and `expected_revision` protect against out-of-order revisions (`409 Conflict`).
+- Active `document_fact_suppressions` (key-level or value-level) block automated profiles and deterministic revisions from reviving manually overridden or retracted facts.
 
 ### 3.2. Applying Asynchronous Extraction Results
 
@@ -103,15 +107,19 @@ flowchart LR
 
 ---
 
-## 4. Asynchronous Extraction (`sync` and `batch`)
+## 4. Asynchronous Extraction (`sync`, `batch`, and `hybrid`)
 
-The worker mode is selected at startup via `LLM_MODE` (`sync` | `batch` | `disabled`) or the `-llm-mode` flag.
+The worker mode is selected at startup via `LLM_MODE` (`sync` | `batch` | `hybrid` | `disabled`) or the `-llm-mode` flag. In `hybrid` mode both workers run simultaneously: profiles with `execution_mode: "batch"` are routed to `BatchExtractionWorker`, while profiles with `execution_mode: ""` or `"sync"` run on `ExtractionWorker` (with configurable `LLM_SYNC_CONCURRENCY`).
 
 Supported profile extractors (configured via `extraction_profiles.config.extractor`):
 - `gliner` — text extraction via GLiNER schema.
-- `llm` — universal LLM extraction for `text` and `json` using the canonical `{"facts": [...]}` structured output (`json_schema` or `json_object`).
-- `vlm` — multimodal image extraction (`media_ref` passed as `image_url`, or downloaded over HTTP(S) and base64-inlined when `inline_image: true`).
+- `llm` — universal LLM extraction for `text` and `json` using the canonical `{"facts": [...]}` structured output (`json_schema` or `json_object`), with optional `max_tokens` and `require_verbatim_excerpt: true` quote grounding.
+- `vlm` — multimodal image extraction (`media_ref` passed as `image_url`, or downloaded over HTTP(S), GIF/WebP-normalized to PNG, and base64-inlined when `inline_image: true`), with optional `max_tokens`.
 - `json_rules` — deterministic dot-path / array (`[*]`) rule mapping for `json` content; runs synchronously during `IngestRevision` and locally during backfill without LLM calls.
+
+Profiles can optionally scope applicability via `config.sources`, `config.roles`, and `config.mime_types` (enforced consistently during `IngestRevision`, `BackfillProfile`, and broadcast `ApplyContentExtraction`). `extract_facts` jobs are deduplicated by `(content_hash, profile_name, profile_version)` and broadcast their results to all active matching documents referencing that `content_hash`.
+
+Fact embeddings (`embed_fact`) reuse cached vectors from `fact_embedding_cache` by `(model, dims, text_hash)`, deduplicate identical texts within each batch, and emit `embeddings.updated` events per affected document. Document snapshots report per-kind extraction and embedding readiness via `processing`.
 
 All completed extractions (including 0-fact results) are cached in `content_extractions`. When a newer version of the same profile is applied to a `(document_id, content_hash)`, previous-version evidences are revoked and unsupported facts are closed (`profile_superseded`) atomically inside `ApplyContentExtraction` (zero-downtime replacement).
 
@@ -154,12 +162,13 @@ stateDiagram-v2
 
 ## 5. Search and Three-Valued Logic (Kleene K3)
 
-`POST /v1/search` supports both structured `condition` trees and natural-language `query` strings (EN / RU / VI), which can be combined with `source` scoping and `as_of` temporal snapshots (`valid_from <= as_of AND (valid_to IS NULL OR valid_to > as_of)`).
+`POST /v1/search` supports both structured `condition` trees and natural-language `query` strings (EN / RU / VI), combined with `source` / `sources`, caller-supplied `document_ids` candidate scoping, `fact_keys` / `fact_key_prefix` vector scoping, `ids_only` compact responses (up to `limit=50000`), and `as_of` temporal snapshots (`valid_from <= as_of AND (valid_to IS NULL OR valid_to > as_of)`).
 
 For natural-language queries:
-1. **GLiNER2.5 Multi** extracts domain-agnostic polarity spans (`wanted condition`, `excluded condition`, `alternative condition`) in a single call (`include_spans: true`).
-2. **Unified `RETRIEVAL_QUERY` Batch + Span Reconciliation** embeds all uncached inter-span connectors, paren prefix words, and query leaves in one `/v1/embeddings` call, classifies operators against 5 universal English prototypes (`OR`, `NOT`, `AND`, `NOUN`, `PREP`) with zero language dictionaries, merges prepositional spans (e.g. `"Лестница на второй этаж"`), recovers uncovered negated modifiers (e.g. `"без ошибок базы"` -> `NOT("ошибок базы")`), and builds an arbitrary-depth recursive AST over balanced parentheses.
-3. **Parallel Vector Search & Exact Candidate-Scoped `NOT`** evaluates positive branches concurrently against PostgreSQL (`pgvector` + partial 768d HNSW index), then evaluates `NOT` branches via exact cosine similarity over the narrowed candidate document IDs to prevent ANN `top_k` recall false positives.
+1. **Persistent `query_parser_cache` + Singleflight** coalesces concurrent identical queries and skips GLiNER2.5 / `/v1/embeddings` calls on cache hits across restarts.
+2. **GLiNER2.5 Multi** extracts domain-agnostic polarity spans (`wanted condition`, `excluded condition`, `alternative condition`) in a single call (`include_spans: true`).
+3. **Unified `RETRIEVAL_QUERY` Batch + Span Reconciliation** embeds all uncached inter-span connectors, paren prefix words, and query leaves in one `/v1/embeddings` call, classifies operators against 5 universal English prototypes (`OR`, `NOT`, `AND`, `NOUN`, `PREP`) with zero language dictionaries, merges prepositional spans (e.g. `"Лестница на второй этаж"`), recovers uncovered negated modifiers (e.g. `"без ошибок базы"` -> `NOT("ошибок базы")`), and builds an arbitrary-depth recursive AST over balanced parentheses.
+4. **Multi-Phase Candidate Narrowing, Filtered HNSW & Provenance Enrichment** pushes exact typed predicates (`eq`, `gt`, `gte`, `lt`, `lte`, `in`, `contains`) into SQL indexes, narrows candidate `document_id`s through structural filters before positive and `NOT` vector branches (evaluating exact cosine similarity over candidates, or using `hnsw.iterative_scan = 'strict_order'` for global 768d ANN), supports separate `negative_similarity` thresholds and `include_partial` ranking (`full_count` / `partial_count`), and enriches returned `matches` with source provenance (`content_hash`, `content_kind`, `media_ref`, `excerpt`).
 
 ```mermaid
 flowchart LR
@@ -209,9 +218,13 @@ sequenceDiagram
 | Method & Path | Description |
 | --- | --- |
 | `GET /healthz` | Health check (pings PostgreSQL, returns `503` if unavailable) |
-| `POST /v1/documents/{id}/revisions` | Ingest revision, diff content, invalidate facts, enqueue jobs |
-| `GET /v1/documents/{id}` | Document snapshot (`?as_of=RFC3339`, `?history=true`) |
+| `GET /v1/documents` | Cursor-paginated document list (`source`, `after_id`, `limit`, `include_deleted`) with MVCC-safe `snapshot_event_seq` watermark |
+| `POST /v1/documents/batch` | Batch-fetch document snapshots in input order with optional `fact_keys`, `include_contents`, `include_facts`, `include_evidences`, `as_of` |
+| `POST /v1/documents/{id}/revisions` | Ingest revision, diff content, enforce monotonic ordering, invalidate facts, enqueue jobs |
+| `GET /v1/documents/{id}` | Document snapshot (`?as_of=RFC3339`, `?history=true`) including active suppressions |
 | `DELETE /v1/documents/{id}` | Soft-delete document and close all active facts |
+| `POST /v1/documents/{id}/facts` | Assert external enrichment or manual facts (with `replace_keys`, `replace_all`, and `override` suppression) |
+| `POST /v1/documents/{id}/suppressions`, `DELETE /v1/documents/{id}/suppressions/{suppression_id}` | Suppress a specific fact (`fact_id` or `fact_key`+`value_fingerprint`) or whole `fact_key`, and lift suppressions |
 | `POST /v1/extractions` | Apply external extraction results (with stale protection) |
 | `PUT /v1/profiles`, `GET /v1/profiles` | Manage versioned Extraction Profiles (`gliner`, `llm`, `vlm`, `json_rules`) |
 | `POST /v1/profiles/{name}/{version}/backfill` | Trigger explicit backfill over existing documents (zero-downtime replacement) |
@@ -230,15 +243,21 @@ sequenceDiagram
 | `DATABASE_URL` | `postgres://knowledge:knowledge@127.0.0.1:55433/knowledge?sslmode=disable` | PostgreSQL connection string |
 | `HTTP_ADDR` | `127.0.0.1:8080` | HTTP server listen address |
 | `LLM_BASE_URL` | *(empty)* | OpenAI-compatible API base URL; worker stays disabled if empty |
-| `LLM_API_KEY` | *(empty)* | Bearer token |
+| `LLM_API_KEY` | *(empty)* | Interactive Bearer token (used by realtime query parser, and worker fallback) |
+| `LLM_WORKER_API_KEY` | `LLM_API_KEY` | Background worker Bearer token (separates background extraction priority from interactive search) |
 | `LLM_MODEL` | `fastino/gliner2.5-multi-v1` | Default model |
-| `LLM_MODE` | `sync` | Worker mode: `sync` \| `batch` \| `disabled` (or `-llm-mode` flag) |
+| `LLM_MODE` | `sync` | Worker mode: `sync` \| `batch` \| `hybrid` \| `disabled` (or `-llm-mode` flag) |
+| `LLM_SYNC_CONCURRENCY` | `1` | Parallel sync extraction worker goroutines |
+| `LLM_BATCH_MIN_SIZE` | `1` | Minimum pending jobs per profile before submitting a batch (overridden by `LLM_BATCH_MAX_WAIT`) |
 | `LLM_BATCH_SIZE` | `100` | Max jobs per batch |
+| `LLM_BATCH_MAX_WAIT` | `0s` | Max wait time for oldest pending job before flushing a batch smaller than `LLM_BATCH_MIN_SIZE` |
+| `LLM_BATCH_MAX_OPEN` | `0` | Max concurrent open (unimported) batches (`0` = unlimited) |
 | `LLM_BATCH_COLLECT_INTERVAL` | `15s` | Batch collection interval |
 | `LLM_BATCH_POLL_INTERVAL` | `10s` | Batch polling and import interval |
-| `EMBEDDING_MODEL` | *(empty)* | Enables independent `embed_fact` worker for active `statement`/`string` facts (with idle background backfill) |
+| `EMBEDDING_MODEL` | *(empty)* | Enables independent `embed_fact` worker for active `statement`/`string` facts (with cache dedup & idle backfill) |
 | `EMBEDDING_BASE_URL` | `LLM_BASE_URL` | Base URL for `POST /v1/embeddings` (falls back to `LLM_BASE_URL`) |
-| `EMBEDDING_API_KEY` | `LLM_API_KEY` | Bearer token for embeddings API (falls back to `LLM_API_KEY`) |
+| `EMBEDDING_API_KEY` | `LLM_API_KEY` | Interactive Bearer token for query embeddings |
+| `EMBEDDING_WORKER_API_KEY` | `EMBEDDING_API_KEY` | Background Bearer token for `embed_fact` worker (falls back to `EMBEDDING_API_KEY` -> `LLM_WORKER_API_KEY`) |
 | `EMBEDDING_DIMS` | `768` | Requested embedding vector dimensionality |
 | `EMBEDDING_BATCH_SIZE` | `32` | Max `embed_fact` jobs per `/v1/embeddings` request (capped at 64) |
 | `EMBEDDING_POLL_INTERVAL` | `2s` | Polling interval when no `embed_fact` jobs are pending |

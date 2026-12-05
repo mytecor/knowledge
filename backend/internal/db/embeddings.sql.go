@@ -11,6 +11,45 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const getFactEmbeddingCacheBatch = `-- name: GetFactEmbeddingCacheBatch :many
+SELECT text_hash, embedding::text AS vector_text
+FROM fact_embedding_cache
+WHERE model = $1
+  AND dims = $2
+  AND text_hash = ANY($3::text[])
+`
+
+type GetFactEmbeddingCacheBatchParams struct {
+	Model   string   `json:"model"`
+	Dims    int32    `json:"dims"`
+	Column3 []string `json:"column_3"`
+}
+
+type GetFactEmbeddingCacheBatchRow struct {
+	TextHash   string `json:"text_hash"`
+	VectorText string `json:"vector_text"`
+}
+
+func (q *Queries) GetFactEmbeddingCacheBatch(ctx context.Context, arg GetFactEmbeddingCacheBatchParams) ([]GetFactEmbeddingCacheBatchRow, error) {
+	rows, err := q.db.Query(ctx, getFactEmbeddingCacheBatch, arg.Model, arg.Dims, arg.Column3)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []GetFactEmbeddingCacheBatchRow{}
+	for rows.Next() {
+		var i GetFactEmbeddingCacheBatchRow
+		if err := rows.Scan(&i.TextHash, &i.VectorText); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getQueryEmbeddingCache = `-- name: GetQueryEmbeddingCache :one
 SELECT embedding::text AS vector_text
 FROM query_embedding_cache
@@ -39,6 +78,19 @@ func (q *Queries) GetQueryEmbeddingCache(ctx context.Context, arg GetQueryEmbedd
 	return vector_text, err
 }
 
+const getQueryParserCache = `-- name: GetQueryParserCache :one
+SELECT ast_json
+FROM query_parser_cache
+WHERE cache_key = $1
+`
+
+func (q *Queries) GetQueryParserCache(ctx context.Context, cacheKey string) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getQueryParserCache, cacheKey)
+	var ast_json []byte
+	err := row.Scan(&ast_json)
+	return ast_json, err
+}
+
 const searchFactEmbeddings = `-- name: SearchFactEmbeddings :many
 SELECT e.document_id,
        e.document_fact_id,
@@ -52,21 +104,28 @@ JOIN documents d ON d.id = e.document_id
 WHERE e.target_kind = 'fact'
   AND e.model = $2
   AND e.dims = $3
-  AND d.deleted_at IS NULL
-  AND ($4::text = '' OR d.source = $4::text)
-  AND df.valid_to IS NULL
-  AND (1.0 - (e.embedding <=> $1::text::vector)) >= $5::float8
+  AND ($4::text[] IS NULL OR d.source = ANY($4::text[]))
+  AND ($5::text[] IS NULL OR df.fact_key = ANY($5::text[]))
+  AND ($6::text = '' OR df.fact_key LIKE $6::text || '%')
+  AND (
+      ($7::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
+      OR ($7::timestamptz IS NOT NULL AND df.valid_from <= $7::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $7::timestamptz))
+  )
+  AND (1.0 - (e.embedding <=> $1::text::vector)) >= $8::float8
 ORDER BY e.embedding <=> $1::text::vector
-LIMIT $6
+LIMIT $9
 `
 
 type SearchFactEmbeddingsParams struct {
-	QueryVector   string  `json:"query_vector"`
-	Model         string  `json:"model"`
-	Dims          int32   `json:"dims"`
-	Source        string  `json:"source"`
-	MinSimilarity float64 `json:"min_similarity"`
-	RowLimit      int32   `json:"row_limit"`
+	QueryVector   string             `json:"query_vector"`
+	Model         string             `json:"model"`
+	Dims          int32              `json:"dims"`
+	Sources       []string           `json:"sources"`
+	FactKeys      []string           `json:"fact_keys"`
+	FactKeyPrefix string             `json:"fact_key_prefix"`
+	AsOf          pgtype.Timestamptz `json:"as_of"`
+	MinSimilarity float64            `json:"min_similarity"`
+	RowLimit      int32              `json:"row_limit"`
 }
 
 type SearchFactEmbeddingsRow struct {
@@ -83,7 +142,10 @@ func (q *Queries) SearchFactEmbeddings(ctx context.Context, arg SearchFactEmbedd
 		arg.QueryVector,
 		arg.Model,
 		arg.Dims,
-		arg.Source,
+		arg.Sources,
+		arg.FactKeys,
+		arg.FactKeyPrefix,
+		arg.AsOf,
 		arg.MinSimilarity,
 		arg.RowLimit,
 	)
@@ -125,20 +187,27 @@ JOIN documents d ON d.id = e.document_id
 WHERE e.target_kind = 'fact'
   AND e.model = $2
   AND e.dims = 768
-  AND d.deleted_at IS NULL
-  AND ($3::text = '' OR d.source = $3::text)
-  AND df.valid_to IS NULL
-  AND (1.0 - (e.embedding::vector(768) <=> $1::text::vector(768))) >= $4::float8
+  AND ($3::text[] IS NULL OR d.source = ANY($3::text[]))
+  AND ($4::text[] IS NULL OR df.fact_key = ANY($4::text[]))
+  AND ($5::text = '' OR df.fact_key LIKE $5::text || '%')
+  AND (
+      ($6::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
+      OR ($6::timestamptz IS NOT NULL AND df.valid_from <= $6::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $6::timestamptz))
+  )
+  AND (1.0 - (e.embedding::vector(768) <=> $1::text::vector(768))) >= $7::float8
 ORDER BY e.embedding::vector(768) <=> $1::text::vector(768)
-LIMIT $5
+LIMIT $8
 `
 
 type SearchFactEmbeddings768Params struct {
-	QueryVector   string  `json:"query_vector"`
-	Model         string  `json:"model"`
-	Source        string  `json:"source"`
-	MinSimilarity float64 `json:"min_similarity"`
-	RowLimit      int32   `json:"row_limit"`
+	QueryVector   string             `json:"query_vector"`
+	Model         string             `json:"model"`
+	Sources       []string           `json:"sources"`
+	FactKeys      []string           `json:"fact_keys"`
+	FactKeyPrefix string             `json:"fact_key_prefix"`
+	AsOf          pgtype.Timestamptz `json:"as_of"`
+	MinSimilarity float64            `json:"min_similarity"`
+	RowLimit      int32              `json:"row_limit"`
 }
 
 type SearchFactEmbeddings768Row struct {
@@ -154,7 +223,10 @@ func (q *Queries) SearchFactEmbeddings768(ctx context.Context, arg SearchFactEmb
 	rows, err := q.db.Query(ctx, searchFactEmbeddings768,
 		arg.QueryVector,
 		arg.Model,
-		arg.Source,
+		arg.Sources,
+		arg.FactKeys,
+		arg.FactKeyPrefix,
+		arg.AsOf,
 		arg.MinSimilarity,
 		arg.RowLimit,
 	)
@@ -197,19 +269,26 @@ WHERE e.target_kind = 'fact'
   AND e.model = $2
   AND e.dims = $3
   AND e.document_id = ANY($4::text[])
-  AND d.deleted_at IS NULL
-  AND ($5::text = '' OR d.source = $5::text)
-  AND df.valid_to IS NULL
-  AND (1.0 - (e.embedding <=> $1::text::vector)) >= $6::float8
+  AND ($5::text[] IS NULL OR d.source = ANY($5::text[]))
+  AND ($6::text[] IS NULL OR df.fact_key = ANY($6::text[]))
+  AND ($7::text = '' OR df.fact_key LIKE $7::text || '%')
+  AND (
+      ($8::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
+      OR ($8::timestamptz IS NOT NULL AND df.valid_from <= $8::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $8::timestamptz))
+  )
+  AND (1.0 - (e.embedding <=> $1::text::vector)) >= $9::float8
 `
 
 type SearchFactEmbeddingsForDocumentsParams struct {
-	QueryVector   string   `json:"query_vector"`
-	Model         string   `json:"model"`
-	Dims          int32    `json:"dims"`
-	DocumentIds   []string `json:"document_ids"`
-	Source        string   `json:"source"`
-	MinSimilarity float64  `json:"min_similarity"`
+	QueryVector   string             `json:"query_vector"`
+	Model         string             `json:"model"`
+	Dims          int32              `json:"dims"`
+	DocumentIds   []string           `json:"document_ids"`
+	Sources       []string           `json:"sources"`
+	FactKeys      []string           `json:"fact_keys"`
+	FactKeyPrefix string             `json:"fact_key_prefix"`
+	AsOf          pgtype.Timestamptz `json:"as_of"`
+	MinSimilarity float64            `json:"min_similarity"`
 }
 
 type SearchFactEmbeddingsForDocumentsRow struct {
@@ -227,7 +306,10 @@ func (q *Queries) SearchFactEmbeddingsForDocuments(ctx context.Context, arg Sear
 		arg.Model,
 		arg.Dims,
 		arg.DocumentIds,
-		arg.Source,
+		arg.Sources,
+		arg.FactKeys,
+		arg.FactKeyPrefix,
+		arg.AsOf,
 		arg.MinSimilarity,
 	)
 	if err != nil {
@@ -307,6 +389,31 @@ func (q *Queries) UpsertFactEmbedding(ctx context.Context, arg UpsertFactEmbeddi
 	return i, err
 }
 
+const upsertFactEmbeddingCache = `-- name: UpsertFactEmbeddingCache :exec
+INSERT INTO fact_embedding_cache (model, dims, text_hash, embedding)
+VALUES ($1, $2, $3, $4::text::vector)
+ON CONFLICT (model, dims, text_hash) DO UPDATE
+SET embedding = EXCLUDED.embedding,
+    created_at = now()
+`
+
+type UpsertFactEmbeddingCacheParams struct {
+	Model    string `json:"model"`
+	Dims     int32  `json:"dims"`
+	TextHash string `json:"text_hash"`
+	Column4  string `json:"column_4"`
+}
+
+func (q *Queries) UpsertFactEmbeddingCache(ctx context.Context, arg UpsertFactEmbeddingCacheParams) error {
+	_, err := q.db.Exec(ctx, upsertFactEmbeddingCache,
+		arg.Model,
+		arg.Dims,
+		arg.TextHash,
+		arg.Column4,
+	)
+	return err
+}
+
 const upsertQueryEmbeddingCache = `-- name: UpsertQueryEmbeddingCache :exec
 INSERT INTO query_embedding_cache (model, dims, task_type, query_text, embedding)
 VALUES ($1, $2, $3, $4, $5::text::vector)
@@ -331,5 +438,25 @@ func (q *Queries) UpsertQueryEmbeddingCache(ctx context.Context, arg UpsertQuery
 		arg.QueryText,
 		arg.Column5,
 	)
+	return err
+}
+
+const upsertQueryParserCache = `-- name: UpsertQueryParserCache :exec
+INSERT INTO query_parser_cache (cache_key, query_text, ast_json)
+VALUES ($1, $2, $3)
+ON CONFLICT (cache_key) DO UPDATE
+SET query_text = EXCLUDED.query_text,
+    ast_json = EXCLUDED.ast_json,
+    created_at = now()
+`
+
+type UpsertQueryParserCacheParams struct {
+	CacheKey  string `json:"cache_key"`
+	QueryText string `json:"query_text"`
+	AstJson   []byte `json:"ast_json"`
+}
+
+func (q *Queries) UpsertQueryParserCache(ctx context.Context, arg UpsertQueryParserCacheParams) error {
+	_, err := q.db.Exec(ctx, upsertQueryParserCache, arg.CacheKey, arg.QueryText, arg.AstJson)
 	return err
 }

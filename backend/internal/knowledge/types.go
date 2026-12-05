@@ -76,6 +76,9 @@ type IngestRevisionRequest struct {
 	DocumentID         string          `json:"document_id"`
 	Source             string          `json:"source,omitempty"`
 	SourceRevision     string          `json:"source_revision"`
+	SourceSequence     *int64          `json:"source_sequence,omitempty"`
+	SourceUpdatedAt    *time.Time      `json:"source_updated_at,omitempty"`
+	ExpectedRevision   *int32          `json:"expected_revision,omitempty"`
 	RawPayload         json.RawMessage `json:"raw_payload,omitempty"`
 	Contents           []ContentInput  `json:"contents"`
 	DeterministicFacts []FactInput     `json:"deterministic_facts,omitempty"`
@@ -193,14 +196,132 @@ type ContentView struct {
 	Metadata    json.RawMessage `json:"metadata,omitempty"`
 }
 
+// FactSuppressionView represents an active or historical suppression rule on a document.
+type FactSuppressionView struct {
+	ID               int64      `json:"id"`
+	DocumentID       string     `json:"document_id"`
+	FactKey          string     `json:"fact_key"`
+	ValueFingerprint *string    `json:"value_fingerprint,omitempty"`
+	Reason           string     `json:"reason,omitempty"`
+	CreatedBy        string     `json:"created_by"`
+	Active           bool       `json:"active"`
+	CreatedAt        time.Time  `json:"created_at"`
+	LiftedAt         *time.Time `json:"lifted_at,omitempty"`
+}
+
+// ContentKindProgress summarizes extraction readiness for one content kind in a document.
+type ContentKindProgress struct {
+	Total   int    `json:"total"`
+	Ready   int    `json:"ready"`
+	Pending int    `json:"pending"`
+	Failed  int    `json:"failed"`
+	State   string `json:"state"` // none | ready | partial | pending | error
+}
+
+// ProcessingStatus summarizes extraction and fact-embedding readiness for a document's current revision.
+type ProcessingStatus struct {
+	State           string                         `json:"state"` // ready | partial | pending | error | empty
+	ContentsTotal   int                            `json:"contents_total"`
+	ByKind          map[string]ContentKindProgress `json:"by_kind,omitempty"`
+	EmbeddableFacts int                            `json:"embeddable_facts"`
+	EmbeddedFacts   int                            `json:"embedded_facts"`
+	EmbeddingFailed int                            `json:"embedding_failed,omitempty"`
+}
+
 // DocumentSnapshot is the current or historical view of a document.
 type DocumentSnapshot struct {
-	DocumentID        string        `json:"document_id"`
-	Source            string        `json:"source"`
-	CurrentRevisionID *int64        `json:"current_revision_id,omitempty"`
-	DeletedAt         *time.Time    `json:"deleted_at,omitempty"`
-	Contents          []ContentView `json:"contents"`
-	Facts             []FactView    `json:"facts"`
+	DocumentID        string                `json:"document_id"`
+	Source            string                `json:"source"`
+	CurrentRevisionID *int64                `json:"current_revision_id,omitempty"`
+	DeletedAt         *time.Time            `json:"deleted_at,omitempty"`
+	Contents          []ContentView         `json:"contents"`
+	Facts             []FactView            `json:"facts"`
+	Suppressions      []FactSuppressionView `json:"suppressions,omitempty"`
+	Processing        *ProcessingStatus     `json:"processing,omitempty"`
+}
+
+// AssertDocumentFactsRequest attaches external enrichment or manual facts to an existing document.
+type AssertDocumentFactsRequest struct {
+	DocumentID   string      `json:"-"`
+	Source       string      `json:"source"`                 // actor/enricher profile_name, e.g. "geocoder", "manual"
+	ReplaceKeys  []string    `json:"replace_keys,omitempty"` // revoke prior evidences from this source for these fact_keys
+	ReplaceAll   bool        `json:"replace_all,omitempty"`  // revoke all prior evidences from this source on this document
+	Override     bool        `json:"override,omitempty"`     // suppress competing automated facts for affected fact_keys
+	OverrideKeys []string    `json:"override_keys,omitempty"`
+	Reason       string      `json:"reason,omitempty"`
+	Facts        []FactInput `json:"facts,omitempty"`
+}
+
+// AssertDocumentFactsResult summarizes applied external/manual facts and any invalidated facts.
+type AssertDocumentFactsResult struct {
+	DocumentID         string                `json:"document_id"`
+	Source             string                `json:"source"`
+	AppliedFacts       []FactView            `json:"applied_facts"`
+	InvalidatedFactIDs []int64               `json:"invalidated_fact_ids"`
+	Suppressions       []FactSuppressionView `json:"suppressions,omitempty"`
+	EventSeq           *int64                `json:"event_seq,omitempty"`
+}
+
+// SuppressFactRequest suppresses either a specific fact (by fact_id or fact_key+value_fingerprint)
+// or all automated facts for an entire fact_key on a document.
+type SuppressFactRequest struct {
+	DocumentID       string `json:"-"`
+	FactID           *int64 `json:"fact_id,omitempty"`
+	FactKey          string `json:"fact_key,omitempty"`
+	ValueFingerprint string `json:"value_fingerprint,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	CreatedBy        string `json:"created_by,omitempty"`
+}
+
+// SuppressFactResult summarizes a newly created suppression and invalidated facts.
+type SuppressFactResult struct {
+	Suppression        FactSuppressionView `json:"suppression"`
+	InvalidatedFactIDs []int64             `json:"invalidated_fact_ids"`
+	EventSeq           *int64              `json:"event_seq,omitempty"`
+}
+
+// BatchGetDocumentsRequest retrieves multiple document snapshots in one call.
+type BatchGetDocumentsRequest struct {
+	DocumentIDs       []string   `json:"document_ids"`
+	AsOf              *time.Time `json:"as_of,omitempty"`
+	IncludeHistory    bool       `json:"include_history,omitempty"`
+	IncludeContents   *bool      `json:"include_contents,omitempty"`
+	IncludeFacts      *bool      `json:"include_facts,omitempty"`
+	IncludeEvidences  *bool      `json:"include_evidences,omitempty"`
+	IncludeProcessing bool       `json:"include_processing,omitempty"`
+	FactKeys          []string   `json:"fact_keys,omitempty"`
+}
+
+// BatchGetDocumentsResult returns requested document snapshots in input order.
+type BatchGetDocumentsResult struct {
+	Documents  []DocumentSnapshot `json:"documents"`
+	MissingIDs []string           `json:"missing_ids"`
+}
+
+// ListDocumentsFilter controls cursor pagination over documents.
+type ListDocumentsFilter struct {
+	Sources        []string
+	AfterID        string
+	Limit          int32
+	IncludeDeleted bool
+}
+
+// DocumentSummary is a lightweight document metadata record returned by GET /v1/documents.
+type DocumentSummary struct {
+	DocumentID        string     `json:"document_id"`
+	Source            string     `json:"source"`
+	CurrentRevisionID *int64     `json:"current_revision_id,omitempty"`
+	DeletedAt         *time.Time `json:"deleted_at,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+}
+
+// DocumentListResult is returned by GET /v1/documents with an MVCC-safe event watermark.
+type DocumentListResult struct {
+	Documents        []DocumentSummary `json:"documents"`
+	NextCursor       string            `json:"next_cursor,omitempty"`
+	HasMore          bool              `json:"has_more"`
+	SnapshotEventSeq int64             `json:"snapshot_event_seq"`
 }
 
 // EmbeddingInput stores a vector embedding for a document fact.
@@ -373,18 +494,25 @@ const (
 
 // SearchQuery supports natural-language queries (parsed via GLiNER2.5 + batch embeddings),
 // nested boolean conditions (3-valued logic), typed filters, spatial filters,
-// vector similarity, content hash lookup, collection scoping, and temporal as_of queries.
+// vector similarity, content hash lookup, document/source scoping, and temporal as_of queries.
 type SearchQuery struct {
-	Query          string     `json:"query,omitempty"`
-	Condition      *Condition `json:"condition,omitempty"`
-	Source         string     `json:"source,omitempty"`
-	AsOf           *time.Time `json:"as_of,omitempty"`
-	IncludeUnknown bool       `json:"include_unknown,omitempty"`
-	NotMode        string     `json:"not_mode,omitempty"` // kleene | exclude
-	MinSimilarity  float64    `json:"min_similarity,omitempty"`
-	TopK           int        `json:"top_k,omitempty"`
-	Limit          int        `json:"limit,omitempty"`
-	Offset         int        `json:"offset,omitempty"`
+	Query              string     `json:"query,omitempty"`
+	Condition          *Condition `json:"condition,omitempty"`
+	Source             string     `json:"source,omitempty"`
+	Sources            []string   `json:"sources,omitempty"`
+	DocumentIDs        []string   `json:"document_ids,omitempty"`
+	FactKeys           []string   `json:"fact_keys,omitempty"`
+	FactKeyPrefix      string     `json:"fact_key_prefix,omitempty"`
+	AsOf               *time.Time `json:"as_of,omitempty"`
+	IncludeUnknown     bool       `json:"include_unknown,omitempty"`
+	IncludePartial     bool       `json:"include_partial,omitempty"`
+	IDsOnly            bool       `json:"ids_only,omitempty"`
+	NotMode            string     `json:"not_mode,omitempty"` // kleene | exclude
+	MinSimilarity      float64    `json:"min_similarity,omitempty"`
+	NegativeSimilarity float64    `json:"negative_similarity,omitempty"`
+	TopK               int        `json:"top_k,omitempty"`
+	Limit              int        `json:"limit,omitempty"`
+	Offset             int        `json:"offset,omitempty"`
 }
 
 // Condition is a recursive boolean or leaf predicate evaluated per document.
@@ -395,10 +523,10 @@ type Condition struct {
 	Not *Condition   `json:"not,omitempty"`
 
 	// Exact / typed fact leaf
-	FactKey string   `json:"fact_key,omitempty"`
-	Op      string   `json:"op,omitempty"` // eq, neq, gt, gte, lt, lte, contains
-	Value   any      `json:"value,omitempty"`
-	Unit    string   `json:"unit,omitempty"`
+	FactKey string `json:"fact_key,omitempty"`
+	Op      string `json:"op,omitempty"` // eq, neq, gt, gte, lt, lte, contains, in
+	Value   any    `json:"value,omitempty"`
+	Unit    string `json:"unit,omitempty"`
 
 	// Spatial leaf (PostGIS ST_DWithin)
 	GeoNear *GeoNearPredicate `json:"geo_near,omitempty"`
@@ -423,32 +551,43 @@ type VectorPredicate struct {
 	TargetKind    string    `json:"target_kind,omitempty"` // fact (default)
 	Model         string    `json:"model"`
 	Vector        []float32 `json:"vector"`
+	FactKeys      []string  `json:"fact_keys,omitempty"`
+	FactKeyPrefix string    `json:"fact_key_prefix,omitempty"`
 	MinSimilarity float64   `json:"min_similarity,omitempty"`
 	TopK          int       `json:"top_k,omitempty"`
 }
 
 // SearchHit is a single document returned by Search.
 type SearchHit struct {
-	DocumentID string            `json:"document_id"`
-	State      MatchState        `json:"state"`
-	Score      float64           `json:"score"`
-	Matches    []MatchedEvidence `json:"matches,omitempty"`
+	DocumentID      string            `json:"document_id"`
+	State           MatchState        `json:"state"`
+	Score           float64           `json:"score"`
+	Partial         bool              `json:"partial,omitempty"`
+	PositiveMatches int               `json:"positive_matches,omitempty"`
+	Matches         []MatchedEvidence `json:"matches,omitempty"`
 }
 
-// MatchedEvidence explains why a document matched (or was refuted).
+// MatchedEvidence explains why a document matched (or was refuted), including
+// provenance back to the underlying content unit (e.g. photo media_ref or text excerpt).
 type MatchedEvidence struct {
-	FactID     int64      `json:"fact_id,omitempty"`
-	FactKey    string     `json:"fact_key,omitempty"`
-	ValueText  string     `json:"value_text,omitempty"`
-	Polarity   Polarity   `json:"polarity,omitempty"`
-	State      MatchState `json:"state"`
-	Similarity *float64   `json:"similarity,omitempty"`
-	DistanceM  *float64   `json:"distance_meters,omitempty"`
+	FactID      int64      `json:"fact_id,omitempty"`
+	FactKey     string     `json:"fact_key,omitempty"`
+	ValueText   string     `json:"value_text,omitempty"`
+	Polarity    Polarity   `json:"polarity,omitempty"`
+	State       MatchState `json:"state"`
+	Similarity  *float64   `json:"similarity,omitempty"`
+	DistanceM   *float64   `json:"distance_meters,omitempty"`
+	ContentHash string     `json:"content_hash,omitempty"`
+	ContentKind string     `json:"content_kind,omitempty"`
+	MediaRef    string     `json:"media_ref,omitempty"`
+	Excerpt     string     `json:"excerpt,omitempty"`
 }
 
 // SearchResult is the response of Search.
 type SearchResult struct {
-	Total       int         `json:"total"`
-	ParsedQuery *QueryAST   `json:"parsed_query,omitempty"`
-	Hits        []SearchHit `json:"hits"`
+	Total        int         `json:"total"`
+	FullCount    int         `json:"full_count"`
+	PartialCount int         `json:"partial_count"`
+	ParsedQuery  *QueryAST   `json:"parsed_query,omitempty"`
+	Hits         []SearchHit `json:"hits"`
 }

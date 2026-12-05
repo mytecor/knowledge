@@ -19,9 +19,13 @@ JOIN documents d ON d.id = e.document_id
 WHERE e.target_kind = 'fact'
   AND e.model = sqlc.arg(model)
   AND e.dims = sqlc.arg(dims)
-  AND d.deleted_at IS NULL
-  AND (sqlc.arg(source)::text = '' OR d.source = sqlc.arg(source)::text)
-  AND df.valid_to IS NULL
+  AND (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::text[]))
+  AND (sqlc.narg(fact_keys)::text[] IS NULL OR df.fact_key = ANY(sqlc.narg(fact_keys)::text[]))
+  AND (sqlc.arg(fact_key_prefix)::text = '' OR df.fact_key LIKE sqlc.arg(fact_key_prefix)::text || '%')
+  AND (
+      (sqlc.narg(as_of)::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
+      OR (sqlc.narg(as_of)::timestamptz IS NOT NULL AND df.valid_from <= sqlc.narg(as_of)::timestamptz AND (df.valid_to IS NULL OR df.valid_to > sqlc.narg(as_of)::timestamptz))
+  )
   AND (1.0 - (e.embedding <=> sqlc.arg(query_vector)::text::vector)) >= sqlc.arg(min_similarity)::float8
 ORDER BY e.embedding <=> sqlc.arg(query_vector)::text::vector
 LIMIT sqlc.arg(row_limit);
@@ -39,9 +43,13 @@ JOIN documents d ON d.id = e.document_id
 WHERE e.target_kind = 'fact'
   AND e.model = sqlc.arg(model)
   AND e.dims = 768
-  AND d.deleted_at IS NULL
-  AND (sqlc.arg(source)::text = '' OR d.source = sqlc.arg(source)::text)
-  AND df.valid_to IS NULL
+  AND (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::text[]))
+  AND (sqlc.narg(fact_keys)::text[] IS NULL OR df.fact_key = ANY(sqlc.narg(fact_keys)::text[]))
+  AND (sqlc.arg(fact_key_prefix)::text = '' OR df.fact_key LIKE sqlc.arg(fact_key_prefix)::text || '%')
+  AND (
+      (sqlc.narg(as_of)::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
+      OR (sqlc.narg(as_of)::timestamptz IS NOT NULL AND df.valid_from <= sqlc.narg(as_of)::timestamptz AND (df.valid_to IS NULL OR df.valid_to > sqlc.narg(as_of)::timestamptz))
+  )
   AND (1.0 - (e.embedding::vector(768) <=> sqlc.arg(query_vector)::text::vector(768))) >= sqlc.arg(min_similarity)::float8
 ORDER BY e.embedding::vector(768) <=> sqlc.arg(query_vector)::text::vector(768)
 LIMIT sqlc.arg(row_limit);
@@ -60,9 +68,13 @@ WHERE e.target_kind = 'fact'
   AND e.model = sqlc.arg(model)
   AND e.dims = sqlc.arg(dims)
   AND e.document_id = ANY(sqlc.arg(document_ids)::text[])
-  AND d.deleted_at IS NULL
-  AND (sqlc.arg(source)::text = '' OR d.source = sqlc.arg(source)::text)
-  AND df.valid_to IS NULL
+  AND (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::text[]))
+  AND (sqlc.narg(fact_keys)::text[] IS NULL OR df.fact_key = ANY(sqlc.narg(fact_keys)::text[]))
+  AND (sqlc.arg(fact_key_prefix)::text = '' OR df.fact_key LIKE sqlc.arg(fact_key_prefix)::text || '%')
+  AND (
+      (sqlc.narg(as_of)::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
+      OR (sqlc.narg(as_of)::timestamptz IS NOT NULL AND df.valid_from <= sqlc.narg(as_of)::timestamptz AND (df.valid_to IS NULL OR df.valid_to > sqlc.narg(as_of)::timestamptz))
+  )
   AND (1.0 - (e.embedding <=> sqlc.arg(query_vector)::text::vector)) >= sqlc.arg(min_similarity)::float8;
 
 -- name: GetQueryEmbeddingCache :one
@@ -77,5 +89,32 @@ WHERE model = $1
 INSERT INTO query_embedding_cache (model, dims, task_type, query_text, embedding)
 VALUES ($1, $2, $3, $4, $5::text::vector)
 ON CONFLICT (model, dims, task_type, query_text) DO UPDATE
+SET embedding = EXCLUDED.embedding,
+    created_at = now();
+
+-- name: GetQueryParserCache :one
+SELECT ast_json
+FROM query_parser_cache
+WHERE cache_key = $1;
+
+-- name: UpsertQueryParserCache :exec
+INSERT INTO query_parser_cache (cache_key, query_text, ast_json)
+VALUES ($1, $2, $3)
+ON CONFLICT (cache_key) DO UPDATE
+SET query_text = EXCLUDED.query_text,
+    ast_json = EXCLUDED.ast_json,
+    created_at = now();
+
+-- name: GetFactEmbeddingCacheBatch :many
+SELECT text_hash, embedding::text AS vector_text
+FROM fact_embedding_cache
+WHERE model = $1
+  AND dims = $2
+  AND text_hash = ANY($3::text[]);
+
+-- name: UpsertFactEmbeddingCache :exec
+INSERT INTO fact_embedding_cache (model, dims, text_hash, embedding)
+VALUES ($1, $2, $3, $4::text::vector)
+ON CONFLICT (model, dims, text_hash) DO UPDATE
 SET embedding = EXCLUDED.embedding,
     created_at = now();

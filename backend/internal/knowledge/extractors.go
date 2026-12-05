@@ -21,19 +21,25 @@ const (
 
 // ProfileConfig is the expected JSON config inside extraction_profiles.config.
 type ProfileConfig struct {
-	Extractor         string         `json:"extractor"` // "gliner" (default) | "llm" | "vlm" | "json_rules"
-	Model             string         `json:"model,omitempty"`
-	SystemPrompt      string         `json:"system_prompt,omitempty"`
-	UserPrompt        string         `json:"user_prompt,omitempty"`
-	ResponseFormat    string         `json:"response_format,omitempty"` // "json_schema" (default) | "json_object"
-	Temperature       *float64       `json:"temperature,omitempty"`
-	InlineImage       bool           `json:"inline_image,omitempty"`
-	ImageDetail       string         `json:"image_detail,omitempty"` // "auto" | "low" | "high"
-	Schema            map[string]any `json:"schema,omitempty"`
-	Threshold         float64        `json:"threshold,omitempty"`
-	IncludeConfidence bool           `json:"include_confidence,omitempty"`
-	IncludeSpans      bool           `json:"include_spans,omitempty"`
-	Rules             []JSONRule     `json:"rules,omitempty"`
+	Extractor              string         `json:"extractor"`                // "gliner" (default) | "llm" | "vlm" | "json_rules"
+	ExecutionMode          string         `json:"execution_mode,omitempty"` // "" (inherit) | "sync" | "batch"
+	Sources                []string       `json:"sources,omitempty"`
+	Roles                  []string       `json:"roles,omitempty"`
+	MimeTypes              []string       `json:"mime_types,omitempty"`
+	Model                  string         `json:"model,omitempty"`
+	SystemPrompt           string         `json:"system_prompt,omitempty"`
+	UserPrompt             string         `json:"user_prompt,omitempty"`
+	ResponseFormat         string         `json:"response_format,omitempty"` // "json_schema" (default) | "json_object"
+	Temperature            *float64       `json:"temperature,omitempty"`
+	MaxTokens              int            `json:"max_tokens,omitempty"`
+	RequireVerbatimExcerpt bool           `json:"require_verbatim_excerpt,omitempty"`
+	InlineImage            bool           `json:"inline_image,omitempty"`
+	ImageDetail            string         `json:"image_detail,omitempty"` // "auto" | "low" | "high"
+	Schema                 map[string]any `json:"schema,omitempty"`
+	Threshold              float64        `json:"threshold,omitempty"`
+	IncludeConfidence      bool           `json:"include_confidence,omitempty"`
+	IncludeSpans           bool           `json:"include_spans,omitempty"`
+	Rules                  []JSONRule     `json:"rules,omitempty"`
 }
 
 // GLiNERProfileConfig is kept as an alias for backward compatibility.
@@ -62,6 +68,78 @@ func (c ProfileConfig) NormalizedExtractor() string {
 	return ext
 }
 
+// NormalizedSources returns trimmed, non-empty source selectors (nil when unrestricted).
+func (c ProfileConfig) NormalizedSources() []string {
+	return normalizeSelectorList(c.Sources)
+}
+
+// NormalizedRoles returns trimmed, non-empty role selectors (nil when unrestricted).
+func (c ProfileConfig) NormalizedRoles() []string {
+	return normalizeSelectorList(c.Roles)
+}
+
+// NormalizedMimeTypes returns trimmed, non-empty MIME type selectors (nil when unrestricted).
+func (c ProfileConfig) NormalizedMimeTypes() []string {
+	return normalizeSelectorList(c.MimeTypes)
+}
+
+// Matches reports whether this profile applies to content with the given document source,
+// revision content role, and MIME type.
+func (c ProfileConfig) Matches(source, role, mimeType string) bool {
+	if sources := c.NormalizedSources(); len(sources) > 0 {
+		if !containsExact(sources, strings.TrimSpace(source)) {
+			return false
+		}
+	}
+	if roles := c.NormalizedRoles(); len(roles) > 0 {
+		r := strings.TrimSpace(role)
+		if r == "" {
+			r = "default"
+		}
+		if !containsExact(roles, r) {
+			return false
+		}
+	}
+	if mimes := c.NormalizedMimeTypes(); len(mimes) > 0 {
+		if !containsExact(mimes, strings.TrimSpace(mimeType)) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeSelectorList(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, raw := range in {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func containsExact(list []string, target string) bool {
+	for _, item := range list {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
 // ParseProfileConfig decodes extraction_profiles.config JSON.
 func ParseProfileConfig(raw json.RawMessage) (ProfileConfig, error) {
 	var cfg ProfileConfig
@@ -71,7 +149,31 @@ func ParseProfileConfig(raw json.RawMessage) (ProfileConfig, error) {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return ProfileConfig{}, fmt.Errorf("%w: parse profile config: %v", ErrInvalidInput, err)
 	}
+	if em := strings.ToLower(strings.TrimSpace(cfg.ExecutionMode)); em != "" && em != "sync" && em != "batch" {
+		return ProfileConfig{}, fmt.Errorf("%w: invalid execution_mode %q (expected sync or batch)", ErrInvalidInput, cfg.ExecutionMode)
+	}
+	if cfg.MaxTokens < 0 {
+		return ProfileConfig{}, fmt.Errorf("%w: max_tokens must be non-negative", ErrInvalidInput)
+	}
 	return cfg, nil
+}
+
+// FilterVerbatimExcerptFacts keeps only facts whose non-empty Excerpt appears verbatim
+// inside sourceText, guarding against LLM hallucinations when require_verbatim_excerpt is enabled.
+func FilterVerbatimExcerptFacts(facts []FactInput, sourceText string) []FactInput {
+	if len(facts) == 0 {
+		return facts
+	}
+	out := make([]FactInput, 0, len(facts))
+	for _, f := range facts {
+		ex := strings.TrimSpace(f.Excerpt)
+		if ex == "" || !strings.Contains(sourceText, ex) {
+			continue
+		}
+		f.Excerpt = ex
+		out = append(out, f)
+	}
+	return out
 }
 
 // ImageInliner downloads an http(s) image URL and returns a base64 data URI.
@@ -513,6 +615,9 @@ func BuildExtractionRequestBody(
 		} else {
 			body["temperature"] = 0
 		}
+		if cfg.MaxTokens > 0 {
+			body["max_tokens"] = cfg.MaxTokens
+		}
 		return body, false, nil
 
 	case ExtractorVLM:
@@ -551,6 +656,9 @@ func BuildExtractionRequestBody(
 			body["temperature"] = *cfg.Temperature
 		} else {
 			body["temperature"] = 0
+		}
+		if cfg.MaxTokens > 0 {
+			body["max_tokens"] = cfg.MaxTokens
 		}
 		return body, false, nil
 

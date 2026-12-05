@@ -105,6 +105,28 @@ WHERE status = 'pending'
   AND job_kind = 'extract_facts'
 ORDER BY profile_name, profile_version;
 
+-- name: ListPendingBatchProfileStats :many
+SELECT ej.profile_name,
+       ej.profile_version,
+       COUNT(*)::int AS pending_count,
+       MIN(ej.created_at)::timestamptz AS oldest_created_at
+FROM extraction_jobs ej
+LEFT JOIN extraction_profiles p
+  ON p.name = ej.profile_name AND p.version = ej.profile_version
+WHERE ej.status = 'pending'
+  AND ej.next_run_at <= now()
+  AND ej.attempts < ej.max_attempts
+  AND ej.job_kind = 'extract_facts'
+  AND COALESCE(LOWER(p.config->>'execution_mode'), '') <> 'sync'
+  AND (NOT sqlc.arg('only_explicit_batch')::bool OR COALESCE(LOWER(p.config->>'execution_mode'), '') = 'batch')
+GROUP BY ej.profile_name, ej.profile_version
+ORDER BY ej.profile_name, ej.profile_version;
+
+-- name: CountOpenExtractionBatches :one
+SELECT COUNT(*)::int AS count
+FROM extraction_batches
+WHERE imported_at IS NULL;
+
 -- name: ListExtractionBatches :many
 SELECT b.id, b.provider_batch_id, b.input_file_id, b.output_file_id,
        b.profile_name, b.profile_version, b.model, b.status, b.last_error,

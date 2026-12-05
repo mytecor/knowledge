@@ -78,13 +78,27 @@ type DocumentFact struct {
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
 }
 
+type DocumentFactSuppression struct {
+	ID               int64              `json:"id"`
+	DocumentID       string             `json:"document_id"`
+	FactKey          string             `json:"fact_key"`
+	ValueFingerprint pgtype.Text        `json:"value_fingerprint"`
+	Reason           string             `json:"reason"`
+	CreatedBy        string             `json:"created_by"`
+	Active           bool               `json:"active"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	LiftedAt         pgtype.Timestamptz `json:"lifted_at"`
+}
+
 type DocumentRevision struct {
-	ID             int64              `json:"id"`
-	DocumentID     string             `json:"document_id"`
-	RevisionNumber int32              `json:"revision_number"`
-	SourceRevision string             `json:"source_revision"`
-	RawPayload     []byte             `json:"raw_payload"`
-	ReceivedAt     pgtype.Timestamptz `json:"received_at"`
+	ID              int64              `json:"id"`
+	DocumentID      string             `json:"document_id"`
+	RevisionNumber  int32              `json:"revision_number"`
+	SourceRevision  string             `json:"source_revision"`
+	RawPayload      []byte             `json:"raw_payload"`
+	ReceivedAt      pgtype.Timestamptz `json:"received_at"`
+	SourceSequence  pgtype.Int8        `json:"source_sequence"`
+	SourceUpdatedAt pgtype.Timestamptz `json:"source_updated_at"`
 }
 
 type Embedding struct {
@@ -156,6 +170,14 @@ type ExtractionProfile struct {
 	CreatedAt   pgtype.Timestamptz `json:"created_at"`
 }
 
+type FactEmbeddingCache struct {
+	Model     string             `json:"model"`
+	Dims      int32              `json:"dims"`
+	TextHash  string             `json:"text_hash"`
+	Embedding pgvector.Vector    `json:"embedding"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
 type FactEvidence struct {
 	ID             int64              `json:"id"`
 	DocumentFactID int64              `json:"document_fact_id"`
@@ -189,6 +211,13 @@ type QueryEmbeddingCache struct {
 	TaskType  string             `json:"task_type"`
 	QueryText string             `json:"query_text"`
 	Embedding pgvector.Vector    `json:"embedding"`
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+}
+
+type QueryParserCache struct {
+	CacheKey  string             `json:"cache_key"`
+	QueryText string             `json:"query_text"`
+	AstJson   []byte             `json:"ast_json"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 

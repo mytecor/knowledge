@@ -11,6 +11,19 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const getVisibleEventWatermark = `-- name: GetVisibleEventWatermark :one
+SELECT COALESCE(MAX(seq), 0)::bigint AS watermark
+FROM knowledge_events
+WHERE txid < pg_snapshot_xmin(pg_current_snapshot())
+`
+
+func (q *Queries) GetVisibleEventWatermark(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, getVisibleEventWatermark)
+	var watermark int64
+	err := row.Scan(&watermark)
+	return watermark, err
+}
+
 const insertKnowledgeEvent = `-- name: InsertKnowledgeEvent :one
 INSERT INTO knowledge_events (event_type, document_id, revision_id, payload)
 VALUES ($1, $2, $3, $4)

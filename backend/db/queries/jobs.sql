@@ -5,16 +5,19 @@ ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running', 'batched') DO NO
 
 -- name: ClaimNextExtractionJob :one
 WITH next_job AS (
-    SELECT id
-    FROM extraction_jobs
-    WHERE job_kind = 'extract_facts'
+    SELECT j.id
+    FROM extraction_jobs j
+    LEFT JOIN extraction_profiles p
+      ON p.name = j.profile_name AND p.version = j.profile_version
+    WHERE j.job_kind = 'extract_facts'
+      AND COALESCE(LOWER(p.config->>'execution_mode'), '') <> 'batch'
       AND (
-        (status = 'pending' AND next_run_at <= now())
-        OR (status = 'running' AND locked_until IS NOT NULL AND locked_until <= now())
+        (j.status = 'pending' AND j.next_run_at <= now())
+        OR (j.status = 'running' AND j.locked_until IS NOT NULL AND j.locked_until <= now())
     )
-      AND attempts < max_attempts
-    ORDER BY next_run_at ASC, id ASC
-    FOR UPDATE SKIP LOCKED
+      AND j.attempts < j.max_attempts
+    ORDER BY j.next_run_at ASC, j.id ASC
+    FOR UPDATE OF j SKIP LOCKED
     LIMIT 1
 )
 UPDATE extraction_jobs j
@@ -94,6 +97,9 @@ WHERE d.deleted_at IS NULL
   AND d.current_revision_id IS NOT NULL
   AND (sqlc.arg('content_kind')::text = 'any' OR c.kind = sqlc.arg('content_kind')::text)
   AND (sqlc.narg('source')::text IS NULL OR d.source = sqlc.narg('source')::text)
+  AND (sqlc.narg('profile_sources')::text[] IS NULL OR d.source = ANY(sqlc.narg('profile_sources')::text[]))
+  AND (sqlc.narg('profile_roles')::text[] IS NULL OR rc.role = ANY(sqlc.narg('profile_roles')::text[]))
+  AND (sqlc.narg('profile_mime_types')::text[] IS NULL OR c.mime_type = ANY(sqlc.narg('profile_mime_types')::text[]))
   AND (sqlc.narg('document_ids')::text[] IS NULL OR d.id = ANY(sqlc.narg('document_ids')::text[]))
   AND (
       NOT sqlc.arg('only_missing')::bool
@@ -327,3 +333,42 @@ SET status = 'cancelled',
 FROM candidates
 WHERE j.id = candidates.id
 RETURNING j.id;
+
+-- name: ListLatestExtractionJobsByContentHashes :many
+SELECT DISTINCT ON (content_hash, profile_name, profile_version)
+       content_hash, profile_name, profile_version, status
+FROM extraction_jobs
+WHERE job_kind = 'extract_facts'
+  AND content_hash = ANY($1::text[])
+ORDER BY content_hash, profile_name, profile_version, id DESC;
+
+-- name: ListContentExtractionsByHashes :many
+SELECT content_hash, profile_name, profile_version, fact_count
+FROM content_extractions
+WHERE content_hash = ANY($1::text[]);
+
+-- name: GetDocumentEmbeddingProgressByDocIDs :many
+SELECT df.document_id,
+       COUNT(*) FILTER (WHERE df.fact_type IN ('statement', 'string') AND df.value_text IS NOT NULL AND btrim(df.value_text) <> '')::int AS embeddable_facts,
+       COUNT(*) FILTER (
+           WHERE df.fact_type IN ('statement', 'string')
+             AND df.value_text IS NOT NULL
+             AND btrim(df.value_text) <> ''
+             AND EXISTS (
+                 SELECT 1 FROM embeddings e
+                 WHERE e.document_fact_id = df.id
+                   AND (sqlc.arg('model')::text = '' OR e.model = sqlc.arg('model')::text)
+                   AND (sqlc.arg('dims')::int <= 0 OR e.dims = sqlc.arg('dims')::int)
+             )
+       )::int AS embedded_facts
+FROM document_facts df
+WHERE df.document_id = ANY(sqlc.arg('document_ids')::text[])
+  AND df.valid_to IS NULL
+GROUP BY df.document_id;
+
+-- name: CountEmbeddingJobsByDocIDs :many
+SELECT document_id, status, COUNT(*)::int AS count
+FROM extraction_jobs
+WHERE job_kind = 'embed_fact'
+  AND document_id = ANY($1::text[])
+GROUP BY document_id, status;

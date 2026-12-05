@@ -1,3 +1,8 @@
+-- name: InsertDocumentIfNotExists :exec
+INSERT INTO documents (id, source)
+VALUES ($1, $2)
+ON CONFLICT (id) DO NOTHING;
+
 -- name: UpsertDocument :one
 INSERT INTO documents (id, source, deleted_at, updated_at)
 VALUES ($1, $2, NULL, now())
@@ -21,6 +26,7 @@ FOR UPDATE;
 -- name: SetDocumentCurrentRevision :exec
 UPDATE documents
 SET current_revision_id = $2,
+    source = CASE WHEN sqlc.arg('source')::text <> '' THEN sqlc.arg('source')::text ELSE source END,
     deleted_at = NULL,
     updated_at = now()
 WHERE id = $1;
@@ -33,12 +39,12 @@ WHERE id = $1
 RETURNING id, source, current_revision_id, deleted_at, created_at, updated_at;
 
 -- name: GetRevisionBySourceRevision :one
-SELECT id, document_id, revision_number, source_revision, raw_payload, received_at
+SELECT id, document_id, revision_number, source_revision, source_sequence, source_updated_at, raw_payload, received_at
 FROM document_revisions
 WHERE document_id = $1 AND source_revision = $2;
 
 -- name: GetRevisionByID :one
-SELECT id, document_id, revision_number, source_revision, raw_payload, received_at
+SELECT id, document_id, revision_number, source_revision, source_sequence, source_updated_at, raw_payload, received_at
 FROM document_revisions
 WHERE id = $1;
 
@@ -48,12 +54,12 @@ FROM document_revisions
 WHERE document_id = $1;
 
 -- name: InsertRevision :one
-INSERT INTO document_revisions (document_id, revision_number, source_revision, raw_payload)
-VALUES ($1, $2, $3, $4)
-RETURNING id, document_id, revision_number, source_revision, raw_payload, received_at;
+INSERT INTO document_revisions (document_id, revision_number, source_revision, source_sequence, source_updated_at, raw_payload)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING id, document_id, revision_number, source_revision, source_sequence, source_updated_at, raw_payload, received_at;
 
 -- name: ListDocumentRevisions :many
-SELECT id, document_id, revision_number, source_revision, raw_payload, received_at
+SELECT id, document_id, revision_number, source_revision, source_sequence, source_updated_at, raw_payload, received_at
 FROM document_revisions
 WHERE document_id = $1
 ORDER BY revision_number DESC;
@@ -106,3 +112,34 @@ JOIN revision_contents rc ON rc.revision_id = d.current_revision_id
 WHERE d.deleted_at IS NULL
   AND rc.content_hash = $1
 ORDER BY d.id;
+
+-- name: FindDocumentContentTargetsByHash :many
+SELECT DISTINCT d.id AS document_id, d.source, d.current_revision_id, rc.role, c.mime_type
+FROM documents d
+JOIN revision_contents rc ON rc.revision_id = d.current_revision_id
+JOIN contents c ON c.content_hash = rc.content_hash
+WHERE d.deleted_at IS NULL
+  AND rc.content_hash = $1
+ORDER BY d.id, rc.role;
+
+-- name: ListDocumentsByIDs :many
+SELECT id, source, current_revision_id, deleted_at, created_at, updated_at
+FROM documents
+WHERE id = ANY($1::text[]);
+
+-- name: ListRevisionContentsByRevisionIDs :many
+SELECT rc.revision_id, rc.content_hash, rc.role, rc.position,
+       c.kind, c.mime_type, c.media_ref, c.text_body, c.json_body, c.metadata
+FROM revision_contents rc
+JOIN contents c ON c.content_hash = rc.content_hash
+WHERE rc.revision_id = ANY($1::bigint[])
+ORDER BY rc.revision_id, rc.role, rc.position, rc.content_hash;
+
+-- name: ListDocumentsCursor :many
+SELECT id, source, current_revision_id, deleted_at, created_at, updated_at
+FROM documents
+WHERE (sqlc.arg('include_deleted')::bool OR deleted_at IS NULL)
+  AND (sqlc.narg('sources')::text[] IS NULL OR source = ANY(sqlc.narg('sources')::text[]))
+  AND (sqlc.arg('after_id')::text = '' OR id > sqlc.arg('after_id')::text)
+ORDER BY id ASC
+LIMIT sqlc.arg('limit_rows')::int;

@@ -29,10 +29,14 @@ type BatchClient interface {
 
 // BatchWorkerConfig controls batch collection and polling cadence.
 type BatchWorkerConfig struct {
-	MaxBatchSize    int32
-	CollectInterval time.Duration
-	PollInterval    time.Duration
-	RetryDelay      time.Duration
+	MinBatchSize      int32
+	MaxBatchSize      int32
+	MaxBatchWait      time.Duration
+	MaxOpenBatches    int32
+	OnlyExplicitBatch bool
+	CollectInterval   time.Duration
+	PollInterval      time.Duration
+	RetryDelay        time.Duration
 }
 
 // BatchExtractionWorker collects pending extraction_jobs into durable extraction_batches,
@@ -96,13 +100,52 @@ func (w *BatchExtractionWorker) Run(ctx context.Context) {
 // CollectOnce groups ready pending extraction_jobs by profile into durable extraction_batches
 // and advances each new batch through prepare -> upload -> submit.
 func (w *BatchExtractionWorker) CollectOnce(ctx context.Context) (int, error) {
-	profiles, err := w.svc.queries.ListDistinctPendingBatchProfiles(ctx)
+	profiles, err := w.svc.queries.ListPendingBatchProfileStats(ctx, w.cfg.OnlyExplicitBatch)
 	if err != nil {
 		return 0, fmt.Errorf("list pending batch profiles: %w", err)
 	}
+
+	var openCount int32
+	if w.cfg.MaxOpenBatches > 0 {
+		openCount, err = w.svc.queries.CountOpenExtractionBatches(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("count open extraction batches: %w", err)
+		}
+	}
+
 	created := 0
 	for _, p := range profiles {
-		batch, ok, err := w.collectProfileBatch(ctx, p.ProfileName, p.ProfileVersion)
+		profile, err := w.svc.queries.GetExtractionProfile(ctx, db.GetExtractionProfileParams{
+			Name:    p.ProfileName,
+			Version: p.ProfileVersion,
+		})
+		if err != nil {
+			return created, fmt.Errorf("load profile %s@%d: %w", p.ProfileName, p.ProfileVersion, err)
+		}
+		cfg, err := ParseProfileConfig(profile.Config)
+		if err != nil {
+			return created, fmt.Errorf("parse profile config: %w", err)
+		}
+
+		// Deterministic json_rules jobs always run locally without counting against LLM batch limits.
+		if cfg.NormalizedExtractor() == ExtractorJSONRules {
+			if err := w.runLocalJSONRulesJobs(ctx, p.ProfileName, p.ProfileVersion, cfg); err != nil {
+				return created, err
+			}
+			continue
+		}
+
+		if w.cfg.MaxOpenBatches > 0 && openCount >= w.cfg.MaxOpenBatches {
+			continue
+		}
+		if w.cfg.MinBatchSize > 1 && p.PendingCount < w.cfg.MinBatchSize {
+			waitReady := w.cfg.MaxBatchWait > 0 && p.OldestCreatedAt.Valid && time.Since(p.OldestCreatedAt.Time) >= w.cfg.MaxBatchWait
+			if !waitReady {
+				continue
+			}
+		}
+
+		batch, ok, err := w.collectProfileBatch(ctx, p.ProfileName, p.ProfileVersion, cfg)
 		if err != nil {
 			return created, err
 		}
@@ -110,6 +153,7 @@ func (w *BatchExtractionWorker) CollectOnce(ctx context.Context) (int, error) {
 			continue
 		}
 		created++
+		openCount++
 		if err := w.advanceBatch(ctx, batch); err != nil {
 			// Batch is already durably persisted in PostgreSQL; PollOnce will recover it.
 			return created, err
@@ -146,28 +190,7 @@ func (w *BatchExtractionWorker) PollOnce(ctx context.Context) (int, error) {
 	return processed, nil
 }
 
-func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profileName string, profileVersion int32) (db.ExtractionBatch, bool, error) {
-	profile, err := w.svc.queries.GetExtractionProfile(ctx, db.GetExtractionProfileParams{
-		Name:    profileName,
-		Version: profileVersion,
-	})
-	if err != nil {
-		return db.ExtractionBatch{}, false, fmt.Errorf("load profile %s@%d: %w", profileName, profileVersion, err)
-	}
-
-	cfg, err := ParseProfileConfig(profile.Config)
-	if err != nil {
-		return db.ExtractionBatch{}, false, fmt.Errorf("parse profile config: %w", err)
-	}
-
-	// Deterministic json_rules jobs are executed locally without creating an LLM batch.
-	if cfg.NormalizedExtractor() == ExtractorJSONRules {
-		if err := w.runLocalJSONRulesJobs(ctx, profileName, profileVersion, cfg); err != nil {
-			return db.ExtractionBatch{}, false, err
-		}
-		return db.ExtractionBatch{}, false, nil
-	}
-
+func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profileName string, profileVersion int32, cfg ProfileConfig) (db.ExtractionBatch, bool, error) {
 	defaultModel := llmclient.DefaultGLiNERModel
 	if dm, ok := w.client.(interface{ DefaultModel() string }); ok && strings.TrimSpace(dm.DefaultModel()) != "" {
 		defaultModel = strings.TrimSpace(dm.DefaultModel())
@@ -331,12 +354,6 @@ func (w *BatchExtractionWorker) runLocalJSONRulesJobs(ctx context.Context, profi
 			ProfileVersion: profileVersion,
 			Facts:          facts,
 		}
-		if job.DocumentID.Valid {
-			req.DocumentID = job.DocumentID.String
-		}
-		if job.RevisionID.Valid {
-			req.RevisionID = job.RevisionID.Int64
-		}
 		res, err := w.svc.ApplyContentExtraction(ctx, req)
 		if err != nil {
 			_ = w.svc.queries.FailExtractionJob(ctx, db.FailExtractionJobParams{
@@ -494,11 +511,13 @@ func (w *BatchExtractionWorker) importBatch(ctx context.Context, b db.Extraction
 	}
 
 	extractorType := ExtractorGLiNER
+	var profileCfg ProfileConfig
 	if profile, err := w.svc.queries.GetExtractionProfile(ctx, db.GetExtractionProfileParams{
 		Name:    b.ProfileName,
 		Version: b.ProfileVersion,
 	}); err == nil {
 		if cfg, err := ParseProfileConfig(profile.Config); err == nil {
+			profileCfg = cfg
 			extractorType = cfg.NormalizedExtractor()
 		}
 	}
@@ -526,17 +545,16 @@ func (w *BatchExtractionWorker) importBatch(ctx context.Context, b db.Extraction
 			w.failOrRetryItem(ctx, b.ID, item, err.Error())
 			continue
 		}
+		if profileCfg.RequireVerbatimExcerpt && (extractorType == ExtractorLLM || extractorType == ExtractorGLiNER) {
+			if content, contentErr := w.svc.queries.GetContent(ctx, item.ContentHash); contentErr == nil {
+				facts = FilterVerbatimExcerptFacts(facts, extractTextForLLM(content))
+			}
+		}
 		req := ApplyExtractionRequest{
 			ContentHash:    item.ContentHash,
 			ProfileName:    b.ProfileName,
 			ProfileVersion: b.ProfileVersion,
 			Facts:          facts,
-		}
-		if item.DocumentID.Valid {
-			req.DocumentID = item.DocumentID.String
-		}
-		if item.RevisionID.Valid {
-			req.RevisionID = item.RevisionID.Int64
 		}
 
 		res, err := w.svc.ApplyContentExtraction(ctx, req)

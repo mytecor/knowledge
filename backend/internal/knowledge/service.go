@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -32,6 +33,16 @@ type Service struct {
 	embeddingDims  int32
 	queryParser    QueryParser
 	queryEmbedder  FactEmbedder
+
+	nlFlightMu sync.Mutex
+	nlFlights  map[string]*nlQueryFlight
+}
+
+type nlQueryFlight struct {
+	done    chan struct{}
+	ast     *QueryAST
+	vectors map[string][]float32
+	err     error
 }
 
 // NewService constructs a Service backed by PostgreSQL.
@@ -59,12 +70,14 @@ func (s *Service) SetSearchPipeline(parser QueryParser, embedder FactEmbedder) {
 	s.queryEmbedder = embedder
 }
 
-// ParseQuery parses a natural-language query into a recursive boolean QueryAST.
+// ParseQuery parses a natural-language query into a recursive boolean QueryAST
+// (using persistent query_parser_cache and singleflight deduplication when backed by PostgreSQL).
 func (s *Service) ParseQuery(ctx context.Context, query string) (*QueryAST, error) {
 	if s.queryParser == nil {
 		return nil, fmt.Errorf("natural-language query parser is not configured")
 	}
-	return s.queryParser.ParseQuery(ctx, query)
+	ast, _, err := s.resolveNLQuery(ctx, query, false)
+	return ast, err
 }
 
 // Ping verifies database connectivity.
@@ -92,19 +105,21 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 
 	q := s.queries.WithTx(tx)
 
-	// Ensure document exists and serialize concurrent revisions for the same document.
-	if _, err := q.UpsertDocument(ctx, db.UpsertDocumentParams{
+	// Ensure document exists without mutating deleted_at before inspecting its prior state,
+	// then lock the document row to serialize concurrent revisions.
+	trimmedSource := strings.TrimSpace(req.Source)
+	if err := q.InsertDocumentIfNotExists(ctx, db.InsertDocumentIfNotExistsParams{
 		ID:     req.DocumentID,
-		Source: req.Source,
+		Source: trimmedSource,
 	}); err != nil {
-		return nil, fmt.Errorf("upsert document: %w", err)
+		return nil, fmt.Errorf("ensure document: %w", err)
 	}
 	doc, err := q.GetDocumentForUpdate(ctx, req.DocumentID)
 	if err != nil {
 		return nil, fmt.Errorf("lock document: %w", err)
 	}
 
-	// Idempotency check by (document_id, source_revision).
+	// Idempotency check by (document_id, source_revision) before monotonic checks or mutations.
 	existingRev, err := q.GetRevisionBySourceRevision(ctx, db.GetRevisionBySourceRevisionParams{
 		DocumentID:     req.DocumentID,
 		SourceRevision: req.SourceRevision,
@@ -129,9 +144,38 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 		return nil, fmt.Errorf("check source_revision: %w", err)
 	}
 
-	// Load previous revision's content hashes for diffing.
-	prevHashSet := make(map[string]struct{})
+	// Enforce optional monotonic ordering / optimistic concurrency against the current revision.
 	if doc.CurrentRevisionID.Valid {
+		currentRev, err := q.GetRevisionByID(ctx, doc.CurrentRevisionID.Int64)
+		if err != nil {
+			return nil, fmt.Errorf("load current revision: %w", err)
+		}
+		if req.ExpectedRevision != nil && *req.ExpectedRevision != currentRev.RevisionNumber {
+			return nil, fmt.Errorf("%w: expected revision %d, current revision is %d", ErrConflict, *req.ExpectedRevision, currentRev.RevisionNumber)
+		}
+		if req.SourceSequence != nil && currentRev.SourceSequence.Valid && *req.SourceSequence < currentRev.SourceSequence.Int64 {
+			return nil, fmt.Errorf("%w: stale source_sequence %d < current %d", ErrConflict, *req.SourceSequence, currentRev.SourceSequence.Int64)
+		}
+		if req.SourceUpdatedAt != nil && currentRev.SourceUpdatedAt.Valid && req.SourceUpdatedAt.Before(currentRev.SourceUpdatedAt.Time) {
+			return nil, fmt.Errorf("%w: stale source_updated_at %s < current %s", ErrConflict,
+				req.SourceUpdatedAt.UTC().Format(time.RFC3339Nano),
+				currentRev.SourceUpdatedAt.Time.UTC().Format(time.RFC3339Nano))
+		}
+	} else if req.ExpectedRevision != nil && *req.ExpectedRevision != 0 {
+		return nil, fmt.Errorf("%w: expected revision %d, document has no revisions yet", ErrConflict, *req.ExpectedRevision)
+	}
+
+	wasDeleted := doc.DeletedAt.Valid
+	effectiveSource := doc.Source
+	if trimmedSource != "" {
+		effectiveSource = trimmedSource
+	}
+
+	// Load previous revision's content hashes for diffing.
+	// If the document was soft-deleted, all prior evidences were revoked on delete,
+	// so treat previous hashes as empty so cached facts are re-materialized on reactivation.
+	prevHashSet := make(map[string]struct{})
+	if doc.CurrentRevisionID.Valid && !wasDeleted {
 		prevHashes, err := q.ListRevisionContentHashes(ctx, doc.CurrentRevisionID.Int64)
 		if err != nil {
 			return nil, fmt.Errorf("list previous revision hashes: %w", err)
@@ -143,6 +187,7 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 
 	// Upsert all contents and compute new hash set.
 	newHashSet := make(map[string]ContentInput, len(req.Contents))
+	contentsByHash := make(map[string][]ContentInput, len(req.Contents))
 	resolvedContents := make([]ContentInput, 0, len(req.Contents))
 	for i, c := range req.Contents {
 		if c.Kind == "" {
@@ -186,6 +231,7 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 
 		resolvedContents = append(resolvedContents, c)
 		newHashSet[c.ContentHash] = c
+		contentsByHash[c.ContentHash] = append(contentsByHash[c.ContentHash], c)
 	}
 
 	nextRevNum, err := q.NextRevisionNumber(ctx, req.DocumentID)
@@ -197,11 +243,22 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 		rawPayload = json.RawMessage(`{}`)
 	}
 
+	var srcSeq pgtype.Int8
+	if req.SourceSequence != nil {
+		srcSeq = pgtype.Int8{Int64: *req.SourceSequence, Valid: true}
+	}
+	var srcUpdatedAt pgtype.Timestamptz
+	if req.SourceUpdatedAt != nil {
+		srcUpdatedAt = pgtype.Timestamptz{Time: req.SourceUpdatedAt.UTC(), Valid: true}
+	}
+
 	rev, err := q.InsertRevision(ctx, db.InsertRevisionParams{
-		DocumentID:     req.DocumentID,
-		RevisionNumber: nextRevNum,
-		SourceRevision: req.SourceRevision,
-		RawPayload:     rawPayload,
+		DocumentID:      req.DocumentID,
+		RevisionNumber:  nextRevNum,
+		SourceRevision:  req.SourceRevision,
+		SourceSequence:  srcSeq,
+		SourceUpdatedAt: srcUpdatedAt,
+		RawPayload:      rawPayload,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("insert revision: %w", err)
@@ -221,6 +278,7 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 	if err := q.SetDocumentCurrentRevision(ctx, db.SetDocumentCurrentRevisionParams{
 		ID:                req.DocumentID,
 		CurrentRevisionID: pgtype.Int8{Int64: rev.ID, Valid: true},
+		Source:            effectiveSource,
 	}); err != nil {
 		return nil, fmt.Errorf("set current revision: %w", err)
 	}
@@ -245,8 +303,23 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 	slices.Sort(kept)
 	slices.Sort(removed)
 
-	// Immediate dependency-based invalidation for removed content.
-	invalidatedIDs := make([]int64, 0)
+	// Apply deterministic facts passed directly with the new revision first so
+	// unchanged document-level deterministic facts retain an active evidence when
+	// previous-revision deterministic evidences are revoked below.
+	for _, f := range req.DeterministicFacts {
+		if f.ContentHash != "" {
+			if _, ok := newHashSet[f.ContentHash]; !ok {
+				return nil, fmt.Errorf("%w: deterministic fact references content_hash %s not in revision", ErrInvalidInput, f.ContentHash)
+			}
+		}
+		if err := s.applyDeterministicFactTx(ctx, q, req.DocumentID, rev.ID, f); err != nil {
+			return nil, err
+		}
+	}
+
+	// Immediate dependency-based invalidation for removed content and superseded
+	// document-level (content_hash IS NULL) deterministic facts from prior revisions.
+	needInvalidation := false
 	if len(removed) > 0 {
 		if _, err := q.RevokeEvidencesByContentHashes(ctx, db.RevokeEvidencesByContentHashesParams{
 			DocumentID:    req.DocumentID,
@@ -255,6 +328,22 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 		}); err != nil {
 			return nil, fmt.Errorf("revoke evidences: %w", err)
 		}
+		needInvalidation = true
+	}
+	revokedDet, err := q.RevokeSupersededDeterministicEvidences(ctx, db.RevokeSupersededDeterministicEvidencesParams{
+		DocumentID:    req.DocumentID,
+		RevisionID:    rev.ID,
+		RevokedReason: pgtype.Text{String: "revision_superseded", Valid: true},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("revoke superseded deterministic evidences: %w", err)
+	}
+	if revokedDet > 0 {
+		needInvalidation = true
+	}
+
+	invalidatedIDs := make([]int64, 0)
+	if needInvalidation {
 		invalidated, err := q.InvalidateUnsupportedDocumentFacts(ctx, db.InvalidateUnsupportedDocumentFactsParams{
 			DocumentID:        req.DocumentID,
 			InvalidatedReason: pgtype.Text{String: "evidence_removed", Valid: true},
@@ -264,18 +353,6 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 		}
 		for _, row := range invalidated {
 			invalidatedIDs = append(invalidatedIDs, row.ID)
-		}
-	}
-
-	// Apply deterministic facts passed directly with the revision.
-	for _, f := range req.DeterministicFacts {
-		if f.ContentHash != "" {
-			if _, ok := newHashSet[f.ContentHash]; !ok {
-				return nil, fmt.Errorf("%w: deterministic fact references content_hash %s not in revision", ErrInvalidInput, f.ContentHash)
-			}
-		}
-		if err := s.applyDeterministicFactTx(ctx, q, req.DocumentID, rev.ID, f); err != nil {
-			return nil, err
 		}
 	}
 
@@ -301,6 +378,7 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 	enqueuedCount := 0
 	for _, h := range added {
 		c := newHashSet[h]
+		attachments := contentsByHash[h]
 		cachedFacts, err := q.ListAllContentFactsByHash(ctx, h)
 		if err != nil {
 			return nil, fmt.Errorf("list cached content facts for %s: %w", h, err)
@@ -319,16 +397,22 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 		for _, cf := range cachedFacts {
 			key := fmt.Sprintf("%s:%d", cf.ProfileName, cf.ProfileVersion)
 			extractedProfiles[key] = struct{}{}
-			// Only materialize cached facts from deterministic extraction or currently active profiles.
+			// Only materialize cached facts from deterministic extraction or currently active matching profiles.
 			if cf.ProfileName != "deterministic" {
 				if _, isActive := activeProfileSet[key]; !isActive {
 					continue
 				}
+				if !profileMatchesAnyAttachment(profileConfigs[key], effectiveSource, attachments) {
+					continue
+				}
 			}
-			if err := s.materializeContentFactToDocumentTx(ctx, q, req.DocumentID, rev.ID, cf); err != nil {
+			applied, err := s.materializeContentFactToDocumentTx(ctx, q, req.DocumentID, rev.ID, cf)
+			if err != nil {
 				return nil, err
 			}
-			reusedCount++
+			if applied {
+				reusedCount++
+			}
 		}
 
 		for _, p := range profiles {
@@ -336,10 +420,13 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 				continue
 			}
 			key := fmt.Sprintf("%s:%d", p.Name, p.Version)
+			cfg := profileConfigs[key]
+			if !profileMatchesAnyAttachment(cfg, effectiveSource, attachments) {
+				continue
+			}
 			if _, ok := extractedProfiles[key]; ok {
 				continue
 			}
-			cfg := profileConfigs[key]
 			if cfg.NormalizedExtractor() == ExtractorJSONRules {
 				if c.Kind != ContentKindJSON || len(c.JSONBody) == 0 {
 					continue
@@ -353,7 +440,7 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 					if err != nil {
 						return nil, err
 					}
-					if err := s.materializeContentFactRowToDocumentTx(ctx, q, req.DocumentID, rev.ID, cf); err != nil {
+					if _, err := s.materializeContentFactRowToDocumentTx(ctx, q, req.DocumentID, rev.ID, cf); err != nil {
 						return nil, err
 					}
 				}
@@ -369,7 +456,7 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 				continue
 			}
 
-			dedupeKey := fmt.Sprintf("extract:%s:%s:%d:%s:%d", req.DocumentID, h, rev.ID, p.Name, p.Version)
+			dedupeKey := fmt.Sprintf("extract:%s:%s:%d", h, p.Name, p.Version)
 			if err := q.EnqueueExtractionJob(ctx, db.EnqueueExtractionJobParams{
 				JobKind:        "extract_facts",
 				ContentHash:    pgtype.Text{String: h, Valid: true},
@@ -504,20 +591,46 @@ func (s *Service) ApplyContentExtraction(ctx context.Context, req ApplyExtractio
 		}
 		targets = append(targets, docTarget{docID: req.DocumentID, revID: doc.CurrentRevisionID.Int64})
 	} else {
-		docs, err := q.FindDocumentsByContentHash(ctx, req.ContentHash)
+		var (
+			profileCfg ProfileConfig
+			hasProfile bool
+		)
+		if prof, err := q.GetExtractionProfile(ctx, db.GetExtractionProfileParams{
+			Name:    req.ProfileName,
+			Version: req.ProfileVersion,
+		}); err == nil {
+			if cfg, parseErr := ParseProfileConfig(prof.Config); parseErr == nil {
+				profileCfg = cfg
+				hasProfile = true
+			}
+		}
+
+		docs, err := q.FindDocumentContentTargetsByHash(ctx, req.ContentHash)
 		if err != nil {
 			return nil, fmt.Errorf("find documents by content hash: %w", err)
 		}
+		seenDocs := make(map[string]struct{}, len(docs))
 		for _, d := range docs {
-			if d.CurrentRevisionID.Valid {
-				targets = append(targets, docTarget{docID: d.DocumentID, revID: d.CurrentRevisionID.Int64})
+			if !d.CurrentRevisionID.Valid {
+				continue
 			}
+			if hasProfile && !profileCfg.Matches(d.Source, d.Role, d.MimeType) {
+				continue
+			}
+			if _, dup := seenDocs[d.DocumentID]; dup {
+				continue
+			}
+			seenDocs[d.DocumentID] = struct{}{}
+			targets = append(targets, docTarget{docID: d.DocumentID, revID: d.CurrentRevisionID.Int64})
+		}
+		if len(targets) == 0 {
+			res.Stale = true
 		}
 	}
 
 	for _, t := range targets {
 		for _, cf := range stored {
-			if err := s.materializeContentFactRowToDocumentTx(ctx, q, t.docID, t.revID, cf); err != nil {
+			if _, err := s.materializeContentFactRowToDocumentTx(ctx, q, t.docID, t.revID, cf); err != nil {
 				return nil, err
 			}
 		}
@@ -769,6 +882,29 @@ func (s *Service) GetDocument(ctx context.Context, documentID string, asOf *time
 	}
 
 	snap.Facts = factViews
+
+	supRows, err := s.queries.ListActiveDocumentSuppressions(ctx, documentID)
+	if err != nil {
+		return nil, fmt.Errorf("list active suppressions: %w", err)
+	}
+	if len(supRows) > 0 {
+		snap.Suppressions = make([]FactSuppressionView, 0, len(supRows))
+		for _, sr := range supRows {
+			snap.Suppressions = append(snap.Suppressions, suppressionRowToView(sr))
+		}
+	}
+
+	if asOf == nil && !includeHistory && !doc.DeletedAt.Valid {
+		contentsMap := map[int64][]ContentView{}
+		if doc.CurrentRevisionID.Valid {
+			contentsMap[doc.CurrentRevisionID.Int64] = snap.Contents
+		}
+		statuses, err := s.computeProcessingStatuses(ctx, s.queries, []db.Document{doc}, contentsMap)
+		if err != nil {
+			return nil, err
+		}
+		snap.Processing = statuses[doc.ID]
+	}
 	return snap, nil
 }
 
@@ -843,7 +979,8 @@ func (s *Service) BackfillProfile(ctx context.Context, name string, version int3
 		}
 		return nil, fmt.Errorf("get extraction profile: %w", err)
 	}
-	if _, err := ParseProfileConfig(profile.Config); err != nil {
+	cfg, err := ParseProfileConfig(profile.Config)
+	if err != nil {
 		return nil, err
 	}
 
@@ -861,13 +998,16 @@ func (s *Service) BackfillProfile(ctx context.Context, name string, version int3
 	}
 
 	targets, err := s.queries.ListBackfillTargets(ctx, db.ListBackfillTargetsParams{
-		ContentKind:    profile.ContentKind,
-		Source:         source,
-		DocumentIds:    docIDs,
-		OnlyMissing:    !req.Force,
-		ProfileName:    profile.Name,
-		ProfileVersion: profile.Version,
-		LimitRows:      limit,
+		ContentKind:      profile.ContentKind,
+		Source:           source,
+		ProfileSources:   cfg.NormalizedSources(),
+		ProfileRoles:     cfg.NormalizedRoles(),
+		ProfileMimeTypes: cfg.NormalizedMimeTypes(),
+		DocumentIds:      docIDs,
+		OnlyMissing:      !req.Force,
+		ProfileName:      profile.Name,
+		ProfileVersion:   profile.Version,
+		LimitRows:        limit,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("list backfill targets: %w", err)
@@ -902,7 +1042,7 @@ func (s *Service) BackfillProfile(ctx context.Context, name string, version int3
 			}
 		}
 
-		dedupeKey := fmt.Sprintf("extract:%s:%s:%d:%s:%d", t.DocumentID, t.ContentHash, t.RevisionID.Int64, profile.Name, profile.Version)
+		dedupeKey := fmt.Sprintf("extract:%s:%s:%d", t.ContentHash, profile.Name, profile.Version)
 		if err := s.queries.EnqueueExtractionJob(ctx, db.EnqueueExtractionJobParams{
 			JobKind:        "extract_facts",
 			ContentHash:    pgtype.Text{String: t.ContentHash, Valid: true},
@@ -955,7 +1095,7 @@ func (s *Service) materializeCachedProfileForDocument(ctx context.Context, docID
 	}
 	for _, cf := range cached {
 		row := db.ListAllContentFactsByHashRow(cf)
-		if err := s.materializeContentFactToDocumentTx(ctx, q, docID, doc.CurrentRevisionID.Int64, row); err != nil {
+		if _, err := s.materializeContentFactToDocumentTx(ctx, q, docID, doc.CurrentRevisionID.Int64, row); err != nil {
 			return err
 		}
 	}
@@ -1206,6 +1346,19 @@ func (s *Service) applyDeterministicFactTx(ctx context.Context, q *db.Queries, d
 		contentFactID = pgtype.Int8{Int64: cf.ID, Valid: true}
 	}
 
+	fp := ComputeFactFingerprint(f)
+	suppressed, err := q.IsDocumentFactSuppressed(ctx, db.IsDocumentFactSuppressedParams{
+		DocumentID:       docID,
+		FactKey:          f.FactKey,
+		ValueFingerprint: pgtype.Text{String: fp, Valid: true},
+	})
+	if err != nil {
+		return fmt.Errorf("check fact suppression: %w", err)
+	}
+	if suppressed {
+		return nil
+	}
+
 	df, err := upsertActiveDocumentFactTx(ctx, q, docID, f)
 	if err != nil {
 		return err
@@ -1235,7 +1388,19 @@ func (s *Service) applyDeterministicFactTx(ctx context.Context, q *db.Queries, d
 	return nil
 }
 
-func (s *Service) materializeContentFactToDocumentTx(ctx context.Context, q *db.Queries, docID string, revID int64, cf db.ListAllContentFactsByHashRow) error {
+func (s *Service) materializeContentFactToDocumentTx(ctx context.Context, q *db.Queries, docID string, revID int64, cf db.ListAllContentFactsByHashRow) (bool, error) {
+	suppressed, err := q.IsDocumentFactSuppressed(ctx, db.IsDocumentFactSuppressedParams{
+		DocumentID:       docID,
+		FactKey:          cf.FactKey,
+		ValueFingerprint: pgtype.Text{String: cf.ValueFingerprint, Valid: true},
+	})
+	if err != nil {
+		return false, fmt.Errorf("check fact suppression: %w", err)
+	}
+	if suppressed {
+		return false, nil
+	}
+
 	f := FactInput{
 		ContentHash: cf.ContentHash,
 		FactKey:     cf.FactKey,
@@ -1270,7 +1435,7 @@ func (s *Service) materializeContentFactToDocumentTx(ctx context.Context, q *db.
 
 	df, err := upsertActiveDocumentFactTx(ctx, q, docID, f)
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, err = q.InsertFactEvidence(ctx, db.InsertFactEvidenceParams{
 		DocumentFactID: df.ID,
@@ -1284,9 +1449,12 @@ func (s *Service) materializeContentFactToDocumentTx(ctx context.Context, q *db.
 		Excerpt:        cf.Excerpt,
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
-	return s.maybeEnqueueFactEmbeddingTx(ctx, q, docID, revID, pgtype.Text{String: cf.ContentHash, Valid: true}, df)
+	if err := s.maybeEnqueueFactEmbeddingTx(ctx, q, docID, revID, pgtype.Text{String: cf.ContentHash, Valid: true}, df); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (s *Service) maybeEnqueueFactEmbeddingTx(
@@ -1329,8 +1497,17 @@ func (s *Service) maybeEnqueueFactEmbeddingTx(
 	return nil
 }
 
-func (s *Service) materializeContentFactRowToDocumentTx(ctx context.Context, q *db.Queries, docID string, revID int64, cf db.UpsertContentFactRow) error {
+func (s *Service) materializeContentFactRowToDocumentTx(ctx context.Context, q *db.Queries, docID string, revID int64, cf db.UpsertContentFactRow) (bool, error) {
 	return s.materializeContentFactToDocumentTx(ctx, q, docID, revID, db.ListAllContentFactsByHashRow(cf))
+}
+
+func profileMatchesAnyAttachment(cfg ProfileConfig, source string, attachments []ContentInput) bool {
+	for _, att := range attachments {
+		if cfg.Matches(source, att.Role, att.MimeType) {
+			return true
+		}
+	}
+	return false
 }
 
 func upsertContentFactTx(ctx context.Context, q *db.Queries, contentHash, profileName string, profileVersion int32, f FactInput) (db.UpsertContentFactRow, error) {

@@ -12,3 +12,8 @@ WHERE seq > $1
   AND (sqlc.narg('document_id')::text IS NULL OR document_id = sqlc.narg('document_id')::text)
 ORDER BY seq ASC
 LIMIT $2;
+
+-- name: GetVisibleEventWatermark :one
+SELECT COALESCE(MAX(seq), 0)::bigint AS watermark
+FROM knowledge_events
+WHERE txid < pg_snapshot_xmin(pg_current_snapshot());

@@ -37,9 +37,14 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 
 	// Ingestion & Document lifecycle
+	s.mux.HandleFunc("GET /v1/documents", s.handleListDocuments)
+	s.mux.HandleFunc("POST /v1/documents/batch", s.handleBatchGetDocuments)
 	s.mux.HandleFunc("POST /v1/documents/{id}/revisions", s.handleIngestRevision)
 	s.mux.HandleFunc("GET /v1/documents/{id}", s.handleGetDocument)
 	s.mux.HandleFunc("DELETE /v1/documents/{id}", s.handleDeleteDocument)
+	s.mux.HandleFunc("POST /v1/documents/{id}/facts", s.handleAssertDocumentFacts)
+	s.mux.HandleFunc("POST /v1/documents/{id}/suppressions", s.handleSuppressDocumentFact)
+	s.mux.HandleFunc("DELETE /v1/documents/{id}/suppressions/{suppression_id}", s.handleLiftDocumentFactSuppression)
 
 	// Async / external extraction results (with late-result protection)
 	s.mux.HandleFunc("POST /v1/extractions", s.handleApplyExtraction)
@@ -133,6 +138,91 @@ func (s *Server) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, evt)
+}
+
+func (s *Server) handleListDocuments(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	filter := knowledge.ListDocumentsFilter{
+		AfterID:        strings.TrimSpace(q.Get("after_id")),
+		IncludeDeleted: q.Get("include_deleted") == "true",
+		Limit:          100,
+	}
+	if rawSources := strings.TrimSpace(q.Get("source")); rawSources != "" {
+		filter.Sources = strings.Split(rawSources, ",")
+	}
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			writeError(w, http.StatusBadRequest, "limit must be a positive integer")
+			return
+		}
+		filter.Limit = int32(v)
+	}
+	res, err := s.svc.ListDocuments(r.Context(), filter)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleBatchGetDocuments(w http.ResponseWriter, r *http.Request) {
+	var req knowledge.BatchGetDocumentsRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res, err := s.svc.BatchGetDocuments(r.Context(), req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleAssertDocumentFacts(w http.ResponseWriter, r *http.Request) {
+	var req knowledge.AssertDocumentFactsRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.DocumentID = r.PathValue("id")
+	res, err := s.svc.AssertDocumentFacts(r.Context(), req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSuppressDocumentFact(w http.ResponseWriter, r *http.Request) {
+	var req knowledge.SuppressFactRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.DocumentID = r.PathValue("id")
+	res, err := s.svc.SuppressDocumentFact(r.Context(), req)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
+}
+
+func (s *Server) handleLiftDocumentFactSuppression(w http.ResponseWriter, r *http.Request) {
+	docID := r.PathValue("id")
+	supID, err := parsePositiveID(r.PathValue("suppression_id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "suppression_id must be a positive integer")
+		return
+	}
+	res, err := s.svc.LiftDocumentFactSuppression(r.Context(), docID, supID)
+	if err != nil {
+		writeServiceError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleApplyExtraction(w http.ResponseWriter, r *http.Request) {

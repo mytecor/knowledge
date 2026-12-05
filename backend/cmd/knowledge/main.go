@@ -27,7 +27,7 @@ func main() {
 	if defaultMode == "" {
 		defaultMode = "sync"
 	}
-	llmModeFlag := flag.String("llm-mode", defaultMode, "extraction worker mode: sync | batch | disabled")
+	llmModeFlag := flag.String("llm-mode", defaultMode, "extraction worker mode: sync | batch | hybrid | disabled")
 	flag.Parse()
 
 	dbURL := strings.TrimSpace(os.Getenv("DATABASE_URL"))
@@ -56,15 +56,20 @@ func main() {
 
 	svc := knowledge.NewService(pool)
 
-	// Optional background extraction worker and realtime GLiNER query parser when LLM_BASE_URL is configured.
+	// Optional background extraction worker(s) and realtime GLiNER query parser when LLM_BASE_URL is configured.
+	// Interactive search uses LLM_API_KEY; background workers prefer LLM_WORKER_API_KEY when set.
 	llmBaseURL := strings.TrimSpace(os.Getenv("LLM_BASE_URL"))
 	llmAPIKey := os.Getenv("LLM_API_KEY")
+	llmWorkerAPIKey := os.Getenv("LLM_WORKER_API_KEY")
+	if llmWorkerAPIKey == "" {
+		llmWorkerAPIKey = llmAPIKey
+	}
 	var queryParser knowledge.QueryParser
 	if llmBaseURL != "" {
 		mode := strings.ToLower(strings.TrimSpace(*llmModeFlag))
-		client := llmclient.NewClient(llmclient.Config{
+		workerClient := llmclient.NewClient(llmclient.Config{
 			BaseURL: llmBaseURL,
-			APIKey:  llmAPIKey,
+			APIKey:  llmWorkerAPIKey,
 			Model:   os.Getenv("LLM_MODEL"),
 		})
 
@@ -80,34 +85,58 @@ func main() {
 		})
 		queryParser = knowledge.NewGLiNERQueryParser(queryParserClient, envFloat("SEARCH_GLINER_THRESHOLD", 0.25))
 
-		switch mode {
-		case "sync":
-			worker := knowledge.NewExtractionWorker(svc, client, logger)
+		startSync := func() {
+			concurrency := envInt("LLM_SYNC_CONCURRENCY", 1)
+			worker := knowledge.NewExtractionWorker(svc, workerClient, logger)
+			worker.SetConcurrency(concurrency)
 			go worker.Run(ctx)
-			logger.Info("sync extraction worker enabled", "llm_base_url", llmBaseURL)
-		case "batch":
+			logger.Info("sync extraction worker enabled",
+				"llm_base_url", llmBaseURL,
+				"concurrency", concurrency,
+			)
+		}
+		startBatch := func(onlyExplicitBatch bool) {
 			cfg := knowledge.BatchWorkerConfig{
-				MaxBatchSize:    int32(envInt("LLM_BATCH_SIZE", 100)),
-				CollectInterval: envDuration("LLM_BATCH_COLLECT_INTERVAL", 15*time.Second),
-				PollInterval:    envDuration("LLM_BATCH_POLL_INTERVAL", 10*time.Second),
+				MinBatchSize:      int32(envInt("LLM_BATCH_MIN_SIZE", 1)),
+				MaxBatchSize:      int32(envInt("LLM_BATCH_SIZE", 100)),
+				MaxBatchWait:      envDuration("LLM_BATCH_MAX_WAIT", 0),
+				MaxOpenBatches:    int32(envInt("LLM_BATCH_MAX_OPEN", 0)),
+				OnlyExplicitBatch: onlyExplicitBatch,
+				CollectInterval:   envDuration("LLM_BATCH_COLLECT_INTERVAL", 15*time.Second),
+				PollInterval:      envDuration("LLM_BATCH_POLL_INTERVAL", 10*time.Second),
 			}
-			worker := knowledge.NewBatchExtractionWorker(svc, client, logger, cfg)
+			worker := knowledge.NewBatchExtractionWorker(svc, workerClient, logger, cfg)
 			go worker.Run(ctx)
 			logger.Info("batch extraction worker enabled",
 				"llm_base_url", llmBaseURL,
+				"min_batch_size", cfg.MinBatchSize,
 				"max_batch_size", cfg.MaxBatchSize,
+				"max_batch_wait", cfg.MaxBatchWait,
+				"max_open_batches", cfg.MaxOpenBatches,
+				"only_explicit_batch", cfg.OnlyExplicitBatch,
 				"collect_interval", cfg.CollectInterval,
 				"poll_interval", cfg.PollInterval,
 			)
+		}
+
+		switch mode {
+		case "sync":
+			startSync()
+		case "batch":
+			startBatch(false)
+		case "hybrid":
+			startSync()
+			startBatch(true)
 		case "disabled":
 			logger.Info("extraction worker disabled by config")
 		default:
-			logger.Error("invalid llm mode (expected sync, batch, or disabled)", "mode", mode)
+			logger.Error("invalid llm mode (expected sync, batch, hybrid, or disabled)", "mode", mode)
 			os.Exit(1)
 		}
 	}
 
 	// Optional independent background embedding worker and realtime query leaf embedder.
+	// Interactive search uses EMBEDDING_API_KEY (fallback LLM_API_KEY); background worker prefers EMBEDDING_WORKER_API_KEY.
 	var queryEmbedder knowledge.FactEmbedder
 	if embModel := strings.TrimSpace(os.Getenv("EMBEDDING_MODEL")); embModel != "" {
 		embDims := int32(envInt("EMBEDDING_DIMS", llmclient.DefaultEmbeddingDims))
@@ -117,9 +146,16 @@ func main() {
 		if embBaseURL == "" {
 			embBaseURL = llmBaseURL
 		}
-		embAPIKey := os.Getenv("EMBEDDING_API_KEY")
-		if embAPIKey == "" {
-			embAPIKey = llmAPIKey
+		embInteractiveAPIKey := os.Getenv("EMBEDDING_API_KEY")
+		if embInteractiveAPIKey == "" {
+			embInteractiveAPIKey = llmAPIKey
+		}
+		embWorkerAPIKey := os.Getenv("EMBEDDING_WORKER_API_KEY")
+		if embWorkerAPIKey == "" {
+			embWorkerAPIKey = os.Getenv("EMBEDDING_API_KEY")
+		}
+		if embWorkerAPIKey == "" {
+			embWorkerAPIKey = llmWorkerAPIKey
 		}
 
 		if embBaseURL == "" {
@@ -129,13 +165,13 @@ func main() {
 		} else {
 			embClient := llmclient.NewClient(llmclient.Config{
 				BaseURL:    embBaseURL,
-				APIKey:     embAPIKey,
+				APIKey:     embWorkerAPIKey,
 				Model:      embModel,
 				HTTPClient: &http.Client{Timeout: 5 * time.Minute},
 			})
 			queryEmbedder = llmclient.NewClient(llmclient.Config{
 				BaseURL:    embBaseURL,
-				APIKey:     embAPIKey,
+				APIKey:     embInteractiveAPIKey,
 				Model:      embModel,
 				HTTPClient: &http.Client{Timeout: 30 * time.Second},
 			})

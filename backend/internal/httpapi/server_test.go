@@ -33,8 +33,8 @@ func TestHTTPAPI_EndToEnd(t *testing.T) {
 
 	_, err = pool.Exec(ctx, `
 		TRUNCATE TABLE
-			knowledge_events, extraction_jobs, embeddings, fact_evidences,
-			document_facts, content_facts, extraction_profiles, revision_contents,
+			fact_embedding_cache, query_parser_cache, query_embedding_cache, knowledge_events, extraction_jobs, embeddings, document_fact_suppressions, fact_evidences,
+			document_facts, content_facts, content_extractions, extraction_profiles, revision_contents,
 			contents, document_revisions, documents
 		RESTART IDENTITY CASCADE
 	`)
@@ -150,8 +150,8 @@ func TestHTTPAPI_FactOnlyEmbeddingsAndOpsManagement(t *testing.T) {
 
 	_, err = pool.Exec(ctx, `
 		TRUNCATE TABLE
-			knowledge_events, extraction_batch_items, extraction_batches, extraction_jobs,
-			embeddings, fact_evidences, document_facts, content_facts, content_extractions,
+			fact_embedding_cache, query_parser_cache, query_embedding_cache, knowledge_events, extraction_batch_items, extraction_batches, extraction_jobs,
+			embeddings, document_fact_suppressions, fact_evidences, document_facts, content_facts, content_extractions,
 			extraction_profiles, revision_contents, contents, document_revisions, documents
 		RESTART IDENTITY CASCADE
 	`)
@@ -416,4 +416,176 @@ func TestHTTPAPI_FactOnlyEmbeddingsAndOpsManagement(t *testing.T) {
 func jsonNumber(id int64) string {
 	b, _ := json.Marshal(id)
 	return string(b)
+}
+
+func TestHTTPStage1Endpoints(t *testing.T) {
+	dbURL := os.Getenv("DATABASE_URL")
+	if dbURL == "" {
+		dbURL = "postgres://knowledge:knowledge@127.0.0.1:55433/knowledge?sslmode=disable"
+	}
+	ctx := context.Background()
+	pool, err := pgxpool.New(ctx, dbURL)
+	if err != nil {
+		t.Skipf("skipping http integration test: %v", err)
+	}
+	if err := pool.Ping(ctx); err != nil {
+		pool.Close()
+		t.Skipf("skipping http integration test: %v", err)
+	}
+	defer pool.Close()
+
+	_, err = pool.Exec(ctx, `
+		TRUNCATE TABLE
+			fact_embedding_cache, query_parser_cache, query_embedding_cache, knowledge_events, extraction_batch_items, extraction_batches, extraction_jobs,
+			embeddings, document_fact_suppressions, fact_evidences, document_facts, content_facts, content_extractions,
+			extraction_profiles, revision_contents, contents, document_revisions, documents
+		RESTART IDENTITY CASCADE
+	`)
+	if err != nil {
+		t.Fatalf("truncate: %v", err)
+	}
+
+	srv := httptest.NewServer(httpapi.NewServer(knowledge.NewService(pool)))
+	defer srv.Close()
+
+	// 1. Ingest doc-1 with source_sequence=10.
+	resp, err := http.Post(srv.URL+"/v1/documents/doc-1/revisions", "application/json", bytes.NewBufferString(`{
+		"source": "relocateok",
+		"source_revision": "r10",
+		"source_sequence": 10,
+		"contents": [{"kind": "text", "role": "description", "text_body": "2br flat"}],
+		"deterministic_facts": [
+			{"fact_key": "bedrooms", "fact_type": "number", "value_num": 1},
+			{"fact_key": "price_usd", "fact_type": "number", "value_num": 600}
+		]
+	}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("ingest doc-1 failed: resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+
+	// 2. Out-of-order source_sequence=5 -> 409 Conflict.
+	resp, err = http.Post(srv.URL+"/v1/documents/doc-1/revisions", "application/json", bytes.NewBufferString(`{
+		"source": "relocateok",
+		"source_revision": "r5",
+		"source_sequence": 5,
+		"contents": [{"kind": "text", "role": "description", "text_body": "stale"}]
+	}`))
+	if err != nil || resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for stale sequence, got status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+
+	// 3. Assert manual override via POST /v1/documents/doc-1/facts.
+	resp, err = http.Post(srv.URL+"/v1/documents/doc-1/facts", "application/json", bytes.NewBufferString(`{
+		"source": "manual",
+		"override": true,
+		"reason": "operator fix",
+		"facts": [{"fact_key": "bedrooms", "fact_type": "number", "value_num": 2}]
+	}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/documents/doc-1/facts failed: status=%v err=%v", resp.StatusCode, err)
+	}
+	var assertRes knowledge.AssertDocumentFactsResult
+	if err := json.NewDecoder(resp.Body).Decode(&assertRes); err != nil {
+		t.Fatalf("decode assertRes: %v", err)
+	}
+	resp.Body.Close()
+	if len(assertRes.AppliedFacts) != 1 || len(assertRes.InvalidatedFactIDs) != 1 || len(assertRes.Suppressions) != 1 {
+		t.Fatalf("unexpected assertRes: %+v", assertRes)
+	}
+
+	// 4. Suppress price_usd key via POST /v1/documents/doc-1/suppressions and then lift via DELETE.
+	resp, err = http.Post(srv.URL+"/v1/documents/doc-1/suppressions", "application/json", bytes.NewBufferString(`{
+		"fact_key": "price_usd",
+		"reason": "unverified price"
+	}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("POST suppressions failed: status=%v err=%v", resp.StatusCode, err)
+	}
+	var supRes knowledge.SuppressFactResult
+	if err := json.NewDecoder(resp.Body).Decode(&supRes); err != nil {
+		t.Fatalf("decode supRes: %v", err)
+	}
+	resp.Body.Close()
+	if len(supRes.InvalidatedFactIDs) != 1 || !supRes.Suppression.Active {
+		t.Fatalf("unexpected supRes: %+v", supRes)
+	}
+
+	delReq, _ := http.NewRequest(http.MethodDelete, srv.URL+"/v1/documents/doc-1/suppressions/"+jsonNumber(supRes.Suppression.ID), nil)
+	resp, err = http.DefaultClient.Do(delReq)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE suppression failed: status=%v err=%v", resp.StatusCode, err)
+	}
+	resp.Body.Close()
+
+	// 5. Batch get via POST /v1/documents/batch.
+	resp, err = http.Post(srv.URL+"/v1/documents/batch", "application/json", bytes.NewBufferString(`{
+		"document_ids": ["doc-1", "doc-404"],
+		"include_contents": false,
+		"include_evidences": false
+	}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/documents/batch failed: status=%v err=%v", resp.StatusCode, err)
+	}
+	var batchRes knowledge.BatchGetDocumentsResult
+	if err := json.NewDecoder(resp.Body).Decode(&batchRes); err != nil {
+		t.Fatalf("decode batchRes: %v", err)
+	}
+	resp.Body.Close()
+	if len(batchRes.Documents) != 1 || len(batchRes.MissingIDs) != 1 || batchRes.MissingIDs[0] != "doc-404" {
+		t.Fatalf("unexpected batchRes: %+v", batchRes)
+	}
+	if len(batchRes.Documents[0].Facts) != 1 || *batchRes.Documents[0].Facts[0].ValueNum != 2 {
+		t.Fatalf("expected overridden bedrooms=2 in batchRes, got %+v", batchRes.Documents[0].Facts)
+	}
+
+	// 6. List documents via GET /v1/documents?source=relocateok,telegram&limit=10.
+	resp, err = http.Get(srv.URL + "/v1/documents?source=relocateok,telegram&limit=10")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/documents failed: status=%v err=%v", resp.StatusCode, err)
+	}
+	var listRes knowledge.DocumentListResult
+	if err := json.NewDecoder(resp.Body).Decode(&listRes); err != nil {
+		t.Fatalf("decode listRes: %v", err)
+	}
+	resp.Body.Close()
+	if len(listRes.Documents) != 1 || listRes.Documents[0].DocumentID != "doc-1" || listRes.SnapshotEventSeq <= 0 {
+		t.Fatalf("unexpected listRes: %+v", listRes)
+	}
+
+	// 7. Stage 2 search over HTTP: multi-source + document_ids + op="in" + enriched evidence provenance + ids_only.
+	resp, err = http.Post(srv.URL+"/v1/documents/doc-2/revisions", "application/json", bytes.NewBufferString(`{
+		"source": "telegram",
+		"source_revision": "r1",
+		"contents": [{"content_hash": "photo-2", "kind": "image", "role": "gallery", "media_ref": "https://cdn/p2.jpg"}],
+		"deterministic_facts": [
+			{"content_hash": "photo-2", "fact_key": "district", "fact_type": "string", "value_text": "son_tra", "excerpt": "Son Tra beach"}
+		]
+	}`))
+	if err != nil || resp.StatusCode != http.StatusCreated {
+		t.Fatalf("ingest doc-2 failed: resp=%v err=%v", resp, err)
+	}
+	resp.Body.Close()
+
+	resp, err = http.Post(srv.URL+"/v1/search", "application/json", bytes.NewBufferString(`{
+		"sources": ["relocateok", "telegram"],
+		"document_ids": ["doc-1", "doc-2"],
+		"condition": {"fact_key": "district", "op": "in", "value": ["son_tra", "hai_chau"]},
+		"limit": 1000
+	}`))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/search stage2 failed: status=%v err=%v", resp.StatusCode, err)
+	}
+	var searchRes knowledge.SearchResult
+	if err := json.NewDecoder(resp.Body).Decode(&searchRes); err != nil {
+		t.Fatalf("decode searchRes: %v", err)
+	}
+	resp.Body.Close()
+	if searchRes.Total != 1 || searchRes.FullCount != 1 || searchRes.Hits[0].DocumentID != "doc-2" {
+		t.Fatalf("unexpected stage2 searchRes: %+v", searchRes)
+	}
+	if len(searchRes.Hits[0].Matches) != 1 || searchRes.Hits[0].Matches[0].MediaRef != "https://cdn/p2.jpg" || searchRes.Hits[0].Matches[0].ContentKind != "image" {
+		t.Fatalf("expected enriched photo evidence in HTTP search response, got %+v", searchRes.Hits[0].Matches)
+	}
 }

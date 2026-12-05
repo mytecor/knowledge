@@ -11,6 +11,50 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const findDocumentContentTargetsByHash = `-- name: FindDocumentContentTargetsByHash :many
+SELECT DISTINCT d.id AS document_id, d.source, d.current_revision_id, rc.role, c.mime_type
+FROM documents d
+JOIN revision_contents rc ON rc.revision_id = d.current_revision_id
+JOIN contents c ON c.content_hash = rc.content_hash
+WHERE d.deleted_at IS NULL
+  AND rc.content_hash = $1
+ORDER BY d.id, rc.role
+`
+
+type FindDocumentContentTargetsByHashRow struct {
+	DocumentID        string      `json:"document_id"`
+	Source            string      `json:"source"`
+	CurrentRevisionID pgtype.Int8 `json:"current_revision_id"`
+	Role              string      `json:"role"`
+	MimeType          string      `json:"mime_type"`
+}
+
+func (q *Queries) FindDocumentContentTargetsByHash(ctx context.Context, contentHash string) ([]FindDocumentContentTargetsByHashRow, error) {
+	rows, err := q.db.Query(ctx, findDocumentContentTargetsByHash, contentHash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []FindDocumentContentTargetsByHashRow{}
+	for rows.Next() {
+		var i FindDocumentContentTargetsByHashRow
+		if err := rows.Scan(
+			&i.DocumentID,
+			&i.Source,
+			&i.CurrentRevisionID,
+			&i.Role,
+			&i.MimeType,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const findDocumentsByContentHash = `-- name: FindDocumentsByContentHash :many
 SELECT DISTINCT d.id AS document_id, d.source, d.current_revision_id
 FROM documents d
@@ -110,19 +154,32 @@ func (q *Queries) GetDocumentForUpdate(ctx context.Context, id string) (Document
 }
 
 const getRevisionByID = `-- name: GetRevisionByID :one
-SELECT id, document_id, revision_number, source_revision, raw_payload, received_at
+SELECT id, document_id, revision_number, source_revision, source_sequence, source_updated_at, raw_payload, received_at
 FROM document_revisions
 WHERE id = $1
 `
 
-func (q *Queries) GetRevisionByID(ctx context.Context, id int64) (DocumentRevision, error) {
+type GetRevisionByIDRow struct {
+	ID              int64              `json:"id"`
+	DocumentID      string             `json:"document_id"`
+	RevisionNumber  int32              `json:"revision_number"`
+	SourceRevision  string             `json:"source_revision"`
+	SourceSequence  pgtype.Int8        `json:"source_sequence"`
+	SourceUpdatedAt pgtype.Timestamptz `json:"source_updated_at"`
+	RawPayload      []byte             `json:"raw_payload"`
+	ReceivedAt      pgtype.Timestamptz `json:"received_at"`
+}
+
+func (q *Queries) GetRevisionByID(ctx context.Context, id int64) (GetRevisionByIDRow, error) {
 	row := q.db.QueryRow(ctx, getRevisionByID, id)
-	var i DocumentRevision
+	var i GetRevisionByIDRow
 	err := row.Scan(
 		&i.ID,
 		&i.DocumentID,
 		&i.RevisionNumber,
 		&i.SourceRevision,
+		&i.SourceSequence,
+		&i.SourceUpdatedAt,
 		&i.RawPayload,
 		&i.ReceivedAt,
 	)
@@ -130,7 +187,7 @@ func (q *Queries) GetRevisionByID(ctx context.Context, id int64) (DocumentRevisi
 }
 
 const getRevisionBySourceRevision = `-- name: GetRevisionBySourceRevision :one
-SELECT id, document_id, revision_number, source_revision, raw_payload, received_at
+SELECT id, document_id, revision_number, source_revision, source_sequence, source_updated_at, raw_payload, received_at
 FROM document_revisions
 WHERE document_id = $1 AND source_revision = $2
 `
@@ -140,46 +197,92 @@ type GetRevisionBySourceRevisionParams struct {
 	SourceRevision string `json:"source_revision"`
 }
 
-func (q *Queries) GetRevisionBySourceRevision(ctx context.Context, arg GetRevisionBySourceRevisionParams) (DocumentRevision, error) {
+type GetRevisionBySourceRevisionRow struct {
+	ID              int64              `json:"id"`
+	DocumentID      string             `json:"document_id"`
+	RevisionNumber  int32              `json:"revision_number"`
+	SourceRevision  string             `json:"source_revision"`
+	SourceSequence  pgtype.Int8        `json:"source_sequence"`
+	SourceUpdatedAt pgtype.Timestamptz `json:"source_updated_at"`
+	RawPayload      []byte             `json:"raw_payload"`
+	ReceivedAt      pgtype.Timestamptz `json:"received_at"`
+}
+
+func (q *Queries) GetRevisionBySourceRevision(ctx context.Context, arg GetRevisionBySourceRevisionParams) (GetRevisionBySourceRevisionRow, error) {
 	row := q.db.QueryRow(ctx, getRevisionBySourceRevision, arg.DocumentID, arg.SourceRevision)
-	var i DocumentRevision
+	var i GetRevisionBySourceRevisionRow
 	err := row.Scan(
 		&i.ID,
 		&i.DocumentID,
 		&i.RevisionNumber,
 		&i.SourceRevision,
+		&i.SourceSequence,
+		&i.SourceUpdatedAt,
 		&i.RawPayload,
 		&i.ReceivedAt,
 	)
 	return i, err
 }
 
+const insertDocumentIfNotExists = `-- name: InsertDocumentIfNotExists :exec
+INSERT INTO documents (id, source)
+VALUES ($1, $2)
+ON CONFLICT (id) DO NOTHING
+`
+
+type InsertDocumentIfNotExistsParams struct {
+	ID     string `json:"id"`
+	Source string `json:"source"`
+}
+
+func (q *Queries) InsertDocumentIfNotExists(ctx context.Context, arg InsertDocumentIfNotExistsParams) error {
+	_, err := q.db.Exec(ctx, insertDocumentIfNotExists, arg.ID, arg.Source)
+	return err
+}
+
 const insertRevision = `-- name: InsertRevision :one
-INSERT INTO document_revisions (document_id, revision_number, source_revision, raw_payload)
-VALUES ($1, $2, $3, $4)
-RETURNING id, document_id, revision_number, source_revision, raw_payload, received_at
+INSERT INTO document_revisions (document_id, revision_number, source_revision, source_sequence, source_updated_at, raw_payload)
+VALUES ($1, $2, $3, $4, $5, $6)
+RETURNING id, document_id, revision_number, source_revision, source_sequence, source_updated_at, raw_payload, received_at
 `
 
 type InsertRevisionParams struct {
-	DocumentID     string `json:"document_id"`
-	RevisionNumber int32  `json:"revision_number"`
-	SourceRevision string `json:"source_revision"`
-	RawPayload     []byte `json:"raw_payload"`
+	DocumentID      string             `json:"document_id"`
+	RevisionNumber  int32              `json:"revision_number"`
+	SourceRevision  string             `json:"source_revision"`
+	SourceSequence  pgtype.Int8        `json:"source_sequence"`
+	SourceUpdatedAt pgtype.Timestamptz `json:"source_updated_at"`
+	RawPayload      []byte             `json:"raw_payload"`
 }
 
-func (q *Queries) InsertRevision(ctx context.Context, arg InsertRevisionParams) (DocumentRevision, error) {
+type InsertRevisionRow struct {
+	ID              int64              `json:"id"`
+	DocumentID      string             `json:"document_id"`
+	RevisionNumber  int32              `json:"revision_number"`
+	SourceRevision  string             `json:"source_revision"`
+	SourceSequence  pgtype.Int8        `json:"source_sequence"`
+	SourceUpdatedAt pgtype.Timestamptz `json:"source_updated_at"`
+	RawPayload      []byte             `json:"raw_payload"`
+	ReceivedAt      pgtype.Timestamptz `json:"received_at"`
+}
+
+func (q *Queries) InsertRevision(ctx context.Context, arg InsertRevisionParams) (InsertRevisionRow, error) {
 	row := q.db.QueryRow(ctx, insertRevision,
 		arg.DocumentID,
 		arg.RevisionNumber,
 		arg.SourceRevision,
+		arg.SourceSequence,
+		arg.SourceUpdatedAt,
 		arg.RawPayload,
 	)
-	var i DocumentRevision
+	var i InsertRevisionRow
 	err := row.Scan(
 		&i.ID,
 		&i.DocumentID,
 		&i.RevisionNumber,
 		&i.SourceRevision,
+		&i.SourceSequence,
+		&i.SourceUpdatedAt,
 		&i.RawPayload,
 		&i.ReceivedAt,
 	)
@@ -233,28 +336,123 @@ func (q *Queries) IsContentInCurrentRevision(ctx context.Context, arg IsContentI
 }
 
 const listDocumentRevisions = `-- name: ListDocumentRevisions :many
-SELECT id, document_id, revision_number, source_revision, raw_payload, received_at
+SELECT id, document_id, revision_number, source_revision, source_sequence, source_updated_at, raw_payload, received_at
 FROM document_revisions
 WHERE document_id = $1
 ORDER BY revision_number DESC
 `
 
-func (q *Queries) ListDocumentRevisions(ctx context.Context, documentID string) ([]DocumentRevision, error) {
+type ListDocumentRevisionsRow struct {
+	ID              int64              `json:"id"`
+	DocumentID      string             `json:"document_id"`
+	RevisionNumber  int32              `json:"revision_number"`
+	SourceRevision  string             `json:"source_revision"`
+	SourceSequence  pgtype.Int8        `json:"source_sequence"`
+	SourceUpdatedAt pgtype.Timestamptz `json:"source_updated_at"`
+	RawPayload      []byte             `json:"raw_payload"`
+	ReceivedAt      pgtype.Timestamptz `json:"received_at"`
+}
+
+func (q *Queries) ListDocumentRevisions(ctx context.Context, documentID string) ([]ListDocumentRevisionsRow, error) {
 	rows, err := q.db.Query(ctx, listDocumentRevisions, documentID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []DocumentRevision{}
+	items := []ListDocumentRevisionsRow{}
 	for rows.Next() {
-		var i DocumentRevision
+		var i ListDocumentRevisionsRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.DocumentID,
 			&i.RevisionNumber,
 			&i.SourceRevision,
+			&i.SourceSequence,
+			&i.SourceUpdatedAt,
 			&i.RawPayload,
 			&i.ReceivedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDocumentsByIDs = `-- name: ListDocumentsByIDs :many
+SELECT id, source, current_revision_id, deleted_at, created_at, updated_at
+FROM documents
+WHERE id = ANY($1::text[])
+`
+
+func (q *Queries) ListDocumentsByIDs(ctx context.Context, dollar_1 []string) ([]Document, error) {
+	rows, err := q.db.Query(ctx, listDocumentsByIDs, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Document{}
+	for rows.Next() {
+		var i Document
+		if err := rows.Scan(
+			&i.ID,
+			&i.Source,
+			&i.CurrentRevisionID,
+			&i.DeletedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDocumentsCursor = `-- name: ListDocumentsCursor :many
+SELECT id, source, current_revision_id, deleted_at, created_at, updated_at
+FROM documents
+WHERE ($1::bool OR deleted_at IS NULL)
+  AND ($2::text[] IS NULL OR source = ANY($2::text[]))
+  AND ($3::text = '' OR id > $3::text)
+ORDER BY id ASC
+LIMIT $4::int
+`
+
+type ListDocumentsCursorParams struct {
+	IncludeDeleted bool     `json:"include_deleted"`
+	Sources        []string `json:"sources"`
+	AfterID        string   `json:"after_id"`
+	LimitRows      int32    `json:"limit_rows"`
+}
+
+func (q *Queries) ListDocumentsCursor(ctx context.Context, arg ListDocumentsCursorParams) ([]Document, error) {
+	rows, err := q.db.Query(ctx, listDocumentsCursor,
+		arg.IncludeDeleted,
+		arg.Sources,
+		arg.AfterID,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Document{}
+	for rows.Next() {
+		var i Document
+		if err := rows.Scan(
+			&i.ID,
+			&i.Source,
+			&i.CurrentRevisionID,
+			&i.DeletedAt,
+			&i.CreatedAt,
+			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -344,6 +542,59 @@ func (q *Queries) ListRevisionContents(ctx context.Context, revisionID int64) ([
 	return items, nil
 }
 
+const listRevisionContentsByRevisionIDs = `-- name: ListRevisionContentsByRevisionIDs :many
+SELECT rc.revision_id, rc.content_hash, rc.role, rc.position,
+       c.kind, c.mime_type, c.media_ref, c.text_body, c.json_body, c.metadata
+FROM revision_contents rc
+JOIN contents c ON c.content_hash = rc.content_hash
+WHERE rc.revision_id = ANY($1::bigint[])
+ORDER BY rc.revision_id, rc.role, rc.position, rc.content_hash
+`
+
+type ListRevisionContentsByRevisionIDsRow struct {
+	RevisionID  int64       `json:"revision_id"`
+	ContentHash string      `json:"content_hash"`
+	Role        string      `json:"role"`
+	Position    int32       `json:"position"`
+	Kind        string      `json:"kind"`
+	MimeType    string      `json:"mime_type"`
+	MediaRef    pgtype.Text `json:"media_ref"`
+	TextBody    pgtype.Text `json:"text_body"`
+	JsonBody    []byte      `json:"json_body"`
+	Metadata    []byte      `json:"metadata"`
+}
+
+func (q *Queries) ListRevisionContentsByRevisionIDs(ctx context.Context, dollar_1 []int64) ([]ListRevisionContentsByRevisionIDsRow, error) {
+	rows, err := q.db.Query(ctx, listRevisionContentsByRevisionIDs, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListRevisionContentsByRevisionIDsRow{}
+	for rows.Next() {
+		var i ListRevisionContentsByRevisionIDsRow
+		if err := rows.Scan(
+			&i.RevisionID,
+			&i.ContentHash,
+			&i.Role,
+			&i.Position,
+			&i.Kind,
+			&i.MimeType,
+			&i.MediaRef,
+			&i.TextBody,
+			&i.JsonBody,
+			&i.Metadata,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const markDocumentDeleted = `-- name: MarkDocumentDeleted :one
 UPDATE documents
 SET deleted_at = now(),
@@ -382,6 +633,7 @@ func (q *Queries) NextRevisionNumber(ctx context.Context, documentID string) (in
 const setDocumentCurrentRevision = `-- name: SetDocumentCurrentRevision :exec
 UPDATE documents
 SET current_revision_id = $2,
+    source = CASE WHEN $3::text <> '' THEN $3::text ELSE source END,
     deleted_at = NULL,
     updated_at = now()
 WHERE id = $1
@@ -390,10 +642,11 @@ WHERE id = $1
 type SetDocumentCurrentRevisionParams struct {
 	ID                string      `json:"id"`
 	CurrentRevisionID pgtype.Int8 `json:"current_revision_id"`
+	Source            string      `json:"source"`
 }
 
 func (q *Queries) SetDocumentCurrentRevision(ctx context.Context, arg SetDocumentCurrentRevisionParams) error {
-	_, err := q.db.Exec(ctx, setDocumentCurrentRevision, arg.ID, arg.CurrentRevisionID)
+	_, err := q.db.Exec(ctx, setDocumentCurrentRevision, arg.ID, arg.CurrentRevisionID, arg.Source)
 	return err
 }
 

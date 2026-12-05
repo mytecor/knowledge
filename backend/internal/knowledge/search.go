@@ -2,6 +2,9 @@ package knowledge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -12,6 +15,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"knowledge/backend/internal/db"
 	"knowledge/backend/internal/llmclient"
@@ -20,12 +24,15 @@ import (
 const (
 	defaultNLMinSimilarity = 0.65
 	defaultNLTopK          = 200
+	maxSearchLimit         = 50000
+	maxVectorTopK          = 10000
 )
 
 type evalOutcome struct {
-	state   MatchState
-	score   float64
-	matches []MatchedEvidence
+	state           MatchState
+	score           float64
+	positiveMatches int
+	matches         []MatchedEvidence
 }
 
 // evalSet represents the per-document evaluation of a condition plus the implicit
@@ -37,18 +44,21 @@ type evalSet struct {
 
 type searchScope struct {
 	asOf            *time.Time
-	source          string
+	sources         []string
 	notMode         string
 	candidateDocIDs []string
+	exactFilterOnly bool
 }
 
 // Search evaluates a natural-language query (parsed via GLiNER2.5 + batch leaf
 // embeddings) and/or a nested 3-valued boolean condition combining exact typed
 // filters, spatial proximity (PostGIS), vector similarity (pgvector/HNSW),
-// content hashes, collection scoping, and temporal as_of snapshots.
+// content hashes, document/source scoping, partial matching, and temporal as_of snapshots.
 func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, error) {
-	if q.Limit <= 0 || q.Limit > 500 {
+	if q.Limit <= 0 {
 		q.Limit = 50
+	} else if q.Limit > maxSearchLimit {
+		q.Limit = maxSearchLimit
 	}
 	if q.Offset < 0 {
 		q.Offset = 0
@@ -66,14 +76,34 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 		return nil, fmt.Errorf("%w: invalid not_mode %q (expected kleene or exclude)", ErrInvalidInput, q.NotMode)
 	}
 
-	scope := searchScope{
-		asOf:    q.AsOf,
-		source:  strings.TrimSpace(q.Source),
-		notMode: notMode,
+	// Explicit empty document_ids list means caller pre-filtered to 0 candidates.
+	if q.DocumentIDs != nil && len(q.DocumentIDs) == 0 {
+		return &SearchResult{Total: 0, FullCount: 0, PartialCount: 0, Hits: []SearchHit{}}, nil
 	}
 
-	var parsedAST *QueryAST
-	effectiveCond := q.Condition
+	rawSources := make([]string, 0, len(q.Sources)+1)
+	if strings.TrimSpace(q.Source) != "" {
+		rawSources = append(rawSources, q.Source)
+	}
+	rawSources = append(rawSources, q.Sources...)
+
+	candidateIDs := normalizeSelectorList(q.DocumentIDs)
+	if q.DocumentIDs != nil && len(candidateIDs) == 0 {
+		return &SearchResult{Total: 0, FullCount: 0, PartialCount: 0, Hits: []SearchHit{}}, nil
+	}
+
+	scope := searchScope{
+		asOf:            q.AsOf,
+		sources:         normalizeSelectorList(rawSources),
+		notMode:         notMode,
+		candidateDocIDs: candidateIDs,
+		exactFilterOnly: !q.IncludeUnknown && !q.IncludePartial,
+	}
+
+	var (
+		parsedAST *QueryAST
+		nlCond    *Condition
+	)
 
 	if rawQuery := strings.TrimSpace(q.Query); rawQuery != "" {
 		if s.queryParser == nil {
@@ -83,58 +113,174 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 			return nil, fmt.Errorf("query embedding pipeline is not configured")
 		}
 
-		var (
-			ast          *QueryAST
-			precomputed  map[string][]float32
-			err          error
-		)
-		if gp, ok := s.queryParser.(*GLiNERQueryParser); ok {
-			ast, precomputed, err = gp.ParseQueryWithVectors(ctx, rawQuery, nil, s)
-		} else {
-			ast, err = s.queryParser.ParseQuery(ctx, rawQuery)
-		}
+		ast, vectors, err := s.resolveNLQuery(ctx, rawQuery, true)
 		if err != nil {
 			return nil, err
 		}
 		parsedAST = ast
 
-		leaves := ast.Leaves()
-		vectors, err := s.embedQueryLeaves(ctx, leaves, precomputed)
-		if err != nil {
-			return nil, err
-		}
-
 		minSim := q.MinSimilarity
 		if minSim <= 0 {
 			minSim = defaultNLMinSimilarity
+		}
+		negSim := q.NegativeSimilarity
+		if negSim <= 0 {
+			negSim = minSim
 		}
 		topK := q.TopK
 		if topK <= 0 {
 			topK = defaultNLTopK
 		}
 
-		nlCond, err := ast.ToCondition(vectors, s.embeddingModel, minSim, topK)
+		nlCond, err = ast.ToConditionWithOptions(vectors, ConditionBuildOptions{
+			Model:              s.embeddingModel,
+			MinSimilarity:      minSim,
+			NegativeSimilarity: negSim,
+			TopK:               topK,
+			FactKeys:           normalizeSelectorList(q.FactKeys),
+			FactKeyPrefix:      strings.TrimSpace(q.FactKeyPrefix),
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if nlCond == nil && q.Condition == nil {
+		return s.listAllActiveDocuments(ctx, q, scope)
+	}
+
+	var resultSet evalSet
+	if nlCond != nil && q.Condition != nil && !q.IncludeUnknown {
+		// Evaluate structural condition strictly first (applies to both full and partial tiers),
+		// then evaluate the natural-language semantic tree strictly over matched candidate IDs.
+		filterScope := scope
+		filterScope.exactFilterOnly = true
+		filterSet, err := s.evalCondition(ctx, q.Condition, filterScope)
 		if err != nil {
 			return nil, err
 		}
 
-		if effectiveCond != nil {
-			effectiveCond = &Condition{And: []*Condition{nlCond, effectiveCond}}
+		var filterMatches map[string]evalOutcome
+		var filteredIDs []string
+		if filterSet.defaultState == MatchMatched {
+			allIDs, err := s.listScopeDocumentIDs(ctx, filterScope)
+			if err != nil {
+				return nil, err
+			}
+			filterMatches = make(map[string]evalOutcome, len(allIDs))
+			filteredIDs = make([]string, 0, len(allIDs))
+			for _, docID := range allIDs {
+				out, exists := filterSet.docs[docID]
+				if !exists {
+					out = evalOutcome{state: MatchMatched, score: 1.0}
+				}
+				if out.state == MatchMatched {
+					filterMatches[docID] = out
+					filteredIDs = append(filteredIDs, docID)
+				}
+			}
 		} else {
-			effectiveCond = nlCond
+			filterMatches = make(map[string]evalOutcome, len(filterSet.docs))
+			filteredIDs = make([]string, 0, len(filterSet.docs))
+			for docID, out := range filterSet.docs {
+				if out.state == MatchMatched {
+					filterMatches[docID] = out
+					filteredIDs = append(filteredIDs, docID)
+				}
+			}
+		}
+
+		if len(filteredIDs) == 0 {
+			return &SearchResult{
+				Total:       0,
+				ParsedQuery: parsedAST,
+				Hits:        []SearchHit{},
+			}, nil
+		}
+
+		nlScope := scope
+		nlScope.candidateDocIDs = filteredIDs
+		nlSet, err := s.evalCondition(ctx, nlCond, nlScope)
+		if err != nil {
+			return nil, err
+		}
+
+		merged := make(map[string]evalOutcome, len(filteredIDs))
+		for _, docID := range filteredIDs {
+			fOut := filterMatches[docID]
+			nOut, ok := nlSet.docs[docID]
+			if !ok {
+				score := 0.0
+				if nlSet.defaultState == MatchMatched {
+					score = 1.0
+				}
+				nOut = evalOutcome{state: nlSet.defaultState, score: score}
+			}
+			nOut.matches = append(append([]MatchedEvidence(nil), fOut.matches...), nOut.matches...)
+			merged[docID] = nOut
+		}
+		resultSet = evalSet{docs: merged, defaultState: MatchNotMatched}
+	} else {
+		effectiveCond := q.Condition
+		if nlCond != nil {
+			if effectiveCond != nil {
+				effectiveCond = &Condition{And: []*Condition{nlCond, effectiveCond}}
+			} else {
+				effectiveCond = nlCond
+			}
+		}
+		var err error
+		resultSet, err = s.evalCondition(ctx, effectiveCond, scope)
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	if effectiveCond == nil {
-		return s.listAllActiveDocuments(ctx, q, scope)
-	}
-
-	resultSet, err := s.evalCondition(ctx, effectiveCond, scope)
-	if err != nil {
-		return nil, err
-	}
-
 	hits := make([]SearchHit, 0, len(resultSet.docs))
+	fullCount := 0
+	partialCount := 0
+
+	appendOutcome := func(docID string, out evalOutcome) {
+		switch {
+		case out.state == MatchMatched:
+			fullCount++
+			h := SearchHit{
+				DocumentID:      docID,
+				State:           MatchMatched,
+				Score:           out.score,
+				PositiveMatches: out.positiveMatches,
+			}
+			if !q.IDsOnly {
+				h.Matches = out.matches
+			}
+			hits = append(hits, h)
+		case q.IncludePartial && out.state == MatchUnknown && out.positiveMatches > 0:
+			partialCount++
+			h := SearchHit{
+				DocumentID:      docID,
+				State:           MatchUnknown,
+				Score:           out.score,
+				Partial:         true,
+				PositiveMatches: out.positiveMatches,
+			}
+			if !q.IDsOnly {
+				h.Matches = out.matches
+			}
+			hits = append(hits, h)
+		case q.IncludeUnknown && out.state == MatchUnknown:
+			h := SearchHit{
+				DocumentID:      docID,
+				State:           MatchUnknown,
+				Score:           out.score,
+				PositiveMatches: out.positiveMatches,
+			}
+			if !q.IDsOnly {
+				h.Matches = out.matches
+			}
+			hits = append(hits, h)
+		}
+	}
+
 	if resultSet.defaultState == MatchMatched || (q.IncludeUnknown && resultSet.defaultState == MatchUnknown) {
 		allDocIDs, err := s.listScopeDocumentIDs(ctx, scope)
 		if err != nil {
@@ -149,31 +295,22 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 				}
 				out = evalOutcome{state: resultSet.defaultState, score: score}
 			}
-			if out.state == MatchMatched || (q.IncludeUnknown && out.state == MatchUnknown) {
-				hits = append(hits, SearchHit{
-					DocumentID: docID,
-					State:      out.state,
-					Score:      out.score,
-					Matches:    out.matches,
-				})
-			}
+			appendOutcome(docID, out)
 		}
 	} else {
 		for docID, out := range resultSet.docs {
-			if out.state == MatchMatched || (q.IncludeUnknown && out.state == MatchUnknown) {
-				hits = append(hits, SearchHit{
-					DocumentID: docID,
-					State:      out.state,
-					Score:      out.score,
-					Matches:    out.matches,
-				})
-			}
+			appendOutcome(docID, out)
 		}
 	}
 
 	sort.Slice(hits, func(i, j int) bool {
-		if hits[i].State != hits[j].State {
-			return hits[i].State == MatchMatched
+		ri := hitRankTier(hits[i])
+		rj := hitRankTier(hits[j])
+		if ri != rj {
+			return ri < rj
+		}
+		if hits[i].Partial && hits[i].PositiveMatches != hits[j].PositiveMatches {
+			return hits[i].PositiveMatches > hits[j].PositiveMatches
 		}
 		if hits[i].Score != hits[j].Score {
 			return hits[i].Score > hits[j].Score
@@ -183,14 +320,218 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 
 	total := len(hits)
 	if q.Offset >= total {
-		return &SearchResult{Total: total, ParsedQuery: parsedAST, Hits: []SearchHit{}}, nil
+		return &SearchResult{
+			Total:        total,
+			FullCount:    fullCount,
+			PartialCount: partialCount,
+			ParsedQuery:  parsedAST,
+			Hits:         []SearchHit{},
+		}, nil
 	}
 	end := min(q.Offset+q.Limit, total)
+	pageHits := hits[q.Offset:end]
+
+	if !q.IDsOnly && len(pageHits) > 0 {
+		if err := s.enrichHitEvidences(ctx, pageHits, q.AsOf != nil); err != nil {
+			return nil, err
+		}
+	}
+
 	return &SearchResult{
-		Total:       total,
-		ParsedQuery: parsedAST,
-		Hits:        hits[q.Offset:end],
+		Total:        total,
+		FullCount:    fullCount,
+		PartialCount: partialCount,
+		ParsedQuery:  parsedAST,
+		Hits:         pageHits,
 	}, nil
+}
+
+func hitRankTier(h SearchHit) int {
+	if h.State == MatchMatched {
+		return 0
+	}
+	if h.Partial {
+		return 1
+	}
+	return 2
+}
+
+// resolveNLQuery coalesces concurrent identical NL query parses via singleflight,
+// reads/writes PostgreSQL query_parser_cache, and optionally resolves leaf embeddings.
+func (s *Service) resolveNLQuery(ctx context.Context, rawQuery string, needVectors bool) (*QueryAST, map[string][]float32, error) {
+	query := strings.TrimSpace(rawQuery)
+	if query == "" {
+		return nil, nil, fmt.Errorf("%w: query is required", ErrInvalidInput)
+	}
+
+	var cacheKey string
+	if gp, ok := s.queryParser.(*GLiNERQueryParser); ok {
+		cacheKey = gp.CacheKey(query)
+	} else {
+		sum := sha256.Sum256([]byte("custom|" + query))
+		cacheKey = hex.EncodeToString(sum[:])
+	}
+	flightKey := fmt.Sprintf("%s|%v|%s|%d", cacheKey, needVectors, s.embeddingModel, s.embeddingDims)
+
+	s.nlFlightMu.Lock()
+	if s.nlFlights == nil {
+		s.nlFlights = make(map[string]*nlQueryFlight)
+	}
+	if f, ok := s.nlFlights[flightKey]; ok {
+		s.nlFlightMu.Unlock()
+		select {
+		case <-f.done:
+			if f.err != nil {
+				return nil, nil, f.err
+			}
+			return f.ast.Clone(), cloneVectorMap(f.vectors), nil
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		}
+	}
+	f := &nlQueryFlight{done: make(chan struct{})}
+	s.nlFlights[flightKey] = f
+	s.nlFlightMu.Unlock()
+
+	ast, vectors, err := s.parseAndEmbedUncoalesced(ctx, cacheKey, query, needVectors)
+	f.ast = ast
+	f.vectors = vectors
+	f.err = err
+	close(f.done)
+
+	s.nlFlightMu.Lock()
+	delete(s.nlFlights, flightKey)
+	s.nlFlightMu.Unlock()
+
+	if err != nil {
+		return nil, nil, err
+	}
+	return ast.Clone(), cloneVectorMap(vectors), nil
+}
+
+func (s *Service) parseAndEmbedUncoalesced(ctx context.Context, cacheKey, query string, needVectors bool) (*QueryAST, map[string][]float32, error) {
+	// 1. Check persistent PostgreSQL query_parser_cache first.
+	if s.queries != nil {
+		rawAST, err := s.queries.GetQueryParserCache(ctx, cacheKey)
+		if err == nil && len(rawAST) > 0 {
+			var cached QueryAST
+			if unmarshalErr := json.Unmarshal(rawAST, &cached); unmarshalErr == nil && cached.Op != "" {
+				if !needVectors {
+					return &cached, nil, nil
+				}
+				vecs, err := s.embedQueryLeaves(ctx, cached.Leaves(), nil)
+				if err != nil {
+					return nil, nil, err
+				}
+				return &cached, vecs, nil
+			}
+		} else if err != nil && !errors.Is(err, pgx.ErrNoRows) && ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+	}
+
+	// 2. Cache miss: invoke query parser (with unified vector batching when supported).
+	var (
+		ast         *QueryAST
+		precomputed map[string][]float32
+		err         error
+	)
+	if gp, ok := s.queryParser.(*GLiNERQueryParser); ok && needVectors {
+		ast, precomputed, err = gp.ParseQueryWithVectors(ctx, query, nil, s)
+	} else {
+		ast, err = s.queryParser.ParseQuery(ctx, query)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+
+	// Persist parsed AST in PostgreSQL query_parser_cache (best-effort).
+	if s.queries != nil && ast != nil {
+		if rawAST, marshalErr := json.Marshal(ast); marshalErr == nil {
+			_ = s.queries.UpsertQueryParserCache(ctx, db.UpsertQueryParserCacheParams{
+				CacheKey:  cacheKey,
+				QueryText: query,
+				AstJson:   rawAST,
+			})
+		}
+	}
+
+	if !needVectors {
+		return ast, nil, nil
+	}
+	vectors, err := s.embedQueryLeaves(ctx, ast.Leaves(), precomputed)
+	if err != nil {
+		return nil, nil, err
+	}
+	return ast, vectors, nil
+}
+
+func cloneVectorMap(in map[string][]float32) map[string][]float32 {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string][]float32, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *Service) enrichHitEvidences(ctx context.Context, hits []SearchHit, includeRevoked bool) error {
+	factIDSet := make(map[int64]struct{})
+	for _, h := range hits {
+		for _, m := range h.Matches {
+			if m.FactID > 0 {
+				factIDSet[m.FactID] = struct{}{}
+			}
+		}
+	}
+	if len(factIDSet) == 0 {
+		return nil
+	}
+	factIDs := make([]int64, 0, len(factIDSet))
+	for id := range factIDSet {
+		factIDs = append(factIDs, id)
+	}
+
+	rows, err := s.queries.ListPrimaryEvidenceSourcesByFactIDs(ctx, db.ListPrimaryEvidenceSourcesByFactIDsParams{
+		Column1:        factIDs,
+		IncludeRevoked: includeRevoked,
+	})
+	if err != nil {
+		return fmt.Errorf("enrich matched evidences: %w", err)
+	}
+
+	byFact := make(map[int64]db.ListPrimaryEvidenceSourcesByFactIDsRow, len(rows))
+	for _, r := range rows {
+		byFact[r.DocumentFactID] = r
+	}
+
+	for i := range hits {
+		for j := range hits[i].Matches {
+			fid := hits[i].Matches[j].FactID
+			if fid == 0 {
+				continue
+			}
+			src, ok := byFact[fid]
+			if !ok {
+				continue
+			}
+			if src.ContentHash.Valid {
+				hits[i].Matches[j].ContentHash = src.ContentHash.String
+			}
+			if src.ContentKind.Valid {
+				hits[i].Matches[j].ContentKind = src.ContentKind.String
+			}
+			if src.MediaRef.Valid {
+				hits[i].Matches[j].MediaRef = src.MediaRef.String
+			}
+			if src.Excerpt.Valid {
+				hits[i].Matches[j].Excerpt = src.Excerpt.String
+			}
+		}
+	}
+	return nil
 }
 
 // GetQueryVectors implements QueryVectorCache against PostgreSQL query_embedding_cache.
@@ -348,9 +689,10 @@ func (s *Service) listScopeDocumentIDs(ctx context.Context, scope searchScope) (
 		SELECT id
 		FROM documents
 		WHERE deleted_at IS NULL
-		  AND ($1 = '' OR source = $1)
+		  AND ($1::text[] IS NULL OR source = ANY($1::text[]))
+		  AND ($2::text[] IS NULL OR id = ANY($2::text[]))
 		ORDER BY id
-	`, scope.source)
+	`, scope.sources, scope.candidateDocIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list scope documents: %w", err)
 	}
@@ -375,10 +717,11 @@ func (s *Service) listAllActiveDocuments(ctx context.Context, q SearchQuery, sco
 		SELECT id
 		FROM documents
 		WHERE deleted_at IS NULL
-		  AND ($1 = '' OR source = $1)
+		  AND ($1::text[] IS NULL OR source = ANY($1::text[]))
+		  AND ($2::text[] IS NULL OR id = ANY($2::text[]))
 		ORDER BY id
-		LIMIT $2 OFFSET $3
-	`, scope.source, q.Limit, q.Offset)
+		LIMIT $3 OFFSET $4
+	`, scope.sources, scope.candidateDocIDs, q.Limit, q.Offset)
 	if err != nil {
 		return nil, fmt.Errorf("list documents: %w", err)
 	}
@@ -405,11 +748,12 @@ func (s *Service) listAllActiveDocuments(ctx context.Context, q SearchQuery, sco
 		SELECT COUNT(*)
 		FROM documents
 		WHERE deleted_at IS NULL
-		  AND ($1 = '' OR source = $1)
-	`, scope.source).Scan(&total); err != nil {
+		  AND ($1::text[] IS NULL OR source = ANY($1::text[]))
+		  AND ($2::text[] IS NULL OR id = ANY($2::text[]))
+	`, scope.sources, scope.candidateDocIDs).Scan(&total); err != nil {
 		return nil, err
 	}
-	return &SearchResult{Total: total, Hits: hits}, nil
+	return &SearchResult{Total: total, FullCount: total, Hits: hits}, nil
 }
 
 func (s *Service) evalCondition(ctx context.Context, c *Condition, scope searchScope) (evalSet, error) {
@@ -431,6 +775,29 @@ func (s *Service) evalCondition(ctx context.Context, c *Condition, scope searchS
 	default:
 		return evalSet{}, fmt.Errorf("%w: empty search condition", ErrInvalidInput)
 	}
+}
+
+func containsVectorCondition(c *Condition) bool {
+	if c == nil {
+		return false
+	}
+	if c.Vector != nil {
+		return true
+	}
+	if c.Not != nil {
+		return containsVectorCondition(c.Not)
+	}
+	for _, ch := range c.And {
+		if containsVectorCondition(ch) {
+			return true
+		}
+	}
+	for _, ch := range c.Or {
+		if containsVectorCondition(ch) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) evalChildrenParallel(ctx context.Context, children []*Condition, scope searchScope) ([]evalSet, error) {
@@ -476,66 +843,93 @@ func (s *Service) evalChildrenParallel(ctx context.Context, children []*Conditio
 	return sets, nil
 }
 
+func narrowCandidateDocIDs(set evalSet, existing []string) ([]string, bool) {
+	if set.defaultState == MatchMatched {
+		return existing, false
+	}
+	candIDs := make([]string, 0, len(set.docs))
+	for docID, out := range set.docs {
+		if out.state != MatchNotMatched {
+			candIDs = append(candIDs, docID)
+		}
+	}
+	return candIDs, true
+}
+
 func (s *Service) evalAnd(ctx context.Context, children []*Condition, scope searchScope) (evalSet, error) {
-	// Two-phase query planning: when AND combines positive branches with NOT branches,
-	// evaluate positive branches first to narrow the candidate set, then run NOT branches
-	// with exact candidate-scoped vector matching (avoiding ANN top_k recall false positives).
-	var posChildren, negChildren []*Condition
+	// Multi-phase query planning:
+	// Phase 1: fast structured predicates (FactKey / GeoNear / ContentHash) narrow candidates first.
+	// Phase 2: positive vector predicates run over narrowed candidates (exact cosine, zero ANN recall loss).
+	// Phase 3: NOT branches run over further narrowed candidates.
+	var fastPos, vecPos, negChildren []*Condition
 	for _, ch := range children {
-		if ch.Not != nil {
+		switch {
+		case ch.Not != nil:
 			negChildren = append(negChildren, ch)
-		} else {
-			posChildren = append(posChildren, ch)
+		case containsVectorCondition(ch):
+			vecPos = append(vecPos, ch)
+		default:
+			fastPos = append(fastPos, ch)
 		}
 	}
 
-	var childSets []evalSet
-	if len(posChildren) > 0 && len(negChildren) > 0 {
-		posSets, err := s.evalChildrenParallel(ctx, posChildren, scope)
+	var accumulated []evalSet
+	curScope := scope
+
+	if len(fastPos) > 0 {
+		fastSets, err := s.evalChildrenParallel(ctx, fastPos, curScope)
 		if err != nil {
 			return evalSet{}, err
 		}
-		posCombined := combineAndSets(posSets)
+		fastCombined := combineAndSets(fastSets)
+		if fastCombined.defaultState == MatchNotMatched || (len(fastCombined.docs) == 0 && fastCombined.defaultState != MatchMatched) {
+			return fastCombined, nil
+		}
+		accumulated = append(accumulated, fastCombined)
+		if candIDs, narrowed := narrowCandidateDocIDs(fastCombined, curScope.candidateDocIDs); narrowed {
+			if len(candIDs) == 0 {
+				return fastCombined, nil
+			}
+			curScope.candidateDocIDs = candIDs
+		}
+	}
 
-		// Short-circuit if positive branches cannot match any documents (even as unknown).
+	if len(vecPos) > 0 {
+		vecSets, err := s.evalChildrenParallel(ctx, vecPos, curScope)
+		if err != nil {
+			return evalSet{}, err
+		}
+		accumulated = append(accumulated, vecSets...)
+		posCombined := combineAndSets(accumulated)
 		if posCombined.defaultState == MatchNotMatched || (len(posCombined.docs) == 0 && posCombined.defaultState != MatchMatched) {
 			return posCombined, nil
 		}
-
-		// Narrow NOT evaluation to exact candidate IDs from positive branches when bounded.
-		negScope := scope
-		if posCombined.defaultState != MatchMatched {
-			candIDs := make([]string, 0, len(posCombined.docs))
-			for docID, out := range posCombined.docs {
-				if out.state != MatchNotMatched {
-					candIDs = append(candIDs, docID)
+		accumulated = []evalSet{posCombined}
+		if len(negChildren) > 0 {
+			if candIDs, narrowed := narrowCandidateDocIDs(posCombined, curScope.candidateDocIDs); narrowed {
+				if len(candIDs) == 0 {
+					return posCombined, nil
 				}
+				curScope.candidateDocIDs = candIDs
 			}
-			if len(candIDs) == 0 {
-				return posCombined, nil
-			}
-			negScope.candidateDocIDs = candIDs
-		}
-
-		negSets, err := s.evalChildrenParallel(ctx, negChildren, negScope)
-		if err != nil {
-			return evalSet{}, err
-		}
-		childSets = make([]evalSet, 0, 1+len(negSets))
-		childSets = append(childSets, posCombined)
-		childSets = append(childSets, negSets...)
-	} else {
-		var err error
-		childSets, err = s.evalChildrenParallel(ctx, children, scope)
-		if err != nil {
-			return evalSet{}, err
 		}
 	}
 
-	return combineAndSets(childSets), nil
+	if len(negChildren) > 0 {
+		negSets, err := s.evalChildrenParallel(ctx, negChildren, curScope)
+		if err != nil {
+			return evalSet{}, err
+		}
+		accumulated = append(accumulated, negSets...)
+	}
+
+	return combineAndSets(accumulated), nil
 }
 
 func combineAndSets(childSets []evalSet) evalSet {
+	if len(childSets) == 1 {
+		return childSets[0]
+	}
 	docIDs := make(map[string]struct{})
 	defaultCombined := MatchMatched
 	for _, cs := range childSets {
@@ -550,6 +944,7 @@ func combineAndSets(childSets []evalSet) evalSet {
 		combined := MatchMatched
 		var scoreSum float64
 		var scoreCount int
+		var posMatches int
 		var matches []MatchedEvidence
 
 		for _, cs := range childSets {
@@ -567,7 +962,11 @@ func combineAndSets(childSets []evalSet) evalSet {
 				scoreSum += out.score
 				scoreCount++
 			}
+			posMatches += out.positiveMatches
 			matches = append(matches, out.matches...)
+		}
+		if combined == MatchNotMatched {
+			posMatches = 0
 		}
 		score := 0.0
 		if combined == MatchMatched {
@@ -576,10 +975,15 @@ func combineAndSets(childSets []evalSet) evalSet {
 			} else {
 				score = 1.0
 			}
-		} else if scoreCount > 0 {
+		} else if scoreCount > 0 && combined != MatchNotMatched {
 			score = scoreSum / float64(scoreCount)
 		}
-		res[docID] = evalOutcome{state: combined, score: score, matches: matches}
+		res[docID] = evalOutcome{
+			state:           combined,
+			score:           score,
+			positiveMatches: posMatches,
+			matches:         matches,
+		}
 	}
 	return evalSet{docs: res, defaultState: defaultCombined}
 }
@@ -603,6 +1007,7 @@ func (s *Service) evalOr(ctx context.Context, children []*Condition, scope searc
 	for docID := range docIDs {
 		combined := MatchNotMatched
 		maxScore := 0.0
+		maxPosMatches := 0
 		var matches []MatchedEvidence
 
 		for _, cs := range childSets {
@@ -617,15 +1022,36 @@ func (s *Service) evalOr(ctx context.Context, children []*Condition, scope searc
 			if out.state == MatchMatched && out.score > maxScore {
 				maxScore = out.score
 			}
+			// Violated (not_matched) OR branches must not leak partial positive matches into valid branches.
+			if out.state != MatchNotMatched {
+				if out.positiveMatches > maxPosMatches {
+					maxPosMatches = out.positiveMatches
+				}
+				if out.state == MatchUnknown && out.score > maxScore {
+					maxScore = out.score
+				}
+			}
 			matches = append(matches, out.matches...)
 		}
-		res[docID] = evalOutcome{state: combined, score: maxScore, matches: matches}
+		if combined == MatchNotMatched {
+			maxPosMatches = 0
+			maxScore = 0
+		}
+		res[docID] = evalOutcome{
+			state:           combined,
+			score:           maxScore,
+			positiveMatches: maxPosMatches,
+			matches:         matches,
+		}
 	}
 	return evalSet{docs: res, defaultState: defaultCombined}, nil
 }
 
 func (s *Service) evalNot(ctx context.Context, child *Condition, scope searchScope) (evalSet, error) {
-	cs, err := s.evalCondition(ctx, child, scope)
+	childScope := scope
+	childScope.exactFilterOnly = false
+
+	cs, err := s.evalCondition(ctx, child, childScope)
 	if err != nil {
 		return evalSet{}, err
 	}
@@ -643,9 +1069,10 @@ func (s *Service) evalNot(ctx context.Context, child *Condition, scope searchSco
 			score = 1.0
 		}
 		res[docID] = evalOutcome{
-			state:   neg,
-			score:   score,
-			matches: out.matches,
+			state:           neg,
+			score:           score,
+			positiveMatches: 0, // Negations never count as positive matches for include_partial.
+			matches:         out.matches,
 		}
 	}
 	return evalSet{
@@ -702,34 +1129,48 @@ func (s *Service) evalFactPredicate(ctx context.Context, c *Condition, scope sea
 	}
 
 	var (
-		query string
-		args  []any
+		clauses []string
+		args    []any
 	)
-	if scope.asOf != nil {
-		query = `
-			SELECT df.id, df.document_id, df.fact_key, df.fact_type, df.polarity,
-			       df.value_text, df.value_num, df.value_bool, df.value_unit, df.confidence
-			FROM document_facts df
-			JOIN documents d ON d.id = df.document_id
-			WHERE df.fact_key = $1
-			  AND ($2 = '' OR d.source = $2)
-			  AND df.valid_from <= $3
-			  AND (df.valid_to IS NULL OR df.valid_to > $3)
-		`
-		args = []any{c.FactKey, scope.source, *scope.asOf}
-	} else {
-		query = `
-			SELECT df.id, df.document_id, df.fact_key, df.fact_type, df.polarity,
-			       df.value_text, df.value_num, df.value_bool, df.value_unit, df.confidence
-			FROM document_facts df
-			JOIN documents d ON d.id = df.document_id
-			WHERE d.deleted_at IS NULL
-			  AND ($2 = '' OR d.source = $2)
-			  AND df.valid_to IS NULL
-			  AND df.fact_key = $1
-		`
-		args = []any{c.FactKey, scope.source}
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
 	}
+
+	clauses = append(clauses, "df.fact_key = "+addArg(c.FactKey))
+	if len(scope.sources) > 0 {
+		clauses = append(clauses, "d.source = ANY("+addArg(scope.sources)+"::text[])")
+	}
+	if len(scope.candidateDocIDs) > 0 {
+		clauses = append(clauses, "df.document_id = ANY("+addArg(scope.candidateDocIDs)+"::text[])")
+	}
+	if unit := strings.TrimSpace(c.Unit); unit != "" {
+		clauses = append(clauses, "LOWER(df.value_unit) = LOWER("+addArg(unit)+")")
+	}
+	if scope.asOf != nil {
+		asOfParam := addArg(*scope.asOf)
+		clauses = append(clauses, "df.valid_from <= "+asOfParam)
+		clauses = append(clauses, "(df.valid_to IS NULL OR df.valid_to > "+asOfParam+")")
+	} else {
+		clauses = append(clauses, "d.deleted_at IS NULL")
+		clauses = append(clauses, "df.valid_to IS NULL")
+	}
+
+	// Safe SQL pushdown when we only need matching documents (positive branch,
+	// not inside NOT, and neither include_unknown nor include_partial is requested).
+	if scope.exactFilterOnly && c.Value != nil {
+		if pushClause, ok := buildSQLValuePushdown(op, c.Value, addArg); ok {
+			clauses = append(clauses, "df.polarity = 'positive'")
+			clauses = append(clauses, pushClause)
+		}
+	}
+
+	query := `
+		SELECT df.id, df.document_id, df.fact_key, df.fact_type, df.polarity,
+		       df.value_text, df.value_num, df.value_bool, df.value_unit, df.confidence
+		FROM document_facts df
+		JOIN documents d ON d.id = df.document_id
+		WHERE ` + strings.Join(clauses, "\n		  AND ")
 
 	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
@@ -787,16 +1228,19 @@ func (s *Service) evalFactPredicate(ctx context.Context, c *Condition, scope sea
 		prev, exists := res[docID]
 		if !exists {
 			score := 0.0
+			pos := 0
 			if state == MatchMatched {
 				score = confidence
+				pos = 1
 			}
-			res[docID] = evalOutcome{state: state, score: score, matches: []MatchedEvidence{ev}}
+			res[docID] = evalOutcome{state: state, score: score, positiveMatches: pos, matches: []MatchedEvidence{ev}}
 			continue
 		}
 
 		// Positive match wins over non-matching sibling facts for multi-valued keys (e.g., features).
 		if state == MatchMatched {
 			prev.state = MatchMatched
+			prev.positiveMatches = 1
 			if confidence > prev.score {
 				prev.score = confidence
 			}
@@ -810,10 +1254,117 @@ func (s *Service) evalFactPredicate(ctx context.Context, c *Condition, scope sea
 	return evalSet{docs: res, defaultState: MatchUnknown}, nil
 }
 
+func buildSQLValuePushdown(op string, target any, addArg func(any) string) (string, bool) {
+	const eps = 1e-9
+	switch t := target.(type) {
+	case float64:
+		return buildSQLFloatPushdown(op, t, eps, addArg)
+	case int:
+		return buildSQLFloatPushdown(op, float64(t), eps, addArg)
+	case int64:
+		return buildSQLFloatPushdown(op, float64(t), eps, addArg)
+	case bool:
+		if op == "eq" {
+			return "df.value_bool = " + addArg(t), true
+		}
+		return "", false
+	case string:
+		norm := strings.ToLower(strings.TrimSpace(t))
+		switch op {
+		case "eq":
+			return "LOWER(btrim(df.value_text)) = " + addArg(norm), true
+		case "contains":
+			return "POSITION(" + addArg(norm) + " IN LOWER(btrim(df.value_text))) > 0", true
+		default:
+			return "", false
+		}
+	case []any, []string, []float64, []int:
+		if op != "in" {
+			return "", false
+		}
+		strVals, numVals := extractInTargets(target)
+		if len(strVals) > 0 && len(numVals) == 0 {
+			return "LOWER(btrim(df.value_text)) = ANY(" + addArg(strVals) + "::text[])", true
+		}
+		if len(numVals) > 0 && len(strVals) == 0 {
+			return "df.value_num = ANY(" + addArg(numVals) + "::float8[])", true
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+func buildSQLFloatPushdown(op string, target, eps float64, addArg func(any) string) (string, bool) {
+	switch op {
+	case "eq":
+		return fmt.Sprintf("df.value_num BETWEEN %s AND %s", addArg(target-eps), addArg(target+eps)), true
+	case "gt":
+		return "df.value_num > " + addArg(target), true
+	case "gte":
+		return "df.value_num >= " + addArg(target-eps), true
+	case "lt":
+		return "df.value_num < " + addArg(target), true
+	case "lte":
+		return "df.value_num <= " + addArg(target+eps), true
+	default:
+		return "", false
+	}
+}
+
+func extractInTargets(target any) (strs []string, nums []float64) {
+	switch arr := target.(type) {
+	case []string:
+		for _, s := range arr {
+			strs = append(strs, strings.ToLower(strings.TrimSpace(s)))
+		}
+	case []float64:
+		nums = append(nums, arr...)
+	case []int:
+		for _, n := range arr {
+			nums = append(nums, float64(n))
+		}
+	case []any:
+		for _, item := range arr {
+			switch v := item.(type) {
+			case string:
+				strs = append(strs, strings.ToLower(strings.TrimSpace(v)))
+			case float64:
+				nums = append(nums, v)
+			case int:
+				nums = append(nums, float64(v))
+			case int64:
+				nums = append(nums, float64(v))
+			}
+		}
+	}
+	return strs, nums
+}
+
 func matchFactValue(op string, target any, valText *string, valNum *float64, valBool *bool) bool {
 	if target == nil {
 		return true
 	}
+	if op == "in" {
+		strs, nums := extractInTargets(target)
+		if valText != nil && len(strs) > 0 {
+			a := strings.ToLower(strings.TrimSpace(*valText))
+			for _, s := range strs {
+				if a == s {
+					return true
+				}
+			}
+		}
+		if valNum != nil && len(nums) > 0 {
+			for _, n := range nums {
+				if compareFloat("eq", *valNum, n) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
 	switch t := target.(type) {
 	case float64:
 		if valNum == nil {
@@ -883,38 +1434,43 @@ func (s *Service) evalGeoNear(ctx context.Context, g *GeoNearPredicate, scope se
 	}
 
 	var (
-		query string
-		args  []any
+		clauses []string
+		args    = []any{g.Lon, g.Lat, g.RadiusMeters}
 	)
-	if scope.asOf != nil {
-		query = `
-			SELECT df.id, df.document_id, df.fact_key,
-			       ST_Distance(df.value_geo, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography)::float8 AS dist_m,
-			       ST_DWithin(df.value_geo, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3) AS within_radius
-			FROM document_facts df
-			JOIN documents d ON d.id = df.document_id
-			WHERE df.value_geo IS NOT NULL
-			  AND ($4 = '' OR df.fact_key = $4)
-			  AND ($5 = '' OR d.source = $5)
-			  AND df.valid_from <= $6
-			  AND (df.valid_to IS NULL OR df.valid_to > $6)
-		`
-		args = []any{g.Lon, g.Lat, g.RadiusMeters, g.FactKey, scope.source, *scope.asOf}
-	} else {
-		query = `
-			SELECT df.id, df.document_id, df.fact_key,
-			       ST_Distance(df.value_geo, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography)::float8 AS dist_m,
-			       ST_DWithin(df.value_geo, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3) AS within_radius
-			FROM document_facts df
-			JOIN documents d ON d.id = df.document_id
-			WHERE d.deleted_at IS NULL
-			  AND df.valid_to IS NULL
-			  AND df.value_geo IS NOT NULL
-			  AND ($4 = '' OR df.fact_key = $4)
-			  AND ($5 = '' OR d.source = $5)
-		`
-		args = []any{g.Lon, g.Lat, g.RadiusMeters, g.FactKey, scope.source}
+	addArg := func(v any) string {
+		args = append(args, v)
+		return fmt.Sprintf("$%d", len(args))
 	}
+
+	clauses = append(clauses, "df.value_geo IS NOT NULL")
+	if strings.TrimSpace(g.FactKey) != "" {
+		clauses = append(clauses, "df.fact_key = "+addArg(strings.TrimSpace(g.FactKey)))
+	}
+	if len(scope.sources) > 0 {
+		clauses = append(clauses, "d.source = ANY("+addArg(scope.sources)+"::text[])")
+	}
+	if len(scope.candidateDocIDs) > 0 {
+		clauses = append(clauses, "df.document_id = ANY("+addArg(scope.candidateDocIDs)+"::text[])")
+	}
+	if scope.asOf != nil {
+		asOfParam := addArg(*scope.asOf)
+		clauses = append(clauses, "df.valid_from <= "+asOfParam)
+		clauses = append(clauses, "(df.valid_to IS NULL OR df.valid_to > "+asOfParam+")")
+	} else {
+		clauses = append(clauses, "d.deleted_at IS NULL")
+		clauses = append(clauses, "df.valid_to IS NULL")
+	}
+	if scope.exactFilterOnly {
+		clauses = append(clauses, "ST_DWithin(df.value_geo, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3)")
+	}
+
+	query := `
+		SELECT df.id, df.document_id, df.fact_key,
+		       ST_Distance(df.value_geo, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography)::float8 AS dist_m,
+		       ST_DWithin(df.value_geo, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3) AS within_radius
+		FROM document_facts df
+		JOIN documents d ON d.id = df.document_id
+		WHERE ` + strings.Join(clauses, "\n		  AND ")
 
 	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
@@ -937,9 +1493,11 @@ func (s *Service) evalGeoNear(ctx context.Context, g *GeoNearPredicate, scope se
 		d := distM
 		state := MatchNotMatched
 		score := 0.0
+		pos := 0
 		if withinRadius {
 			state = MatchMatched
 			score = 1.0 / (1.0 + distM/g.RadiusMeters)
+			pos = 1
 		}
 		ev := MatchedEvidence{
 			FactID:    id,
@@ -949,7 +1507,7 @@ func (s *Service) evalGeoNear(ctx context.Context, g *GeoNearPredicate, scope se
 		}
 		prev, exists := res[docID]
 		if !exists || (state == MatchMatched && (prev.state != MatchMatched || score > prev.score)) {
-			res[docID] = evalOutcome{state: state, score: score, matches: append(prev.matches, ev)}
+			res[docID] = evalOutcome{state: state, score: score, positiveMatches: pos, matches: append(prev.matches, ev)}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -970,11 +1528,20 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 		return evalSet{}, fmt.Errorf("%w: unsupported vector target_kind %q (only \"fact\" is supported)", ErrInvalidInput, v.TargetKind)
 	}
 	topK := int32(v.TopK)
-	if topK <= 0 || topK > 1000 {
+	if topK <= 0 {
 		topK = 200
+	} else if topK > maxVectorTopK {
+		topK = maxVectorTopK
 	}
 	vecStr := FormatVector(v.Vector)
 	dims := int32(len(v.Vector))
+	factKeys := normalizeSelectorList(v.FactKeys)
+	factKeyPrefix := strings.TrimSpace(v.FactKeyPrefix)
+
+	var asOf pgtype.Timestamptz
+	if scope.asOf != nil {
+		asOf = pgtype.Timestamptz{Time: scope.asOf.UTC(), Valid: true}
+	}
 
 	res := make(map[string]evalOutcome)
 	type factSimRow struct {
@@ -995,7 +1562,10 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 			Model:         v.Model,
 			Dims:          dims,
 			DocumentIds:   scope.candidateDocIDs,
-			Source:        scope.source,
+			Sources:       scope.sources,
+			FactKeys:      factKeys,
+			FactKeyPrefix: factKeyPrefix,
+			AsOf:          asOf,
 			MinSimilarity: v.MinSimilarity,
 		})
 		if err != nil {
@@ -1017,10 +1587,23 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 			})
 		}
 	} else if dims == 768 {
-		rows, err := s.queries.SearchFactEmbeddings768(ctx, db.SearchFactEmbeddings768Params{
+		// Use HNSW iterative scan so filtered queries (sources, fact_keys, valid_to IS NULL)
+		// do not lose recall under pgvector 0.8+.
+		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		if err != nil {
+			return evalSet{}, fmt.Errorf("begin vector search tx: %w", err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err := tx.Exec(ctx, "SET LOCAL hnsw.iterative_scan = 'strict_order'"); err != nil {
+			return evalSet{}, fmt.Errorf("set hnsw iterative_scan: %w", err)
+		}
+		rows, err := s.queries.WithTx(tx).SearchFactEmbeddings768(ctx, db.SearchFactEmbeddings768Params{
 			QueryVector:   vecStr,
 			Model:         v.Model,
-			Source:        scope.source,
+			Sources:       scope.sources,
+			FactKeys:      factKeys,
+			FactKeyPrefix: factKeyPrefix,
+			AsOf:          asOf,
 			MinSimilarity: v.MinSimilarity,
 			RowLimit:      topK,
 		})
@@ -1047,7 +1630,10 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 			QueryVector:   vecStr,
 			Model:         v.Model,
 			Dims:          dims,
-			Source:        scope.source,
+			Sources:       scope.sources,
+			FactKeys:      factKeys,
+			FactKeyPrefix: factKeyPrefix,
+			AsOf:          asOf,
 			MinSimilarity: v.MinSimilarity,
 			RowLimit:      topK,
 		})
@@ -1090,14 +1676,17 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 		prev, exists := res[r.documentID]
 		if !exists {
 			score := 0.0
+			pos := 0
 			if state == MatchMatched {
 				score = sim
+				pos = 1
 			}
-			res[r.documentID] = evalOutcome{state: state, score: score, matches: []MatchedEvidence{ev}}
+			res[r.documentID] = evalOutcome{state: state, score: score, positiveMatches: pos, matches: []MatchedEvidence{ev}}
 		} else {
 			if state == MatchMatched && (prev.state != MatchMatched || sim > prev.score) {
 				prev.state = MatchMatched
 				prev.score = sim
+				prev.positiveMatches = 1
 			}
 			prev.matches = append(prev.matches, ev)
 			res[r.documentID] = prev
@@ -1111,18 +1700,32 @@ func (s *Service) evalContentHash(ctx context.Context, hash string, scope search
 	if err != nil {
 		return evalSet{}, fmt.Errorf("find documents by content hash: %w", err)
 	}
+	var candSet map[string]struct{}
+	if len(scope.candidateDocIDs) > 0 {
+		candSet = make(map[string]struct{}, len(scope.candidateDocIDs))
+		for _, id := range scope.candidateDocIDs {
+			candSet[id] = struct{}{}
+		}
+	}
 	res := make(map[string]evalOutcome, len(rows))
 	for _, r := range rows {
-		if scope.source != "" && r.Source != scope.source {
+		if len(scope.sources) > 0 && !containsExact(scope.sources, r.Source) {
 			continue
 		}
+		if candSet != nil {
+			if _, ok := candSet[r.DocumentID]; !ok {
+				continue
+			}
+		}
 		res[r.DocumentID] = evalOutcome{
-			state: MatchMatched,
-			score: 1.0,
+			state:           MatchMatched,
+			score:           1.0,
+			positiveMatches: 1,
 			matches: []MatchedEvidence{{
-				FactKey:   "content_hash",
-				ValueText: hash,
-				State:     MatchMatched,
+				FactKey:     "content_hash",
+				ValueText:   hash,
+				ContentHash: hash,
+				State:       MatchMatched,
 			}},
 		}
 	}

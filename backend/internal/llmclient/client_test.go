@@ -1,11 +1,18 @@
 package llmclient
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -143,5 +150,41 @@ func TestFetchImageAsDataURI(t *testing.T) {
 	}
 	if _, err := client.FetchImageAsDataURI(context.Background(), "file:///etc/passwd", ""); err == nil {
 		t.Fatalf("expected error for file:// URI")
+	}
+}
+
+func TestFetchImageAsDataURI_GIFTranscodedToPNG(t *testing.T) {
+	img := image.NewPaletted(image.Rect(0, 0, 2, 2), color.Palette{color.Black, color.White})
+	img.SetColorIndex(0, 0, 1)
+	var gifBuf bytes.Buffer
+	if err := gif.Encode(&gifBuf, img, nil); err != nil {
+		t.Fatalf("encode gif: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/gif")
+		_, _ = w.Write(gifBuf.Bytes())
+	}))
+	defer srv.Close()
+
+	client := NewClient(Config{BaseURL: srv.URL})
+	uri, err := client.FetchImageAsDataURI(context.Background(), srv.URL+"/anim.gif", "image/gif")
+	if err != nil {
+		t.Fatalf("FetchImageAsDataURI gif: %v", err)
+	}
+	const prefix = "data:image/png;base64,"
+	if !strings.HasPrefix(uri, prefix) {
+		t.Fatalf("expected gif normalized to png data URI, got prefix %q", uri[:min(len(uri), 40)])
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(uri, prefix))
+	if err != nil {
+		t.Fatalf("decode base64 png: %v", err)
+	}
+	decoded, err := png.Decode(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("decode normalized png: %v", err)
+	}
+	if decoded.Bounds().Dx() != 2 || decoded.Bounds().Dy() != 2 {
+		t.Fatalf("unexpected decoded png bounds: %v", decoded.Bounds())
 	}
 }

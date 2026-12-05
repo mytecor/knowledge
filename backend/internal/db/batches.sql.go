@@ -155,6 +155,19 @@ func (q *Queries) CountExtractionBatchesByStatus(ctx context.Context, profileNam
 	return items, nil
 }
 
+const countOpenExtractionBatches = `-- name: CountOpenExtractionBatches :one
+SELECT COUNT(*)::int AS count
+FROM extraction_batches
+WHERE imported_at IS NULL
+`
+
+func (q *Queries) CountOpenExtractionBatches(ctx context.Context) (int32, error) {
+	row := q.db.QueryRow(ctx, countOpenExtractionBatches)
+	var count int32
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createExtractionBatch = `-- name: CreateExtractionBatch :one
 INSERT INTO extraction_batches (profile_name, profile_version, model, status)
 VALUES ($1, $2, $3, 'collecting')
@@ -423,6 +436,56 @@ func (q *Queries) ListOpenExtractionBatches(ctx context.Context, limit int32) ([
 			&i.CreatedAt,
 			&i.UpdatedAt,
 			&i.ImportedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPendingBatchProfileStats = `-- name: ListPendingBatchProfileStats :many
+SELECT ej.profile_name,
+       ej.profile_version,
+       COUNT(*)::int AS pending_count,
+       MIN(ej.created_at)::timestamptz AS oldest_created_at
+FROM extraction_jobs ej
+LEFT JOIN extraction_profiles p
+  ON p.name = ej.profile_name AND p.version = ej.profile_version
+WHERE ej.status = 'pending'
+  AND ej.next_run_at <= now()
+  AND ej.attempts < ej.max_attempts
+  AND ej.job_kind = 'extract_facts'
+  AND COALESCE(LOWER(p.config->>'execution_mode'), '') <> 'sync'
+  AND (NOT $1::bool OR COALESCE(LOWER(p.config->>'execution_mode'), '') = 'batch')
+GROUP BY ej.profile_name, ej.profile_version
+ORDER BY ej.profile_name, ej.profile_version
+`
+
+type ListPendingBatchProfileStatsRow struct {
+	ProfileName     string             `json:"profile_name"`
+	ProfileVersion  int32              `json:"profile_version"`
+	PendingCount    int32              `json:"pending_count"`
+	OldestCreatedAt pgtype.Timestamptz `json:"oldest_created_at"`
+}
+
+func (q *Queries) ListPendingBatchProfileStats(ctx context.Context, onlyExplicitBatch bool) ([]ListPendingBatchProfileStatsRow, error) {
+	rows, err := q.db.Query(ctx, listPendingBatchProfileStats, onlyExplicitBatch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListPendingBatchProfileStatsRow{}
+	for rows.Next() {
+		var i ListPendingBatchProfileStatsRow
+		if err := rows.Scan(
+			&i.ProfileName,
+			&i.ProfileVersion,
+			&i.PendingCount,
+			&i.OldestCreatedAt,
 		); err != nil {
 			return nil, err
 		}

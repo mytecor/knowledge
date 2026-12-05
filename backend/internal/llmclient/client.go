@@ -7,11 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	"image/png"
 	"io"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+
+	_ "golang.org/x/image/webp"
 )
 
 const DefaultGLiNERModel = "fastino/gliner2.5-multi-v1"
@@ -189,7 +195,7 @@ func (c *Client) FetchImageAsDataURI(ctx context.Context, rawURL string, fallbac
 		return "", &APIError{StatusCode: resp.StatusCode, Message: fmt.Sprintf("image fetch failed: %s", http.StatusText(resp.StatusCode))}
 	}
 
-	const maxImageBytes = 16 << 20 // 16 MiB
+	const maxImageBytes = 20 << 20 // 20 MiB
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("read image body: %w", err)
@@ -209,6 +215,30 @@ func (c *Client) FetchImageAsDataURI(ctx context.Context, rawURL string, fallbac
 			mimeType = http.DetectContentType(data)
 		}
 	}
+
+	// Normalize GIF/WebP images to PNG for broad VLM compatibility, guarding pixel limits.
+	const maxImagePixels int64 = 40_000_000
+	if cfg, format, cfgErr := image.DecodeConfig(bytes.NewReader(data)); cfgErr == nil {
+		if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
+			return "", fmt.Errorf("image dimensions %dx%d exceed maximum pixel limit", cfg.Width, cfg.Height)
+		}
+		if format == "gif" || format == "webp" {
+			img, _, decErr := image.Decode(bytes.NewReader(data))
+			if decErr != nil {
+				return "", fmt.Errorf("decode %s image for png normalization: %w", format, decErr)
+			}
+			var buf bytes.Buffer
+			if encErr := png.Encode(&buf, img); encErr != nil {
+				return "", fmt.Errorf("encode normalized png: %w", encErr)
+			}
+			if buf.Len() > maxImageBytes {
+				return "", fmt.Errorf("normalized png exceeds maximum size of %d bytes", maxImageBytes)
+			}
+			data = buf.Bytes()
+			mimeType = "image/png"
+		}
+	}
+
 	return "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data), nil
 }
 

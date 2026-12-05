@@ -2,8 +2,12 @@ package knowledge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"time"
 
@@ -29,7 +33,9 @@ type EmbeddingWorkerConfig struct {
 }
 
 // EmbeddingWorker processes embed_fact jobs in batches via POST /v1/embeddings
-// and performs idle background backfill for active statement/string facts missing embeddings.
+// (with persistent fact_embedding_cache + intra-batch deduplication), emits
+// embeddings.updated events per affected document, and performs idle background
+// backfill for active statement/string facts missing embeddings.
 type EmbeddingWorker struct {
 	svc    *Service
 	client FactEmbedder
@@ -87,6 +93,11 @@ func FormatFactForEmbedding(factKey, valueText string) string {
 	return key + ": " + val
 }
 
+func hashEmbeddingText(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
 // Run loops ProcessBatch until ctx is cancelled.
 func (w *EmbeddingWorker) Run(ctx context.Context) {
 	ticker := time.NewTicker(w.cfg.PollInterval)
@@ -111,9 +122,9 @@ func (w *EmbeddingWorker) Run(ctx context.Context) {
 	}
 }
 
-// ProcessBatch claims up to BatchSize pending embed_fact jobs and computes their embeddings.
-// When no pending embed_fact jobs exist, it opportunistically enqueues a batch of active
-// statement/string facts missing an embedding for (Model, Dims) and processes them.
+// ProcessBatch claims up to BatchSize pending embed_fact jobs, reuses cached vectors
+// from fact_embedding_cache, deduplicates identical texts before calling /v1/embeddings,
+// stores fact embeddings, and emits embeddings.updated events per affected document.
 func (w *EmbeddingWorker) ProcessBatch(ctx context.Context) (int, error) {
 	if w.cfg.Model == "" || w.client == nil {
 		return 0, nil
@@ -156,8 +167,15 @@ func (w *EmbeddingWorker) ProcessBatch(ctx context.Context) (int, error) {
 		}
 	}
 
-	liveJobs := make([]db.ClaimNextFactEmbeddingJobsRow, 0, len(jobs))
-	texts := make([]string, 0, len(jobs))
+	type liveEmbedItem struct {
+		job      db.ClaimNextFactEmbeddingJobsRow
+		text     string
+		textHash string
+	}
+
+	liveItems := make([]liveEmbedItem, 0, len(jobs))
+	uniqueHashes := make([]string, 0, len(jobs))
+	seenHash := make(map[string]struct{}, len(jobs))
 
 	for _, job := range jobs {
 		if !job.DocumentFactID.Valid || !job.FactKey.Valid || job.ValidTo.Valid || job.DeletedAt.Valid {
@@ -176,24 +194,68 @@ func (w *EmbeddingWorker) ProcessBatch(ctx context.Context) (int, error) {
 			_ = w.svc.queries.CompleteExtractionJob(ctx, job.ID)
 			continue
 		}
-		liveJobs = append(liveJobs, job)
-		texts = append(texts, text)
+		th := hashEmbeddingText(text)
+		liveItems = append(liveItems, liveEmbedItem{job: job, text: text, textHash: th})
+		if _, ok := seenHash[th]; !ok {
+			seenHash[th] = struct{}{}
+			uniqueHashes = append(uniqueHashes, th)
+		}
 	}
 
-	if len(liveJobs) == 0 {
+	if len(liveItems) == 0 {
 		return len(jobs), nil
 	}
 
-	if err := w.embedAndStoreBatch(ctx, liveJobs, texts); err != nil {
-		return len(jobs), err
+	// Look up already-computed fact vectors in fact_embedding_cache.
+	cachedByHash := make(map[string]string, len(uniqueHashes))
+	if cacheRows, err := w.svc.queries.GetFactEmbeddingCacheBatch(ctx, db.GetFactEmbeddingCacheBatchParams{
+		Model:   w.cfg.Model,
+		Dims:    w.cfg.Dims,
+		Column3: uniqueHashes,
+	}); err == nil {
+		for _, cr := range cacheRows {
+			cachedByHash[cr.TextHash] = cr.VectorText
+		}
 	}
-	return len(jobs), nil
+
+	updatedByDoc := make(map[string][]int64)
+	missGroups := make(map[string][]db.ClaimNextFactEmbeddingJobsRow)
+	missOrder := make([]string, 0, len(uniqueHashes))
+	missTextByHash := make(map[string]string)
+
+	for _, item := range liveItems {
+		if vecStr, hit := cachedByHash[item.textHash]; hit && vecStr != "" {
+			if storedFactID, ok := w.storeJobEmbeddingVectorStr(ctx, item.job, w.cfg.Dims, vecStr); ok {
+				updatedByDoc[item.job.DocumentID.String] = append(updatedByDoc[item.job.DocumentID.String], storedFactID)
+			}
+			continue
+		}
+		if _, seen := missGroups[item.textHash]; !seen {
+			missOrder = append(missOrder, item.textHash)
+			missTextByHash[item.textHash] = item.text
+		}
+		missGroups[item.textHash] = append(missGroups[item.textHash], item.job)
+	}
+
+	var batchErr error
+	if len(missOrder) > 0 {
+		missTexts := make([]string, len(missOrder))
+		for i, th := range missOrder {
+			missTexts[i] = missTextByHash[th]
+		}
+		batchErr = w.embedAndStoreGroups(ctx, missOrder, missTexts, missGroups, updatedByDoc)
+	}
+
+	w.emitEmbeddingsUpdatedEvents(ctx, updatedByDoc)
+	return len(jobs), batchErr
 }
 
-func (w *EmbeddingWorker) embedAndStoreBatch(
+func (w *EmbeddingWorker) embedAndStoreGroups(
 	ctx context.Context,
-	jobs []db.ClaimNextFactEmbeddingJobsRow,
+	hashes []string,
 	texts []string,
+	groups map[string][]db.ClaimNextFactEmbeddingJobsRow,
+	updatedByDoc map[string][]int64,
 ) error {
 	vectors, err := w.client.CreateEmbeddings(ctx, llmclient.EmbeddingsRequest{
 		Model:      w.cfg.Model,
@@ -204,65 +266,120 @@ func (w *EmbeddingWorker) embedAndStoreBatch(
 	})
 	if err != nil {
 		if isRetryableExtractionError(err) {
-			for _, job := range jobs {
-				delay := w.backoffDelay(job.Attempts)
-				_ = w.svc.queries.RetryExtractionJob(ctx, db.RetryExtractionJobParams{
-					ID:           job.ID,
-					LastError:    pgtype.Text{String: err.Error(), Valid: true},
-					DelaySeconds: delay.Seconds(),
-				})
+			for _, th := range hashes {
+				for _, job := range groups[th] {
+					delay := w.backoffDelay(job.Attempts)
+					_ = w.svc.queries.RetryExtractionJob(ctx, db.RetryExtractionJobParams{
+						ID:           job.ID,
+						LastError:    pgtype.Text{String: err.Error(), Valid: true},
+						DelaySeconds: delay.Seconds(),
+					})
+				}
 			}
 			return err
 		}
 
 		// Non-retryable error on a multi-item batch: fall back to single-item calls
 		// so one problematic fact does not fail the entire batch.
-		if len(jobs) > 1 {
+		if len(hashes) > 1 {
 			var firstErr error
-			for i, job := range jobs {
-				if singleErr := w.embedAndStoreBatch(ctx, []db.ClaimNextFactEmbeddingJobsRow{job}, []string{texts[i]}); singleErr != nil && firstErr == nil {
+			for i, th := range hashes {
+				if singleErr := w.embedAndStoreGroups(ctx, []string{th}, []string{texts[i]}, groups, updatedByDoc); singleErr != nil && firstErr == nil {
 					firstErr = singleErr
 				}
 			}
 			return firstErr
 		}
 
-		_ = w.svc.queries.FailExtractionJob(ctx, db.FailExtractionJobParams{
-			ID:        jobs[0].ID,
-			LastError: pgtype.Text{String: err.Error(), Valid: true},
-		})
+		for _, job := range groups[hashes[0]] {
+			_ = w.svc.queries.FailExtractionJob(ctx, db.FailExtractionJobParams{
+				ID:        job.ID,
+				LastError: pgtype.Text{String: err.Error(), Valid: true},
+			})
+		}
 		return err
 	}
 
-	for i, job := range jobs {
+	for i, th := range hashes {
 		vec := vectors[i]
-		docID := job.DocumentID
-		if !docID.Valid {
-			_ = w.svc.queries.FailExtractionJob(ctx, db.FailExtractionJobParams{
-				ID:        job.ID,
-				LastError: pgtype.Text{String: "embed_fact job missing document_id", Valid: true},
-			})
-			continue
+		vecStr := FormatVector(vec)
+		dims := int32(len(vec))
+		_ = w.svc.queries.UpsertFactEmbeddingCache(ctx, db.UpsertFactEmbeddingCacheParams{
+			Model:    w.cfg.Model,
+			Dims:     dims,
+			TextHash: th,
+			Column4:  vecStr,
+		})
+		for _, job := range groups[th] {
+			if storedFactID, ok := w.storeJobEmbeddingVectorStr(ctx, job, dims, vecStr); ok {
+				updatedByDoc[job.DocumentID.String] = append(updatedByDoc[job.DocumentID.String], storedFactID)
+			}
 		}
-		if _, err := w.svc.queries.UpsertFactEmbedding(ctx, db.UpsertFactEmbeddingParams{
-			DocumentID:     docID,
-			DocumentFactID: job.DocumentFactID,
-			ContentHash:    job.ContentHash,
-			Model:          w.cfg.Model,
-			Dims:           int32(len(vec)),
-			Column6:        FormatVector(vec),
-		}); err != nil {
-			delay := w.backoffDelay(job.Attempts)
-			_ = w.svc.queries.RetryExtractionJob(ctx, db.RetryExtractionJobParams{
-				ID:           job.ID,
-				LastError:    pgtype.Text{String: err.Error(), Valid: true},
-				DelaySeconds: delay.Seconds(),
-			})
-			continue
-		}
-		_ = w.svc.queries.CompleteExtractionJob(ctx, job.ID)
 	}
 	return nil
+}
+
+func (w *EmbeddingWorker) storeJobEmbeddingVectorStr(
+	ctx context.Context,
+	job db.ClaimNextFactEmbeddingJobsRow,
+	dims int32,
+	vecStr string,
+) (int64, bool) {
+	docID := job.DocumentID
+	if !docID.Valid {
+		_ = w.svc.queries.FailExtractionJob(ctx, db.FailExtractionJobParams{
+			ID:        job.ID,
+			LastError: pgtype.Text{String: "embed_fact job missing document_id", Valid: true},
+		})
+		return 0, false
+	}
+	if _, err := w.svc.queries.UpsertFactEmbedding(ctx, db.UpsertFactEmbeddingParams{
+		DocumentID:     docID,
+		DocumentFactID: job.DocumentFactID,
+		ContentHash:    job.ContentHash,
+		Model:          w.cfg.Model,
+		Dims:           dims,
+		Column6:        vecStr,
+	}); err != nil {
+		delay := w.backoffDelay(job.Attempts)
+		_ = w.svc.queries.RetryExtractionJob(ctx, db.RetryExtractionJobParams{
+			ID:           job.ID,
+			LastError:    pgtype.Text{String: err.Error(), Valid: true},
+			DelaySeconds: delay.Seconds(),
+		})
+		return 0, false
+	}
+	_ = w.svc.queries.CompleteExtractionJob(ctx, job.ID)
+	return job.DocumentFactID.Int64, true
+}
+
+func (w *EmbeddingWorker) emitEmbeddingsUpdatedEvents(ctx context.Context, updatedByDoc map[string][]int64) {
+	if len(updatedByDoc) == 0 {
+		return
+	}
+	docIDs := make([]string, 0, len(updatedByDoc))
+	for docID := range updatedByDoc {
+		docIDs = append(docIDs, docID)
+	}
+	slices.Sort(docIDs)
+	for _, docID := range docIDs {
+		factIDs := updatedByDoc[docID]
+		slices.Sort(factIDs)
+		factIDs = slices.Compact(factIDs)
+		payload, _ := json.Marshal(map[string]any{
+			"model":    w.cfg.Model,
+			"dims":     w.cfg.Dims,
+			"fact_ids": factIDs,
+		})
+		if _, err := w.svc.queries.InsertKnowledgeEvent(ctx, db.InsertKnowledgeEventParams{
+			EventType:  "embeddings.updated",
+			DocumentID: docID,
+			RevisionID: pgtype.Int8{},
+			Payload:    payload,
+		}); err != nil {
+			w.logger.Warn("failed to insert embeddings.updated event", "document_id", docID, "error", err)
+		}
+	}
 }
 
 func (w *EmbeddingWorker) backoffDelay(attempts int32) time.Duration {

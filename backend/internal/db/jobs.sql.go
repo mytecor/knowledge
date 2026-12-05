@@ -203,16 +203,19 @@ func (q *Queries) CancelExtractionJobByID(ctx context.Context, arg CancelExtract
 
 const claimNextExtractionJob = `-- name: ClaimNextExtractionJob :one
 WITH next_job AS (
-    SELECT id
-    FROM extraction_jobs
-    WHERE job_kind = 'extract_facts'
+    SELECT j.id
+    FROM extraction_jobs j
+    LEFT JOIN extraction_profiles p
+      ON p.name = j.profile_name AND p.version = j.profile_version
+    WHERE j.job_kind = 'extract_facts'
+      AND COALESCE(LOWER(p.config->>'execution_mode'), '') <> 'batch'
       AND (
-        (status = 'pending' AND next_run_at <= now())
-        OR (status = 'running' AND locked_until IS NOT NULL AND locked_until <= now())
+        (j.status = 'pending' AND j.next_run_at <= now())
+        OR (j.status = 'running' AND j.locked_until IS NOT NULL AND j.locked_until <= now())
     )
-      AND attempts < max_attempts
-    ORDER BY next_run_at ASC, id ASC
-    FOR UPDATE SKIP LOCKED
+      AND j.attempts < j.max_attempts
+    ORDER BY j.next_run_at ASC, j.id ASC
+    FOR UPDATE OF j SKIP LOCKED
     LIMIT 1
 )
 UPDATE extraction_jobs j
@@ -373,6 +376,40 @@ WHERE id = $1
 func (q *Queries) CompleteExtractionJob(ctx context.Context, id int64) error {
 	_, err := q.db.Exec(ctx, completeExtractionJob, id)
 	return err
+}
+
+const countEmbeddingJobsByDocIDs = `-- name: CountEmbeddingJobsByDocIDs :many
+SELECT document_id, status, COUNT(*)::int AS count
+FROM extraction_jobs
+WHERE job_kind = 'embed_fact'
+  AND document_id = ANY($1::text[])
+GROUP BY document_id, status
+`
+
+type CountEmbeddingJobsByDocIDsRow struct {
+	DocumentID pgtype.Text `json:"document_id"`
+	Status     string      `json:"status"`
+	Count      int32       `json:"count"`
+}
+
+func (q *Queries) CountEmbeddingJobsByDocIDs(ctx context.Context, dollar_1 []string) ([]CountEmbeddingJobsByDocIDsRow, error) {
+	rows, err := q.db.Query(ctx, countEmbeddingJobsByDocIDs, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CountEmbeddingJobsByDocIDsRow{}
+	for rows.Next() {
+		var i CountEmbeddingJobsByDocIDsRow
+		if err := rows.Scan(&i.DocumentID, &i.Status, &i.Count); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const countExtractionJobsByStatus = `-- name: CountExtractionJobsByStatus :many
@@ -586,6 +623,58 @@ func (q *Queries) FailExtractionJob(ctx context.Context, arg FailExtractionJobPa
 	return err
 }
 
+const getDocumentEmbeddingProgressByDocIDs = `-- name: GetDocumentEmbeddingProgressByDocIDs :many
+SELECT df.document_id,
+       COUNT(*) FILTER (WHERE df.fact_type IN ('statement', 'string') AND df.value_text IS NOT NULL AND btrim(df.value_text) <> '')::int AS embeddable_facts,
+       COUNT(*) FILTER (
+           WHERE df.fact_type IN ('statement', 'string')
+             AND df.value_text IS NOT NULL
+             AND btrim(df.value_text) <> ''
+             AND EXISTS (
+                 SELECT 1 FROM embeddings e
+                 WHERE e.document_fact_id = df.id
+                   AND ($1::text = '' OR e.model = $1::text)
+                   AND ($2::int <= 0 OR e.dims = $2::int)
+             )
+       )::int AS embedded_facts
+FROM document_facts df
+WHERE df.document_id = ANY($3::text[])
+  AND df.valid_to IS NULL
+GROUP BY df.document_id
+`
+
+type GetDocumentEmbeddingProgressByDocIDsParams struct {
+	Model       string   `json:"model"`
+	Dims        int32    `json:"dims"`
+	DocumentIds []string `json:"document_ids"`
+}
+
+type GetDocumentEmbeddingProgressByDocIDsRow struct {
+	DocumentID      string `json:"document_id"`
+	EmbeddableFacts int32  `json:"embeddable_facts"`
+	EmbeddedFacts   int32  `json:"embedded_facts"`
+}
+
+func (q *Queries) GetDocumentEmbeddingProgressByDocIDs(ctx context.Context, arg GetDocumentEmbeddingProgressByDocIDsParams) ([]GetDocumentEmbeddingProgressByDocIDsRow, error) {
+	rows, err := q.db.Query(ctx, getDocumentEmbeddingProgressByDocIDs, arg.Model, arg.Dims, arg.DocumentIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []GetDocumentEmbeddingProgressByDocIDsRow{}
+	for rows.Next() {
+		var i GetDocumentEmbeddingProgressByDocIDsRow
+		if err := rows.Scan(&i.DocumentID, &i.EmbeddableFacts, &i.EmbeddedFacts); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getExtractionJob = `-- name: GetExtractionJob :one
 SELECT id, job_kind, content_hash, document_id, revision_id, document_fact_id,
        profile_name, profile_version, status, attempts, max_attempts,
@@ -654,41 +743,47 @@ WHERE d.deleted_at IS NULL
   AND d.current_revision_id IS NOT NULL
   AND ($1::text = 'any' OR c.kind = $1::text)
   AND ($2::text IS NULL OR d.source = $2::text)
-  AND ($3::text[] IS NULL OR d.id = ANY($3::text[]))
+  AND ($3::text[] IS NULL OR d.source = ANY($3::text[]))
+  AND ($4::text[] IS NULL OR rc.role = ANY($4::text[]))
+  AND ($5::text[] IS NULL OR c.mime_type = ANY($5::text[]))
+  AND ($6::text[] IS NULL OR d.id = ANY($6::text[]))
   AND (
-      NOT $4::bool
+      NOT $7::bool
       OR (
           NOT EXISTS (
               SELECT 1
               FROM fact_evidences fe
               WHERE fe.document_id = d.id
                 AND fe.content_hash = rc.content_hash
-                AND fe.profile_name = $5::text
-                AND fe.profile_version = $6::int
+                AND fe.profile_name = $8::text
+                AND fe.profile_version = $9::int
                 AND fe.active = true
           )
           AND NOT EXISTS (
               SELECT 1
               FROM content_extractions ce
               WHERE ce.content_hash = rc.content_hash
-                AND ce.profile_name = $5::text
-                AND ce.profile_version = $6::int
+                AND ce.profile_name = $8::text
+                AND ce.profile_version = $9::int
                 AND ce.fact_count = 0
           )
       )
   )
 ORDER BY d.id, rc.content_hash
-LIMIT $7::int
+LIMIT $10::int
 `
 
 type ListBackfillTargetsParams struct {
-	ContentKind    string      `json:"content_kind"`
-	Source         pgtype.Text `json:"source"`
-	DocumentIds    []string    `json:"document_ids"`
-	OnlyMissing    bool        `json:"only_missing"`
-	ProfileName    string      `json:"profile_name"`
-	ProfileVersion int32       `json:"profile_version"`
-	LimitRows      int32       `json:"limit_rows"`
+	ContentKind      string      `json:"content_kind"`
+	Source           pgtype.Text `json:"source"`
+	ProfileSources   []string    `json:"profile_sources"`
+	ProfileRoles     []string    `json:"profile_roles"`
+	ProfileMimeTypes []string    `json:"profile_mime_types"`
+	DocumentIds      []string    `json:"document_ids"`
+	OnlyMissing      bool        `json:"only_missing"`
+	ProfileName      string      `json:"profile_name"`
+	ProfileVersion   int32       `json:"profile_version"`
+	LimitRows        int32       `json:"limit_rows"`
 }
 
 type ListBackfillTargetsRow struct {
@@ -702,6 +797,9 @@ func (q *Queries) ListBackfillTargets(ctx context.Context, arg ListBackfillTarge
 	rows, err := q.db.Query(ctx, listBackfillTargets,
 		arg.ContentKind,
 		arg.Source,
+		arg.ProfileSources,
+		arg.ProfileRoles,
+		arg.ProfileMimeTypes,
 		arg.DocumentIds,
 		arg.OnlyMissing,
 		arg.ProfileName,
@@ -720,6 +818,44 @@ func (q *Queries) ListBackfillTargets(ctx context.Context, arg ListBackfillTarge
 			&i.RevisionID,
 			&i.ContentHash,
 			&i.ContentKind,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listContentExtractionsByHashes = `-- name: ListContentExtractionsByHashes :many
+SELECT content_hash, profile_name, profile_version, fact_count
+FROM content_extractions
+WHERE content_hash = ANY($1::text[])
+`
+
+type ListContentExtractionsByHashesRow struct {
+	ContentHash    string `json:"content_hash"`
+	ProfileName    string `json:"profile_name"`
+	ProfileVersion int32  `json:"profile_version"`
+	FactCount      int32  `json:"fact_count"`
+}
+
+func (q *Queries) ListContentExtractionsByHashes(ctx context.Context, dollar_1 []string) ([]ListContentExtractionsByHashesRow, error) {
+	rows, err := q.db.Query(ctx, listContentExtractionsByHashes, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListContentExtractionsByHashesRow{}
+	for rows.Next() {
+		var i ListContentExtractionsByHashesRow
+		if err := rows.Scan(
+			&i.ContentHash,
+			&i.ProfileName,
+			&i.ProfileVersion,
+			&i.FactCount,
 		); err != nil {
 			return nil, err
 		}
@@ -810,6 +946,47 @@ func (q *Queries) ListExtractionJobs(ctx context.Context, arg ListExtractionJobs
 			&i.LockedUntil,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLatestExtractionJobsByContentHashes = `-- name: ListLatestExtractionJobsByContentHashes :many
+SELECT DISTINCT ON (content_hash, profile_name, profile_version)
+       content_hash, profile_name, profile_version, status
+FROM extraction_jobs
+WHERE job_kind = 'extract_facts'
+  AND content_hash = ANY($1::text[])
+ORDER BY content_hash, profile_name, profile_version, id DESC
+`
+
+type ListLatestExtractionJobsByContentHashesRow struct {
+	ContentHash    pgtype.Text `json:"content_hash"`
+	ProfileName    string      `json:"profile_name"`
+	ProfileVersion int32       `json:"profile_version"`
+	Status         string      `json:"status"`
+}
+
+func (q *Queries) ListLatestExtractionJobsByContentHashes(ctx context.Context, dollar_1 []string) ([]ListLatestExtractionJobsByContentHashesRow, error) {
+	rows, err := q.db.Query(ctx, listLatestExtractionJobsByContentHashes, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLatestExtractionJobsByContentHashesRow{}
+	for rows.Next() {
+		var i ListLatestExtractionJobsByContentHashesRow
+		if err := rows.Scan(
+			&i.ContentHash,
+			&i.ProfileName,
+			&i.ProfileVersion,
+			&i.Status,
 		); err != nil {
 			return nil, err
 		}

@@ -3,6 +3,9 @@ package knowledge
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -951,8 +954,56 @@ func (a *QueryAST) Leaves() []string {
 	return out
 }
 
+// CacheKey returns a deterministic persistent cache key incorporating the parser's
+// model (when available), threshold, schema, operator classifier state, and query text.
+func (p *GLiNERQueryParser) CacheKey(query string) string {
+	p.cacheMu.Lock()
+	schemaJSON, _ := json.Marshal(p.schema)
+	hasOpClf := p.opClassifier != nil
+	threshold := p.threshold
+	p.cacheMu.Unlock()
+
+	model := "default"
+	if dm, ok := p.extractor.(interface{ DefaultModel() string }); ok {
+		if m := strings.TrimSpace(dm.DefaultModel()); m != "" {
+			model = m
+		}
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "gliner-v1|%s|%.4f|%v|%s|%s", model, threshold, hasOpClf, string(schemaJSON), strings.TrimSpace(query))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ConditionBuildOptions configures conversion of a QueryAST into a Condition tree.
+type ConditionBuildOptions struct {
+	Model              string
+	MinSimilarity      float64
+	NegativeSimilarity float64
+	TopK               int
+	FactKeys           []string
+	FactKeyPrefix      string
+}
+
 // ToCondition converts a QueryAST and precomputed leaf embeddings into an executable Condition tree.
 func (a *QueryAST) ToCondition(vectors map[string][]float32, model string, minSimilarity float64, topK int) (*Condition, error) {
+	return a.ToConditionWithOptions(vectors, ConditionBuildOptions{
+		Model:              model,
+		MinSimilarity:      minSimilarity,
+		NegativeSimilarity: minSimilarity,
+		TopK:               topK,
+	})
+}
+
+// ToConditionWithOptions converts a QueryAST into a Condition tree with separate
+// positive/negative similarity thresholds and optional fact_key scoping.
+func (a *QueryAST) ToConditionWithOptions(vectors map[string][]float32, opts ConditionBuildOptions) (*Condition, error) {
+	if opts.NegativeSimilarity <= 0 {
+		opts.NegativeSimilarity = opts.MinSimilarity
+	}
+	return a.toConditionRec(vectors, opts, false)
+}
+
+func (a *QueryAST) toConditionRec(vectors map[string][]float32, opts ConditionBuildOptions, underNot bool) (*Condition, error) {
 	if a == nil {
 		return nil, fmt.Errorf("%w: nil query AST", ErrInvalidInput)
 	}
@@ -962,20 +1013,26 @@ func (a *QueryAST) ToCondition(vectors map[string][]float32, model string, minSi
 		if !ok || len(vec) == 0 {
 			return nil, fmt.Errorf("missing embedding for query leaf %q", a.Text)
 		}
+		minSim := opts.MinSimilarity
+		if underNot {
+			minSim = opts.NegativeSimilarity
+		}
 		return &Condition{
 			Vector: &VectorPredicate{
 				TargetKind:    "fact",
-				Model:         model,
+				Model:         opts.Model,
 				Vector:        vec,
-				MinSimilarity: minSimilarity,
-				TopK:          topK,
+				FactKeys:      opts.FactKeys,
+				FactKeyPrefix: opts.FactKeyPrefix,
+				MinSimilarity: minSim,
+				TopK:          opts.TopK,
 			},
 		}, nil
 	case QueryOpNot:
 		if len(a.Children) != 1 {
 			return nil, fmt.Errorf("%w: invalid NOT node with %d children", ErrInvalidInput, len(a.Children))
 		}
-		ch, err := a.Children[0].ToCondition(vectors, model, minSimilarity, topK)
+		ch, err := a.Children[0].toConditionRec(vectors, opts, !underNot)
 		if err != nil {
 			return nil, err
 		}
@@ -983,7 +1040,7 @@ func (a *QueryAST) ToCondition(vectors map[string][]float32, model string, minSi
 	case QueryOpAnd:
 		children := make([]*Condition, 0, len(a.Children))
 		for _, c := range a.Children {
-			cond, err := c.ToCondition(vectors, model, minSimilarity, topK)
+			cond, err := c.toConditionRec(vectors, opts, underNot)
 			if err != nil {
 				return nil, err
 			}
@@ -993,7 +1050,7 @@ func (a *QueryAST) ToCondition(vectors map[string][]float32, model string, minSi
 	case QueryOpOr:
 		children := make([]*Condition, 0, len(a.Children))
 		for _, c := range a.Children {
-			cond, err := c.ToCondition(vectors, model, minSimilarity, topK)
+			cond, err := c.toConditionRec(vectors, opts, underNot)
 			if err != nil {
 				return nil, err
 			}

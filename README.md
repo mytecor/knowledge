@@ -7,14 +7,18 @@ The core `knowledge` service is built with Go, PostgreSQL (`PostGIS` + `pgvector
 ## HTTP API
 
 - `GET /healthz` — health check (verifies PostgreSQL connectivity)
-- `POST /v1/documents/{id}/revisions` — ingest a document revision, diff content, immediately invalidate unsupported facts, and reuse cached `content_facts`
-- `GET /v1/documents/{id}` — current document snapshot (`?as_of=RFC3339` for point-in-time snapshot, `?history=true` for full fact history)
+- `GET /v1/documents` — cursor-paginated document listing (`source`, `after_id`, `limit`, `include_deleted`) with MVCC-safe `snapshot_event_seq` watermark for consumer bootstrap
+- `POST /v1/documents/batch` — batch-fetch multiple document snapshots in one transaction with optional projection (`fact_keys`, `include_contents`, `include_facts`, `include_evidences`, `include_processing`, `as_of`)
+- `POST /v1/documents/{id}/revisions` — ingest a document revision, enforce monotonic ordering (`source_sequence`, `source_updated_at`, `expected_revision`), diff content, immediately invalidate unsupported facts, and reuse cached `content_facts`
+- `GET /v1/documents/{id}` — current document snapshot (`?as_of=RFC3339` for point-in-time snapshot, `?history=true` for full fact history) including `processing` readiness summary
 - `DELETE /v1/documents/{id}` — delete document, revoke evidences, and close active facts
+- `POST /v1/documents/{id}/facts` — attach external enrichment (e.g. geocoder) or manual facts with optional `replace_keys`, `replace_all`, and `override` suppression
+- `POST /v1/documents/{id}/suppressions`, `DELETE /v1/documents/{id}/suppressions/{suppression_id}` — suppress a fact value or entire `fact_key` from automated extraction/backfill, and lift suppressions
 - `POST /v1/extractions` — apply asynchronous extraction results (with stale-revision protection)
-- `PUT /v1/profiles`, `GET /v1/profiles` — manage versioned Extraction Profiles (`gliner`, `llm`, `vlm`, `json_rules`)
+- `PUT /v1/profiles`, `GET /v1/profiles` — manage versioned Extraction Profiles (`gliner`, `llm`, `vlm`, `json_rules`) with optional `sources`, `roles`, and `mime_types` selectors
 - `POST /v1/profiles/{name}/{version}/backfill` — trigger explicit backfill for a profile over existing active documents (with zero-downtime version replacement)
 - `POST /v1/embeddings` — store fact vector embeddings (`pgvector`)
-- `POST /v1/search` — search with exact typed filters, spatial (`PostGIS`), vector (`pgvector`), temporal (`as_of`), and three-valued boolean logic (`matched` / `not_matched` / `unknown`)
+- `POST /v1/search` — search with natural-language GLiNER + batch embeddings (with persistent parser/embedding cache & singleflight), `sources` / `document_ids` candidate scoping, typed filters (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `contains`, `in`), `fact_keys` / `fact_key_prefix` vector scoping, spatial (`PostGIS`), temporal (`as_of`), `negative_similarity`, `include_partial`, `ids_only`, and enriched match provenance (`content_hash`, `content_kind`, `media_ref`, `excerpt`)
 - `POST /v1/search/parse` — parse a natural-language query into a recursive boolean `QueryAST`
 - `GET /v1/events?after=<seq>&limit=<n>` — stateless cursor-based HTTP event stream (consumers manage their own cursors)
 - `GET /v1/jobs`, `GET /v1/jobs/{id}` — inspect `extraction_jobs` queue with filters (`status`, `job_kind`, `document_id`, `profile_name`, `limit`, `offset`) and status counts

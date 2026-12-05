@@ -36,6 +36,53 @@ func (q *Queries) GetContentExtraction(ctx context.Context, arg GetContentExtrac
 	return i, err
 }
 
+const getDocumentFactByID = `-- name: GetDocumentFactByID :one
+SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
+       value_text, value_num, value_bool, value_unit, valid_from, valid_to
+FROM document_facts
+WHERE id = $1 AND document_id = $2
+`
+
+type GetDocumentFactByIDParams struct {
+	ID         int64  `json:"id"`
+	DocumentID string `json:"document_id"`
+}
+
+type GetDocumentFactByIDRow struct {
+	ID               int64              `json:"id"`
+	DocumentID       string             `json:"document_id"`
+	FactKey          string             `json:"fact_key"`
+	FactType         string             `json:"fact_type"`
+	Polarity         string             `json:"polarity"`
+	ValueFingerprint string             `json:"value_fingerprint"`
+	ValueText        pgtype.Text        `json:"value_text"`
+	ValueNum         pgtype.Float8      `json:"value_num"`
+	ValueBool        pgtype.Bool        `json:"value_bool"`
+	ValueUnit        pgtype.Text        `json:"value_unit"`
+	ValidFrom        pgtype.Timestamptz `json:"valid_from"`
+	ValidTo          pgtype.Timestamptz `json:"valid_to"`
+}
+
+func (q *Queries) GetDocumentFactByID(ctx context.Context, arg GetDocumentFactByIDParams) (GetDocumentFactByIDRow, error) {
+	row := q.db.QueryRow(ctx, getDocumentFactByID, arg.ID, arg.DocumentID)
+	var i GetDocumentFactByIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.DocumentID,
+		&i.FactKey,
+		&i.FactType,
+		&i.Polarity,
+		&i.ValueFingerprint,
+		&i.ValueText,
+		&i.ValueNum,
+		&i.ValueBool,
+		&i.ValueUnit,
+		&i.ValidFrom,
+		&i.ValidTo,
+	)
+	return i, err
+}
+
 const insertFactEvidence = `-- name: InsertFactEvidence :one
 INSERT INTO fact_evidences (
     document_fact_id, document_id, revision_id, content_hash, content_fact_id,
@@ -136,6 +183,62 @@ func (q *Queries) InvalidateUnsupportedDocumentFacts(ctx context.Context, arg In
 	return items, nil
 }
 
+const isDocumentFactSuppressed = `-- name: IsDocumentFactSuppressed :one
+SELECT EXISTS (
+    SELECT 1
+    FROM document_fact_suppressions
+    WHERE document_id = $1
+      AND fact_key = $2
+      AND active = true
+      AND (value_fingerprint IS NULL OR value_fingerprint = $3)
+) AS suppressed
+`
+
+type IsDocumentFactSuppressedParams struct {
+	DocumentID       string      `json:"document_id"`
+	FactKey          string      `json:"fact_key"`
+	ValueFingerprint pgtype.Text `json:"value_fingerprint"`
+}
+
+func (q *Queries) IsDocumentFactSuppressed(ctx context.Context, arg IsDocumentFactSuppressedParams) (bool, error) {
+	row := q.db.QueryRow(ctx, isDocumentFactSuppressed, arg.DocumentID, arg.FactKey, arg.ValueFingerprint)
+	var suppressed bool
+	err := row.Scan(&suppressed)
+	return suppressed, err
+}
+
+const liftDocumentFactSuppression = `-- name: LiftDocumentFactSuppression :one
+UPDATE document_fact_suppressions
+SET active = false,
+    lifted_at = now()
+WHERE id = $1
+  AND document_id = $2
+  AND active = true
+RETURNING id, document_id, fact_key, value_fingerprint, reason, created_by, active, created_at, lifted_at
+`
+
+type LiftDocumentFactSuppressionParams struct {
+	ID         int64  `json:"id"`
+	DocumentID string `json:"document_id"`
+}
+
+func (q *Queries) LiftDocumentFactSuppression(ctx context.Context, arg LiftDocumentFactSuppressionParams) (DocumentFactSuppression, error) {
+	row := q.db.QueryRow(ctx, liftDocumentFactSuppression, arg.ID, arg.DocumentID)
+	var i DocumentFactSuppression
+	err := row.Scan(
+		&i.ID,
+		&i.DocumentID,
+		&i.FactKey,
+		&i.ValueFingerprint,
+		&i.Reason,
+		&i.CreatedBy,
+		&i.Active,
+		&i.CreatedAt,
+		&i.LiftedAt,
+	)
+	return i, err
+}
+
 const listActiveDocumentFacts = `-- name: ListActiveDocumentFacts :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
@@ -197,6 +300,160 @@ func (q *Queries) ListActiveDocumentFacts(ctx context.Context, documentID string
 			&i.ValidTo,
 			&i.InvalidatedReason,
 			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActiveDocumentFactsByDocIDs = `-- name: ListActiveDocumentFactsByDocIDs :many
+SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
+    value_text, value_num, value_bool, value_unit,
+    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
+    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+FROM document_facts
+WHERE document_id = ANY($1::text[])
+  AND valid_to IS NULL
+  AND ($2::text[] IS NULL OR fact_key = ANY($2::text[]))
+ORDER BY document_id, fact_key, id
+`
+
+type ListActiveDocumentFactsByDocIDsParams struct {
+	DocumentIds []string `json:"document_ids"`
+	FactKeys    []string `json:"fact_keys"`
+}
+
+type ListActiveDocumentFactsByDocIDsRow struct {
+	ID                int64              `json:"id"`
+	DocumentID        string             `json:"document_id"`
+	FactKey           string             `json:"fact_key"`
+	FactType          string             `json:"fact_type"`
+	Polarity          string             `json:"polarity"`
+	ValueFingerprint  string             `json:"value_fingerprint"`
+	ValueText         pgtype.Text        `json:"value_text"`
+	ValueNum          pgtype.Float8      `json:"value_num"`
+	ValueBool         pgtype.Bool        `json:"value_bool"`
+	ValueUnit         pgtype.Text        `json:"value_unit"`
+	Lat               interface{}        `json:"lat"`
+	Lon               interface{}        `json:"lon"`
+	ValueJson         []byte             `json:"value_json"`
+	Confidence        float64            `json:"confidence"`
+	ValidFrom         pgtype.Timestamptz `json:"valid_from"`
+	ValidTo           pgtype.Timestamptz `json:"valid_to"`
+	InvalidatedReason pgtype.Text        `json:"invalidated_reason"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) ListActiveDocumentFactsByDocIDs(ctx context.Context, arg ListActiveDocumentFactsByDocIDsParams) ([]ListActiveDocumentFactsByDocIDsRow, error) {
+	rows, err := q.db.Query(ctx, listActiveDocumentFactsByDocIDs, arg.DocumentIds, arg.FactKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActiveDocumentFactsByDocIDsRow{}
+	for rows.Next() {
+		var i ListActiveDocumentFactsByDocIDsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.DocumentID,
+			&i.FactKey,
+			&i.FactType,
+			&i.Polarity,
+			&i.ValueFingerprint,
+			&i.ValueText,
+			&i.ValueNum,
+			&i.ValueBool,
+			&i.ValueUnit,
+			&i.Lat,
+			&i.Lon,
+			&i.ValueJson,
+			&i.Confidence,
+			&i.ValidFrom,
+			&i.ValidTo,
+			&i.InvalidatedReason,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActiveDocumentSuppressions = `-- name: ListActiveDocumentSuppressions :many
+SELECT id, document_id, fact_key, value_fingerprint, reason, created_by, active, created_at, lifted_at
+FROM document_fact_suppressions
+WHERE document_id = $1
+  AND active = true
+ORDER BY id
+`
+
+func (q *Queries) ListActiveDocumentSuppressions(ctx context.Context, documentID string) ([]DocumentFactSuppression, error) {
+	rows, err := q.db.Query(ctx, listActiveDocumentSuppressions, documentID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DocumentFactSuppression{}
+	for rows.Next() {
+		var i DocumentFactSuppression
+		if err := rows.Scan(
+			&i.ID,
+			&i.DocumentID,
+			&i.FactKey,
+			&i.ValueFingerprint,
+			&i.Reason,
+			&i.CreatedBy,
+			&i.Active,
+			&i.CreatedAt,
+			&i.LiftedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActiveDocumentSuppressionsByDocIDs = `-- name: ListActiveDocumentSuppressionsByDocIDs :many
+SELECT id, document_id, fact_key, value_fingerprint, reason, created_by, active, created_at, lifted_at
+FROM document_fact_suppressions
+WHERE document_id = ANY($1::text[])
+  AND active = true
+ORDER BY document_id, id
+`
+
+func (q *Queries) ListActiveDocumentSuppressionsByDocIDs(ctx context.Context, dollar_1 []string) ([]DocumentFactSuppression, error) {
+	rows, err := q.db.Query(ctx, listActiveDocumentSuppressionsByDocIDs, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []DocumentFactSuppression{}
+	for rows.Next() {
+		var i DocumentFactSuppression
+		if err := rows.Scan(
+			&i.ID,
+			&i.DocumentID,
+			&i.FactKey,
+			&i.ValueFingerprint,
+			&i.Reason,
+			&i.CreatedBy,
+			&i.Active,
+			&i.CreatedAt,
+			&i.LiftedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -465,6 +722,83 @@ func (q *Queries) ListDocumentFactHistory(ctx context.Context, documentID string
 	return items, nil
 }
 
+const listDocumentFactHistoryByDocIDs = `-- name: ListDocumentFactHistoryByDocIDs :many
+SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
+    value_text, value_num, value_bool, value_unit,
+    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
+    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+FROM document_facts
+WHERE document_id = ANY($1::text[])
+  AND ($2::text[] IS NULL OR fact_key = ANY($2::text[]))
+ORDER BY document_id, valid_from DESC, id DESC
+`
+
+type ListDocumentFactHistoryByDocIDsParams struct {
+	DocumentIds []string `json:"document_ids"`
+	FactKeys    []string `json:"fact_keys"`
+}
+
+type ListDocumentFactHistoryByDocIDsRow struct {
+	ID                int64              `json:"id"`
+	DocumentID        string             `json:"document_id"`
+	FactKey           string             `json:"fact_key"`
+	FactType          string             `json:"fact_type"`
+	Polarity          string             `json:"polarity"`
+	ValueFingerprint  string             `json:"value_fingerprint"`
+	ValueText         pgtype.Text        `json:"value_text"`
+	ValueNum          pgtype.Float8      `json:"value_num"`
+	ValueBool         pgtype.Bool        `json:"value_bool"`
+	ValueUnit         pgtype.Text        `json:"value_unit"`
+	Lat               interface{}        `json:"lat"`
+	Lon               interface{}        `json:"lon"`
+	ValueJson         []byte             `json:"value_json"`
+	Confidence        float64            `json:"confidence"`
+	ValidFrom         pgtype.Timestamptz `json:"valid_from"`
+	ValidTo           pgtype.Timestamptz `json:"valid_to"`
+	InvalidatedReason pgtype.Text        `json:"invalidated_reason"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) ListDocumentFactHistoryByDocIDs(ctx context.Context, arg ListDocumentFactHistoryByDocIDsParams) ([]ListDocumentFactHistoryByDocIDsRow, error) {
+	rows, err := q.db.Query(ctx, listDocumentFactHistoryByDocIDs, arg.DocumentIds, arg.FactKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDocumentFactHistoryByDocIDsRow{}
+	for rows.Next() {
+		var i ListDocumentFactHistoryByDocIDsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.DocumentID,
+			&i.FactKey,
+			&i.FactType,
+			&i.Polarity,
+			&i.ValueFingerprint,
+			&i.ValueText,
+			&i.ValueNum,
+			&i.ValueBool,
+			&i.ValueUnit,
+			&i.Lat,
+			&i.Lon,
+			&i.ValueJson,
+			&i.Confidence,
+			&i.ValidFrom,
+			&i.ValidTo,
+			&i.InvalidatedReason,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDocumentFactsAsOf = `-- name: ListDocumentFactsAsOf :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
@@ -543,6 +877,86 @@ func (q *Queries) ListDocumentFactsAsOf(ctx context.Context, arg ListDocumentFac
 	return items, nil
 }
 
+const listDocumentFactsAsOfByDocIDs = `-- name: ListDocumentFactsAsOfByDocIDs :many
+SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
+    value_text, value_num, value_bool, value_unit,
+    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
+    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+FROM document_facts
+WHERE document_id = ANY($1::text[])
+  AND valid_from <= $2::timestamptz
+  AND (valid_to IS NULL OR valid_to > $2::timestamptz)
+  AND ($3::text[] IS NULL OR fact_key = ANY($3::text[]))
+ORDER BY document_id, fact_key, id
+`
+
+type ListDocumentFactsAsOfByDocIDsParams struct {
+	DocumentIds []string           `json:"document_ids"`
+	AsOf        pgtype.Timestamptz `json:"as_of"`
+	FactKeys    []string           `json:"fact_keys"`
+}
+
+type ListDocumentFactsAsOfByDocIDsRow struct {
+	ID                int64              `json:"id"`
+	DocumentID        string             `json:"document_id"`
+	FactKey           string             `json:"fact_key"`
+	FactType          string             `json:"fact_type"`
+	Polarity          string             `json:"polarity"`
+	ValueFingerprint  string             `json:"value_fingerprint"`
+	ValueText         pgtype.Text        `json:"value_text"`
+	ValueNum          pgtype.Float8      `json:"value_num"`
+	ValueBool         pgtype.Bool        `json:"value_bool"`
+	ValueUnit         pgtype.Text        `json:"value_unit"`
+	Lat               interface{}        `json:"lat"`
+	Lon               interface{}        `json:"lon"`
+	ValueJson         []byte             `json:"value_json"`
+	Confidence        float64            `json:"confidence"`
+	ValidFrom         pgtype.Timestamptz `json:"valid_from"`
+	ValidTo           pgtype.Timestamptz `json:"valid_to"`
+	InvalidatedReason pgtype.Text        `json:"invalidated_reason"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+}
+
+func (q *Queries) ListDocumentFactsAsOfByDocIDs(ctx context.Context, arg ListDocumentFactsAsOfByDocIDsParams) ([]ListDocumentFactsAsOfByDocIDsRow, error) {
+	rows, err := q.db.Query(ctx, listDocumentFactsAsOfByDocIDs, arg.DocumentIds, arg.AsOf, arg.FactKeys)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDocumentFactsAsOfByDocIDsRow{}
+	for rows.Next() {
+		var i ListDocumentFactsAsOfByDocIDsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.DocumentID,
+			&i.FactKey,
+			&i.FactType,
+			&i.Polarity,
+			&i.ValueFingerprint,
+			&i.ValueText,
+			&i.ValueNum,
+			&i.ValueBool,
+			&i.ValueUnit,
+			&i.Lat,
+			&i.Lon,
+			&i.ValueJson,
+			&i.Confidence,
+			&i.ValidFrom,
+			&i.ValidTo,
+			&i.InvalidatedReason,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listEvidencesByDocumentFactIDs = `-- name: ListEvidencesByDocumentFactIDs :many
 SELECT id, document_fact_id, document_id, revision_id, content_hash, content_fact_id,
     profile_name, profile_version, extractor, excerpt, active, created_at, revoked_at, revoked_reason
@@ -586,6 +1000,62 @@ func (q *Queries) ListEvidencesByDocumentFactIDs(ctx context.Context, dollar_1 [
 	return items, nil
 }
 
+const listPrimaryEvidenceSourcesByFactIDs = `-- name: ListPrimaryEvidenceSourcesByFactIDs :many
+SELECT DISTINCT ON (fe.document_fact_id)
+       fe.document_fact_id,
+       fe.content_hash,
+       fe.excerpt,
+       c.kind AS content_kind,
+       c.media_ref
+FROM fact_evidences fe
+LEFT JOIN contents c ON c.content_hash = fe.content_hash
+WHERE fe.document_fact_id = ANY($1::bigint[])
+  AND ($2::bool OR fe.active = true)
+ORDER BY fe.document_fact_id,
+         fe.active DESC,
+         CASE WHEN c.kind = 'image' THEN 0 WHEN fe.content_hash IS NOT NULL THEN 1 ELSE 2 END,
+         fe.id ASC
+`
+
+type ListPrimaryEvidenceSourcesByFactIDsParams struct {
+	Column1        []int64 `json:"column_1"`
+	IncludeRevoked bool    `json:"include_revoked"`
+}
+
+type ListPrimaryEvidenceSourcesByFactIDsRow struct {
+	DocumentFactID int64       `json:"document_fact_id"`
+	ContentHash    pgtype.Text `json:"content_hash"`
+	Excerpt        pgtype.Text `json:"excerpt"`
+	ContentKind    pgtype.Text `json:"content_kind"`
+	MediaRef       pgtype.Text `json:"media_ref"`
+}
+
+func (q *Queries) ListPrimaryEvidenceSourcesByFactIDs(ctx context.Context, arg ListPrimaryEvidenceSourcesByFactIDsParams) ([]ListPrimaryEvidenceSourcesByFactIDsRow, error) {
+	rows, err := q.db.Query(ctx, listPrimaryEvidenceSourcesByFactIDs, arg.Column1, arg.IncludeRevoked)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListPrimaryEvidenceSourcesByFactIDsRow{}
+	for rows.Next() {
+		var i ListPrimaryEvidenceSourcesByFactIDsRow
+		if err := rows.Scan(
+			&i.DocumentFactID,
+			&i.ContentHash,
+			&i.Excerpt,
+			&i.ContentKind,
+			&i.MediaRef,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const revokeAllDocumentEvidences = `-- name: RevokeAllDocumentEvidences :execrows
 UPDATE fact_evidences
 SET active = false,
@@ -602,6 +1072,39 @@ type RevokeAllDocumentEvidencesParams struct {
 
 func (q *Queries) RevokeAllDocumentEvidences(ctx context.Context, arg RevokeAllDocumentEvidencesParams) (int64, error) {
 	result, err := q.db.Exec(ctx, revokeAllDocumentEvidences, arg.DocumentID, arg.RevokedReason)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const revokeCompetingEvidencesForKeys = `-- name: RevokeCompetingEvidencesForKeys :execrows
+UPDATE fact_evidences fe
+SET active = false,
+    revoked_at = now(),
+    revoked_reason = $1
+FROM document_facts df
+WHERE fe.document_fact_id = df.id
+  AND fe.document_id = $2
+  AND fe.active = true
+  AND fe.profile_name <> $3
+  AND df.fact_key = ANY($4::text[])
+`
+
+type RevokeCompetingEvidencesForKeysParams struct {
+	RevokedReason   pgtype.Text `json:"revoked_reason"`
+	DocumentID      string      `json:"document_id"`
+	ExcludedProfile string      `json:"excluded_profile"`
+	FactKeys        []string    `json:"fact_keys"`
+}
+
+func (q *Queries) RevokeCompetingEvidencesForKeys(ctx context.Context, arg RevokeCompetingEvidencesForKeysParams) (int64, error) {
+	result, err := q.db.Exec(ctx, revokeCompetingEvidencesForKeys,
+		arg.RevokedReason,
+		arg.DocumentID,
+		arg.ExcludedProfile,
+		arg.FactKeys,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -626,6 +1129,98 @@ type RevokeEvidencesByContentHashesParams struct {
 
 func (q *Queries) RevokeEvidencesByContentHashes(ctx context.Context, arg RevokeEvidencesByContentHashesParams) (int64, error) {
 	result, err := q.db.Exec(ctx, revokeEvidencesByContentHashes, arg.DocumentID, arg.Column2, arg.RevokedReason)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const revokeEvidencesByProfileAndKeys = `-- name: RevokeEvidencesByProfileAndKeys :execrows
+UPDATE fact_evidences fe
+SET active = false,
+    revoked_at = now(),
+    revoked_reason = $1
+FROM document_facts df
+WHERE fe.document_fact_id = df.id
+  AND fe.document_id = $2
+  AND fe.active = true
+  AND fe.profile_name = $3
+  AND ($4::text[] IS NULL OR df.fact_key = ANY($4::text[]))
+`
+
+type RevokeEvidencesByProfileAndKeysParams struct {
+	RevokedReason pgtype.Text `json:"revoked_reason"`
+	DocumentID    string      `json:"document_id"`
+	ProfileName   string      `json:"profile_name"`
+	FactKeys      []string    `json:"fact_keys"`
+}
+
+func (q *Queries) RevokeEvidencesByProfileAndKeys(ctx context.Context, arg RevokeEvidencesByProfileAndKeysParams) (int64, error) {
+	result, err := q.db.Exec(ctx, revokeEvidencesByProfileAndKeys,
+		arg.RevokedReason,
+		arg.DocumentID,
+		arg.ProfileName,
+		arg.FactKeys,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const revokeEvidencesForSuppressedFact = `-- name: RevokeEvidencesForSuppressedFact :execrows
+UPDATE fact_evidences fe
+SET active = false,
+    revoked_at = now(),
+    revoked_reason = $1
+FROM document_facts df
+WHERE fe.document_fact_id = df.id
+  AND fe.document_id = $2
+  AND fe.active = true
+  AND df.fact_key = $3
+  AND ($4::text IS NULL OR df.value_fingerprint = $4::text)
+`
+
+type RevokeEvidencesForSuppressedFactParams struct {
+	RevokedReason    pgtype.Text `json:"revoked_reason"`
+	DocumentID       string      `json:"document_id"`
+	FactKey          string      `json:"fact_key"`
+	ValueFingerprint pgtype.Text `json:"value_fingerprint"`
+}
+
+func (q *Queries) RevokeEvidencesForSuppressedFact(ctx context.Context, arg RevokeEvidencesForSuppressedFactParams) (int64, error) {
+	result, err := q.db.Exec(ctx, revokeEvidencesForSuppressedFact,
+		arg.RevokedReason,
+		arg.DocumentID,
+		arg.FactKey,
+		arg.ValueFingerprint,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const revokeSupersededDeterministicEvidences = `-- name: RevokeSupersededDeterministicEvidences :execrows
+UPDATE fact_evidences
+SET active = false,
+    revoked_at = now(),
+    revoked_reason = $3
+WHERE document_id = $1
+  AND active = true
+  AND profile_name = 'deterministic'
+  AND content_hash IS NULL
+  AND revision_id <> $2
+`
+
+type RevokeSupersededDeterministicEvidencesParams struct {
+	DocumentID    string      `json:"document_id"`
+	RevisionID    int64       `json:"revision_id"`
+	RevokedReason pgtype.Text `json:"revoked_reason"`
+}
+
+func (q *Queries) RevokeSupersededDeterministicEvidences(ctx context.Context, arg RevokeSupersededDeterministicEvidencesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, revokeSupersededDeterministicEvidences, arg.DocumentID, arg.RevisionID, arg.RevokedReason)
 	if err != nil {
 		return 0, err
 	}
@@ -903,6 +1498,84 @@ func (q *Queries) UpsertContentFact(ctx context.Context, arg UpsertContentFactPa
 		&i.Extractor,
 		&i.Excerpt,
 		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const upsertDocumentKeySuppression = `-- name: UpsertDocumentKeySuppression :one
+INSERT INTO document_fact_suppressions (document_id, fact_key, value_fingerprint, reason, created_by, active)
+VALUES ($1, $2, NULL, $3, $4, true)
+ON CONFLICT (document_id, fact_key) WHERE active = true AND value_fingerprint IS NULL DO UPDATE
+SET reason = EXCLUDED.reason,
+    created_by = EXCLUDED.created_by
+RETURNING id, document_id, fact_key, value_fingerprint, reason, created_by, active, created_at, lifted_at
+`
+
+type UpsertDocumentKeySuppressionParams struct {
+	DocumentID string `json:"document_id"`
+	FactKey    string `json:"fact_key"`
+	Reason     string `json:"reason"`
+	CreatedBy  string `json:"created_by"`
+}
+
+func (q *Queries) UpsertDocumentKeySuppression(ctx context.Context, arg UpsertDocumentKeySuppressionParams) (DocumentFactSuppression, error) {
+	row := q.db.QueryRow(ctx, upsertDocumentKeySuppression,
+		arg.DocumentID,
+		arg.FactKey,
+		arg.Reason,
+		arg.CreatedBy,
+	)
+	var i DocumentFactSuppression
+	err := row.Scan(
+		&i.ID,
+		&i.DocumentID,
+		&i.FactKey,
+		&i.ValueFingerprint,
+		&i.Reason,
+		&i.CreatedBy,
+		&i.Active,
+		&i.CreatedAt,
+		&i.LiftedAt,
+	)
+	return i, err
+}
+
+const upsertDocumentValueSuppression = `-- name: UpsertDocumentValueSuppression :one
+INSERT INTO document_fact_suppressions (document_id, fact_key, value_fingerprint, reason, created_by, active)
+VALUES ($1, $2, $3, $4, $5, true)
+ON CONFLICT (document_id, fact_key, value_fingerprint) WHERE active = true AND value_fingerprint IS NOT NULL DO UPDATE
+SET reason = EXCLUDED.reason,
+    created_by = EXCLUDED.created_by
+RETURNING id, document_id, fact_key, value_fingerprint, reason, created_by, active, created_at, lifted_at
+`
+
+type UpsertDocumentValueSuppressionParams struct {
+	DocumentID       string      `json:"document_id"`
+	FactKey          string      `json:"fact_key"`
+	ValueFingerprint pgtype.Text `json:"value_fingerprint"`
+	Reason           string      `json:"reason"`
+	CreatedBy        string      `json:"created_by"`
+}
+
+func (q *Queries) UpsertDocumentValueSuppression(ctx context.Context, arg UpsertDocumentValueSuppressionParams) (DocumentFactSuppression, error) {
+	row := q.db.QueryRow(ctx, upsertDocumentValueSuppression,
+		arg.DocumentID,
+		arg.FactKey,
+		arg.ValueFingerprint,
+		arg.Reason,
+		arg.CreatedBy,
+	)
+	var i DocumentFactSuppression
+	err := row.Scan(
+		&i.ID,
+		&i.DocumentID,
+		&i.FactKey,
+		&i.ValueFingerprint,
+		&i.Reason,
+		&i.CreatedBy,
+		&i.Active,
+		&i.CreatedAt,
+		&i.LiftedAt,
 	)
 	return i, err
 }
