@@ -104,3 +104,34 @@ WHERE status = 'pending'
   AND attempts < max_attempts
   AND job_kind = 'extract_facts'
 ORDER BY profile_name, profile_version;
+
+-- name: ListExtractionBatches :many
+SELECT b.id, b.provider_batch_id, b.input_file_id, b.output_file_id,
+       b.profile_name, b.profile_version, b.model, b.status, b.last_error,
+       b.created_at, b.updated_at, b.imported_at,
+       (SELECT COUNT(*) FROM extraction_batch_items bi WHERE bi.batch_id = b.id)::bigint AS item_count
+FROM extraction_batches b
+WHERE (sqlc.narg('status')::text IS NULL OR b.status = sqlc.narg('status')::text)
+  AND (sqlc.narg('profile_name')::text IS NULL OR b.profile_name = sqlc.narg('profile_name')::text)
+ORDER BY b.id DESC
+LIMIT sqlc.arg('limit_rows')::int
+OFFSET sqlc.arg('offset_rows')::int;
+
+-- name: CountExtractionBatchesByStatus :many
+SELECT status, COUNT(*)::bigint AS count
+FROM extraction_batches
+WHERE (sqlc.narg('profile_name')::text IS NULL OR profile_name = sqlc.narg('profile_name')::text)
+GROUP BY status;
+
+-- name: GetExtractionBatch :one
+SELECT id, provider_batch_id, input_file_id, output_file_id,
+       profile_name, profile_version, model, status, last_error,
+       created_at, updated_at, imported_at
+FROM extraction_batches
+WHERE id = $1;
+
+-- name: CountExtractionBatchItemsByStatus :many
+SELECT status, COUNT(*)::bigint AS count
+FROM extraction_batch_items
+WHERE batch_id = $1
+GROUP BY status;

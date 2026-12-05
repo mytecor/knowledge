@@ -210,6 +210,55 @@ func TestEmbeddingWorker_IdleBackfill(t *testing.T) {
 	}
 }
 
+func TestEmbeddingWorker_CancelledJobNotReEnqueuedByIdleBackfill(t *testing.T) {
+	svc, _ := openTestService(t)
+	ctx := context.Background()
+
+	svc.SetEmbeddingConfig("embedding-gemma", 4)
+	_, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+		DocumentID:     "cancel-embed-doc",
+		SourceRevision: "r1",
+		Contents: []knowledge.ContentInput{
+			{ContentHash: "c1", Kind: knowledge.ContentKindText, TextBody: "Balcony"},
+		},
+		DeterministicFacts: []knowledge.FactInput{
+			{ContentHash: "c1", FactKey: "feature", FactType: knowledge.FactTypeStatement, ValueText: strPtr("balcony")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+
+	jobsRes, err := svc.ListJobs(ctx, knowledge.ListJobsFilter{JobKind: "embed_fact", Status: "pending"})
+	if err != nil || len(jobsRes.Jobs) != 1 {
+		t.Fatalf("expected 1 pending embed_fact job, got %+v err=%v", jobsRes, err)
+	}
+
+	if _, err := svc.CancelJob(ctx, jobsRes.Jobs[0].ID, "skip embedding"); err != nil {
+		t.Fatalf("cancel embed_fact job: %v", err)
+	}
+
+	embedder := &fakeFactEmbedder{}
+	worker := knowledge.NewEmbeddingWorker(svc, embedder, nil, knowledge.EmbeddingWorkerConfig{
+		Model: "embedding-gemma",
+		Dims:  4,
+	})
+
+	n, err := worker.ProcessBatch(ctx)
+	if err != nil || n != 0 {
+		t.Fatalf("expected cancelled embed_fact job to stay cancelled on idle pass, got n=%d err=%v", n, err)
+	}
+
+	// Explicit retry brings it back to pending so the worker processes it.
+	if _, err := svc.RetryJob(ctx, jobsRes.Jobs[0].ID); err != nil {
+		t.Fatalf("retry cancelled embed_fact job: %v", err)
+	}
+	n, err = worker.ProcessBatch(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("expected retried embed_fact job to process, got n=%d err=%v", n, err)
+	}
+}
+
 func TestEmbeddingWorker_RetryAndSingleItemFallback(t *testing.T) {
 	svc, _ := openTestService(t)
 	ctx := context.Background()

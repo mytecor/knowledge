@@ -91,6 +91,70 @@ func (q *Queries) ClaimBatchCandidateJobs(ctx context.Context, arg ClaimBatchCan
 	return items, nil
 }
 
+const countExtractionBatchItemsByStatus = `-- name: CountExtractionBatchItemsByStatus :many
+SELECT status, COUNT(*)::bigint AS count
+FROM extraction_batch_items
+WHERE batch_id = $1
+GROUP BY status
+`
+
+type CountExtractionBatchItemsByStatusRow struct {
+	Status string `json:"status"`
+	Count  int64  `json:"count"`
+}
+
+func (q *Queries) CountExtractionBatchItemsByStatus(ctx context.Context, batchID int64) ([]CountExtractionBatchItemsByStatusRow, error) {
+	rows, err := q.db.Query(ctx, countExtractionBatchItemsByStatus, batchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CountExtractionBatchItemsByStatusRow{}
+	for rows.Next() {
+		var i CountExtractionBatchItemsByStatusRow
+		if err := rows.Scan(&i.Status, &i.Count); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const countExtractionBatchesByStatus = `-- name: CountExtractionBatchesByStatus :many
+SELECT status, COUNT(*)::bigint AS count
+FROM extraction_batches
+WHERE ($1::text IS NULL OR profile_name = $1::text)
+GROUP BY status
+`
+
+type CountExtractionBatchesByStatusRow struct {
+	Status string `json:"status"`
+	Count  int64  `json:"count"`
+}
+
+func (q *Queries) CountExtractionBatchesByStatus(ctx context.Context, profileName pgtype.Text) ([]CountExtractionBatchesByStatusRow, error) {
+	rows, err := q.db.Query(ctx, countExtractionBatchesByStatus, profileName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CountExtractionBatchesByStatusRow{}
+	for rows.Next() {
+		var i CountExtractionBatchesByStatusRow
+		if err := rows.Scan(&i.Status, &i.Count); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const createExtractionBatch = `-- name: CreateExtractionBatch :one
 INSERT INTO extraction_batches (profile_name, profile_version, model, status)
 VALUES ($1, $2, $3, 'collecting')
@@ -106,6 +170,34 @@ type CreateExtractionBatchParams struct {
 
 func (q *Queries) CreateExtractionBatch(ctx context.Context, arg CreateExtractionBatchParams) (ExtractionBatch, error) {
 	row := q.db.QueryRow(ctx, createExtractionBatch, arg.ProfileName, arg.ProfileVersion, arg.Model)
+	var i ExtractionBatch
+	err := row.Scan(
+		&i.ID,
+		&i.ProviderBatchID,
+		&i.InputFileID,
+		&i.OutputFileID,
+		&i.ProfileName,
+		&i.ProfileVersion,
+		&i.Model,
+		&i.Status,
+		&i.LastError,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.ImportedAt,
+	)
+	return i, err
+}
+
+const getExtractionBatch = `-- name: GetExtractionBatch :one
+SELECT id, provider_batch_id, input_file_id, output_file_id,
+       profile_name, profile_version, model, status, last_error,
+       created_at, updated_at, imported_at
+FROM extraction_batches
+WHERE id = $1
+`
+
+func (q *Queries) GetExtractionBatch(ctx context.Context, id int64) (ExtractionBatch, error) {
+	row := q.db.QueryRow(ctx, getExtractionBatch, id)
 	var i ExtractionBatch
 	err := row.Scan(
 		&i.ID,
@@ -214,6 +306,81 @@ func (q *Queries) ListExtractionBatchItems(ctx context.Context, batchID int64) (
 			&i.RequestBody,
 			&i.Status,
 			&i.LastError,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listExtractionBatches = `-- name: ListExtractionBatches :many
+SELECT b.id, b.provider_batch_id, b.input_file_id, b.output_file_id,
+       b.profile_name, b.profile_version, b.model, b.status, b.last_error,
+       b.created_at, b.updated_at, b.imported_at,
+       (SELECT COUNT(*) FROM extraction_batch_items bi WHERE bi.batch_id = b.id)::bigint AS item_count
+FROM extraction_batches b
+WHERE ($1::text IS NULL OR b.status = $1::text)
+  AND ($2::text IS NULL OR b.profile_name = $2::text)
+ORDER BY b.id DESC
+LIMIT $4::int
+OFFSET $3::int
+`
+
+type ListExtractionBatchesParams struct {
+	Status      pgtype.Text `json:"status"`
+	ProfileName pgtype.Text `json:"profile_name"`
+	OffsetRows  int32       `json:"offset_rows"`
+	LimitRows   int32       `json:"limit_rows"`
+}
+
+type ListExtractionBatchesRow struct {
+	ID              int64              `json:"id"`
+	ProviderBatchID pgtype.Text        `json:"provider_batch_id"`
+	InputFileID     pgtype.Text        `json:"input_file_id"`
+	OutputFileID    pgtype.Text        `json:"output_file_id"`
+	ProfileName     string             `json:"profile_name"`
+	ProfileVersion  int32              `json:"profile_version"`
+	Model           string             `json:"model"`
+	Status          string             `json:"status"`
+	LastError       pgtype.Text        `json:"last_error"`
+	CreatedAt       pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt       pgtype.Timestamptz `json:"updated_at"`
+	ImportedAt      pgtype.Timestamptz `json:"imported_at"`
+	ItemCount       int64              `json:"item_count"`
+}
+
+func (q *Queries) ListExtractionBatches(ctx context.Context, arg ListExtractionBatchesParams) ([]ListExtractionBatchesRow, error) {
+	rows, err := q.db.Query(ctx, listExtractionBatches,
+		arg.Status,
+		arg.ProfileName,
+		arg.OffsetRows,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListExtractionBatchesRow{}
+	for rows.Next() {
+		var i ListExtractionBatchesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ProviderBatchID,
+			&i.InputFileID,
+			&i.OutputFileID,
+			&i.ProfileName,
+			&i.ProfileVersion,
+			&i.Model,
+			&i.Status,
+			&i.LastError,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+			&i.ImportedAt,
+			&i.ItemCount,
 		); err != nil {
 			return nil, err
 		}

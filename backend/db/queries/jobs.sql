@@ -201,7 +201,7 @@ WITH candidates AS (
             AND j.document_fact_id = df.id
             AND j.profile_name = sqlc.arg('model')::text
             AND j.profile_version = sqlc.arg('dims')::int
-            AND j.status IN ('pending', 'running', 'failed')
+            AND j.status IN ('pending', 'running', 'failed', 'cancelled')
       )
     ORDER BY df.id ASC
     LIMIT sqlc.arg('limit_rows')::int
@@ -238,3 +238,92 @@ WHERE (sqlc.narg('job_kind')::text IS NULL OR job_kind = sqlc.narg('job_kind')::
   AND (sqlc.narg('document_id')::text IS NULL OR document_id = sqlc.narg('document_id')::text)
   AND (sqlc.narg('profile_name')::text IS NULL OR profile_name = sqlc.narg('profile_name')::text)
 GROUP BY status;
+
+-- name: GetExtractionJob :one
+SELECT id, job_kind, content_hash, document_id, revision_id, document_fact_id,
+       profile_name, profile_version, status, attempts, max_attempts,
+       last_error, dedupe_key, batch_id, next_run_at, locked_until, created_at, updated_at
+FROM extraction_jobs
+WHERE id = $1;
+
+-- name: RetryExtractionJobByID :one
+UPDATE extraction_jobs
+SET status = 'pending',
+    attempts = 0,
+    last_error = NULL,
+    locked_until = NULL,
+    batch_id = NULL,
+    next_run_at = now(),
+    updated_at = now()
+WHERE id = $1
+  AND status IN ('failed', 'cancelled')
+RETURNING id, job_kind, content_hash, document_id, revision_id, document_fact_id,
+          profile_name, profile_version, status, attempts, max_attempts,
+          last_error, dedupe_key, batch_id, next_run_at, locked_until, created_at, updated_at;
+
+-- name: CancelExtractionJobByID :one
+UPDATE extraction_jobs
+SET status = 'cancelled',
+    locked_until = NULL,
+    last_error = COALESCE(NULLIF(sqlc.arg('reason')::text, ''), 'cancelled by operator'),
+    updated_at = now()
+WHERE id = $1
+  AND status = 'pending'
+RETURNING id, job_kind, content_hash, document_id, revision_id, document_fact_id,
+          profile_name, profile_version, status, attempts, max_attempts,
+          last_error, dedupe_key, batch_id, next_run_at, locked_until, created_at, updated_at;
+
+-- name: BulkRetryExtractionJobs :many
+WITH eligible AS (
+    SELECT DISTINCT ON (j.dedupe_key) j.id
+    FROM extraction_jobs j
+    WHERE j.status = sqlc.arg('status')::text
+      AND (sqlc.narg('job_kind')::text IS NULL OR j.job_kind = sqlc.narg('job_kind')::text)
+      AND (sqlc.narg('document_id')::text IS NULL OR j.document_id = sqlc.narg('document_id')::text)
+      AND (sqlc.narg('profile_name')::text IS NULL OR j.profile_name = sqlc.narg('profile_name')::text)
+      AND NOT EXISTS (
+          SELECT 1
+          FROM extraction_jobs active
+          WHERE active.dedupe_key = j.dedupe_key
+            AND active.status IN ('pending', 'running', 'batched')
+      )
+    ORDER BY j.dedupe_key, j.id DESC
+),
+limited AS (
+    SELECT id
+    FROM eligible
+    ORDER BY id DESC
+    LIMIT sqlc.arg('limit_rows')::int
+)
+UPDATE extraction_jobs j
+SET status = 'pending',
+    attempts = 0,
+    last_error = NULL,
+    locked_until = NULL,
+    batch_id = NULL,
+    next_run_at = now(),
+    updated_at = now()
+FROM limited
+WHERE j.id = limited.id
+RETURNING j.id;
+
+-- name: BulkCancelExtractionJobs :many
+WITH candidates AS (
+    SELECT j.id
+    FROM extraction_jobs j
+    WHERE j.status = 'pending'
+      AND (sqlc.narg('job_kind')::text IS NULL OR j.job_kind = sqlc.narg('job_kind')::text)
+      AND (sqlc.narg('document_id')::text IS NULL OR j.document_id = sqlc.narg('document_id')::text)
+      AND (sqlc.narg('profile_name')::text IS NULL OR j.profile_name = sqlc.narg('profile_name')::text)
+    ORDER BY j.id DESC
+    FOR UPDATE SKIP LOCKED
+    LIMIT sqlc.arg('limit_rows')::int
+)
+UPDATE extraction_jobs j
+SET status = 'cancelled',
+    locked_until = NULL,
+    last_error = COALESCE(NULLIF(sqlc.arg('reason')::text, ''), 'cancelled by operator'),
+    updated_at = now()
+FROM candidates
+WHERE j.id = candidates.id
+RETURNING j.id;

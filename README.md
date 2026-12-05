@@ -13,10 +13,14 @@ The core `knowledge` service is built with Go, PostgreSQL (`PostGIS` + `pgvector
 - `POST /v1/extractions` — apply asynchronous extraction results (with stale-revision protection)
 - `PUT /v1/profiles`, `GET /v1/profiles` — manage versioned Extraction Profiles (`gliner`, `llm`, `vlm`, `json_rules`)
 - `POST /v1/profiles/{name}/{version}/backfill` — trigger explicit backfill for a profile over existing active documents (with zero-downtime version replacement)
-- `POST /v1/embeddings` — store fact and content embeddings (`pgvector`)
+- `POST /v1/embeddings` — store fact vector embeddings (`pgvector`)
 - `POST /v1/search` — search with exact typed filters, spatial (`PostGIS`), vector (`pgvector`), temporal (`as_of`), and three-valued boolean logic (`matched` / `not_matched` / `unknown`)
+- `POST /v1/search/parse` — parse a natural-language query into a recursive boolean `QueryAST`
 - `GET /v1/events?after=<seq>&limit=<n>` — stateless cursor-based HTTP event stream (consumers manage their own cursors)
-- `GET /v1/jobs` — inspect `extraction_jobs` queue with filters (`status`, `job_kind`, `document_id`, `profile_name`, `limit`, `offset`) and status counts
+- `GET /v1/jobs`, `GET /v1/jobs/{id}` — inspect `extraction_jobs` queue with filters (`status`, `job_kind`, `document_id`, `profile_name`, `limit`, `offset`) and status counts
+- `POST /v1/jobs/{id}/retry`, `POST /v1/jobs/retry` — retry `failed` or `cancelled` jobs (single or filtered bulk)
+- `POST /v1/jobs/{id}/cancel`, `POST /v1/jobs/cancel` — cancel `pending` jobs (single or filtered bulk)
+- `GET /v1/batches`, `GET /v1/batches/{id}` — inspect `extraction_batches` and their items (`?include_requests=true`)
 
 ## Local Setup
 

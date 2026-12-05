@@ -54,7 +54,6 @@ erDiagram
     documents ||--o{ document_facts : "valid_from / valid_to"
     document_facts ||--o{ fact_evidences : "evidences"
     document_facts ||--o{ embeddings : "pgvector"
-    contents ||--o{ embeddings : "pgvector"
 ```
 
 ### 2.3. Extraction Queue, Batches, and Events
@@ -123,10 +122,13 @@ stateDiagram-v2
     [*] --> pending
     pending --> running : sync (60s lease)
     pending --> batched : batch
+    pending --> cancelled : operator cancel
+    cancelled --> pending : operator retry
     running --> completed
     running --> stale
     running --> pending : retry / lease expired
     running --> failed : 4xx / max_attempts
+    failed --> pending : operator retry
     batched --> completed
     batched --> stale
     batched --> pending : item or batch failure
@@ -213,11 +215,14 @@ sequenceDiagram
 | `POST /v1/extractions` | Apply external extraction results (with stale protection) |
 | `PUT /v1/profiles`, `GET /v1/profiles` | Manage versioned Extraction Profiles (`gliner`, `llm`, `vlm`, `json_rules`) |
 | `POST /v1/profiles/{name}/{version}/backfill` | Trigger explicit backfill over existing documents (zero-downtime replacement) |
-| `POST /v1/embeddings` | Store vector embeddings |
+| `POST /v1/embeddings` | Store fact vector embeddings (`target_kind = "fact"`) |
 | `POST /v1/search` | Combined search (NL GLiNER + batch embeddings, exact, spatial, vector, temporal, 3VL) |
 | `POST /v1/search/parse` | Parse a natural-language query into a recursive boolean `QueryAST` via GLiNER2.5 |
 | `GET /v1/events` | Cursor-based event stream (`after`, `limit`, `type`, `document_id`) |
-| `GET /v1/jobs` | Inspect `extraction_jobs` queue (`status`, `job_kind`, `document_id`, `profile_name`, `limit`, `offset`) + status counts |
+| `GET /v1/jobs`, `GET /v1/jobs/{id}` | Inspect `extraction_jobs` queue (`status`, `job_kind`, `document_id`, `profile_name`, `limit`, `offset`) + status counts |
+| `POST /v1/jobs/{id}/retry`, `POST /v1/jobs/retry` | Reset `failed` / `cancelled` jobs back to `pending` (with active `dedupe_key` conflict protection) |
+| `POST /v1/jobs/{id}/cancel`, `POST /v1/jobs/cancel` | Cancel `pending` jobs (single or filtered bulk) |
+| `GET /v1/batches`, `GET /v1/batches/{id}` | Inspect `extraction_batches` (`status`, `profile_name`, `limit`, `offset`) and batch items (`?include_requests=true`) |
 
 ### Environment Variables
 | Variable | Default | Description |

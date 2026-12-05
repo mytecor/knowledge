@@ -962,9 +962,12 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 	if strings.TrimSpace(v.Model) == "" || len(v.Vector) == 0 {
 		return evalSet{}, fmt.Errorf("%w: vector.model and vector.vector are required", ErrInvalidInput)
 	}
-	kind := v.TargetKind
+	kind := strings.TrimSpace(v.TargetKind)
 	if kind == "" {
 		kind = "fact"
+	}
+	if kind != "fact" {
+		return evalSet{}, fmt.Errorf("%w: unsupported vector target_kind %q (only \"fact\" is supported)", ErrInvalidInput, v.TargetKind)
 	}
 	topK := int32(v.TopK)
 	if topK <= 0 || topK > 1000 {
@@ -974,140 +977,21 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 	dims := int32(len(v.Vector))
 
 	res := make(map[string]evalOutcome)
-	if kind == "fact" {
-		type factSimRow struct {
-			documentID     string
-			documentFactID int64
-			hasFactID      bool
-			factKey        string
-			polarity       string
-			valueText      string
-			similarity     float64
-		}
-		var simRows []factSimRow
-
-		if len(scope.candidateDocIDs) > 0 {
-			// Exact cosine similarity check over the narrowed candidate set (no ANN top_k truncation).
-			rows, err := s.queries.SearchFactEmbeddingsForDocuments(ctx, db.SearchFactEmbeddingsForDocumentsParams{
-				QueryVector:   vecStr,
-				Model:         v.Model,
-				Dims:          dims,
-				DocumentIds:   scope.candidateDocIDs,
-				Source:        scope.source,
-				MinSimilarity: v.MinSimilarity,
-			})
-			if err != nil {
-				return evalSet{}, fmt.Errorf("search fact embeddings (exact candidates): %w", err)
-			}
-			simRows = make([]factSimRow, 0, len(rows))
-			for _, r := range rows {
-				if !r.DocumentID.Valid {
-					continue
-				}
-				simRows = append(simRows, factSimRow{
-					documentID:     r.DocumentID.String,
-					documentFactID: r.DocumentFactID.Int64,
-					hasFactID:      r.DocumentFactID.Valid,
-					factKey:        r.FactKey,
-					polarity:       r.Polarity,
-					valueText:      r.ValueText.String,
-					similarity:     r.Similarity,
-				})
-			}
-		} else if dims == 768 {
-			rows, err := s.queries.SearchFactEmbeddings768(ctx, db.SearchFactEmbeddings768Params{
-				QueryVector:   vecStr,
-				Model:         v.Model,
-				Source:        scope.source,
-				MinSimilarity: v.MinSimilarity,
-				RowLimit:      topK,
-			})
-			if err != nil {
-				return evalSet{}, fmt.Errorf("search fact embeddings (768d): %w", err)
-			}
-			simRows = make([]factSimRow, 0, len(rows))
-			for _, r := range rows {
-				if !r.DocumentID.Valid {
-					continue
-				}
-				simRows = append(simRows, factSimRow{
-					documentID:     r.DocumentID.String,
-					documentFactID: r.DocumentFactID.Int64,
-					hasFactID:      r.DocumentFactID.Valid,
-					factKey:        r.FactKey,
-					polarity:       r.Polarity,
-					valueText:      r.ValueText.String,
-					similarity:     r.Similarity,
-				})
-			}
-		} else {
-			rows, err := s.queries.SearchFactEmbeddings(ctx, db.SearchFactEmbeddingsParams{
-				QueryVector:   vecStr,
-				Model:         v.Model,
-				Dims:          dims,
-				Source:        scope.source,
-				MinSimilarity: v.MinSimilarity,
-				RowLimit:      topK,
-			})
-			if err != nil {
-				return evalSet{}, fmt.Errorf("search fact embeddings: %w", err)
-			}
-			simRows = make([]factSimRow, 0, len(rows))
-			for _, r := range rows {
-				if !r.DocumentID.Valid {
-					continue
-				}
-				simRows = append(simRows, factSimRow{
-					documentID:     r.DocumentID.String,
-					documentFactID: r.DocumentFactID.Int64,
-					hasFactID:      r.DocumentFactID.Valid,
-					factKey:        r.FactKey,
-					polarity:       r.Polarity,
-					valueText:      r.ValueText.String,
-					similarity:     r.Similarity,
-				})
-			}
-		}
-
-		for _, r := range simRows {
-			sim := r.similarity
-			state := MatchMatched
-			if Polarity(r.polarity) == PolarityNegative {
-				state = MatchNotMatched
-			}
-			ev := MatchedEvidence{
-				FactKey:    r.factKey,
-				Polarity:   Polarity(r.polarity),
-				State:      state,
-				Similarity: &sim,
-				ValueText:  r.valueText,
-			}
-			if r.hasFactID {
-				ev.FactID = r.documentFactID
-			}
-			prev, exists := res[r.documentID]
-			if !exists {
-				score := 0.0
-				if state == MatchMatched {
-					score = sim
-				}
-				res[r.documentID] = evalOutcome{state: state, score: score, matches: []MatchedEvidence{ev}}
-			} else {
-				if state == MatchMatched && (prev.state != MatchMatched || sim > prev.score) {
-					prev.state = MatchMatched
-					prev.score = sim
-				}
-				prev.matches = append(prev.matches, ev)
-				res[r.documentID] = prev
-			}
-		}
-		return evalSet{docs: res, defaultState: MatchUnknown}, nil
+	type factSimRow struct {
+		documentID     string
+		documentFactID int64
+		hasFactID      bool
+		factKey        string
+		polarity       string
+		valueText      string
+		similarity     float64
 	}
+	var simRows []factSimRow
 
 	if len(scope.candidateDocIDs) > 0 {
-		rows, err := s.queries.SearchContentEmbeddingsForDocuments(ctx, db.SearchContentEmbeddingsForDocumentsParams{
+		// Exact cosine similarity check over the narrowed candidate set (no ANN top_k truncation).
+		rows, err := s.queries.SearchFactEmbeddingsForDocuments(ctx, db.SearchFactEmbeddingsForDocumentsParams{
 			QueryVector:   vecStr,
-			TargetKind:    kind,
 			Model:         v.Model,
 			Dims:          dims,
 			DocumentIds:   scope.candidateDocIDs,
@@ -1115,45 +999,108 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 			MinSimilarity: v.MinSimilarity,
 		})
 		if err != nil {
-			return evalSet{}, fmt.Errorf("search content embeddings (exact candidates): %w", err)
+			return evalSet{}, fmt.Errorf("search fact embeddings (exact candidates): %w", err)
 		}
+		simRows = make([]factSimRow, 0, len(rows))
 		for _, r := range rows {
-			sim := r.Similarity
-			res[r.DocumentID] = evalOutcome{
-				state: MatchMatched,
-				score: sim,
-				matches: []MatchedEvidence{{
-					FactKey:    kind,
-					State:      MatchMatched,
-					Similarity: &sim,
-				}},
+			if !r.DocumentID.Valid {
+				continue
 			}
+			simRows = append(simRows, factSimRow{
+				documentID:     r.DocumentID.String,
+				documentFactID: r.DocumentFactID.Int64,
+				hasFactID:      r.DocumentFactID.Valid,
+				factKey:        r.FactKey,
+				polarity:       r.Polarity,
+				valueText:      r.ValueText.String,
+				similarity:     r.Similarity,
+			})
 		}
-		return evalSet{docs: res, defaultState: MatchUnknown}, nil
+	} else if dims == 768 {
+		rows, err := s.queries.SearchFactEmbeddings768(ctx, db.SearchFactEmbeddings768Params{
+			QueryVector:   vecStr,
+			Model:         v.Model,
+			Source:        scope.source,
+			MinSimilarity: v.MinSimilarity,
+			RowLimit:      topK,
+		})
+		if err != nil {
+			return evalSet{}, fmt.Errorf("search fact embeddings (768d): %w", err)
+		}
+		simRows = make([]factSimRow, 0, len(rows))
+		for _, r := range rows {
+			if !r.DocumentID.Valid {
+				continue
+			}
+			simRows = append(simRows, factSimRow{
+				documentID:     r.DocumentID.String,
+				documentFactID: r.DocumentFactID.Int64,
+				hasFactID:      r.DocumentFactID.Valid,
+				factKey:        r.FactKey,
+				polarity:       r.Polarity,
+				valueText:      r.ValueText.String,
+				similarity:     r.Similarity,
+			})
+		}
+	} else {
+		rows, err := s.queries.SearchFactEmbeddings(ctx, db.SearchFactEmbeddingsParams{
+			QueryVector:   vecStr,
+			Model:         v.Model,
+			Dims:          dims,
+			Source:        scope.source,
+			MinSimilarity: v.MinSimilarity,
+			RowLimit:      topK,
+		})
+		if err != nil {
+			return evalSet{}, fmt.Errorf("search fact embeddings: %w", err)
+		}
+		simRows = make([]factSimRow, 0, len(rows))
+		for _, r := range rows {
+			if !r.DocumentID.Valid {
+				continue
+			}
+			simRows = append(simRows, factSimRow{
+				documentID:     r.DocumentID.String,
+				documentFactID: r.DocumentFactID.Int64,
+				hasFactID:      r.DocumentFactID.Valid,
+				factKey:        r.FactKey,
+				polarity:       r.Polarity,
+				valueText:      r.ValueText.String,
+				similarity:     r.Similarity,
+			})
+		}
 	}
 
-	rows, err := s.queries.SearchContentEmbeddings(ctx, db.SearchContentEmbeddingsParams{
-		QueryVector:   vecStr,
-		TargetKind:    kind,
-		Model:         v.Model,
-		Dims:          dims,
-		Source:        scope.source,
-		MinSimilarity: v.MinSimilarity,
-		RowLimit:      topK,
-	})
-	if err != nil {
-		return evalSet{}, fmt.Errorf("search content embeddings: %w", err)
-	}
-	for _, r := range rows {
-		sim := r.Similarity
-		res[r.DocumentID] = evalOutcome{
-			state: MatchMatched,
-			score: sim,
-			matches: []MatchedEvidence{{
-				FactKey:    kind,
-				State:      MatchMatched,
-				Similarity: &sim,
-			}},
+	for _, r := range simRows {
+		sim := r.similarity
+		state := MatchMatched
+		if Polarity(r.polarity) == PolarityNegative {
+			state = MatchNotMatched
+		}
+		ev := MatchedEvidence{
+			FactKey:    r.factKey,
+			Polarity:   Polarity(r.polarity),
+			State:      state,
+			Similarity: &sim,
+			ValueText:  r.valueText,
+		}
+		if r.hasFactID {
+			ev.FactID = r.documentFactID
+		}
+		prev, exists := res[r.documentID]
+		if !exists {
+			score := 0.0
+			if state == MatchMatched {
+				score = sim
+			}
+			res[r.documentID] = evalOutcome{state: state, score: score, matches: []MatchedEvidence{ev}}
+		} else {
+			if state == MatchMatched && (prev.state != MatchMatched || sim > prev.score) {
+				prev.state = MatchMatched
+				prev.score = sim
+			}
+			prev.matches = append(prev.matches, ev)
+			res[r.documentID] = prev
 		}
 	}
 	return evalSet{docs: res, defaultState: MatchUnknown}, nil

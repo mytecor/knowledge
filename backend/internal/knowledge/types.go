@@ -203,11 +203,11 @@ type DocumentSnapshot struct {
 	Facts             []FactView    `json:"facts"`
 }
 
-// EmbeddingInput stores a vector embedding for a fact or content item.
+// EmbeddingInput stores a vector embedding for a document fact.
 type EmbeddingInput struct {
-	TargetKind     string    `json:"target_kind"` // fact | content_text | content_image
-	DocumentID     string    `json:"document_id,omitempty"`
-	DocumentFactID *int64    `json:"document_fact_id,omitempty"`
+	TargetKind     string    `json:"target_kind,omitempty"` // fact (default)
+	DocumentID     string    `json:"document_id"`
+	DocumentFactID *int64    `json:"document_fact_id"`
 	ContentHash    string    `json:"content_hash,omitempty"`
 	Model          string    `json:"model"`
 	Vector         []float32 `json:"vector"`
@@ -265,6 +265,92 @@ type ListJobsFilter struct {
 type JobListResult struct {
 	Jobs   []JobView        `json:"jobs"`
 	Counts map[string]int64 `json:"counts"`
+}
+
+// RetryJobsRequest filters failed or cancelled extraction_jobs to reset to pending.
+type RetryJobsRequest struct {
+	Status      string `json:"status,omitempty"` // failed (default) | cancelled
+	JobKind     string `json:"job_kind,omitempty"`
+	DocumentID  string `json:"document_id,omitempty"`
+	ProfileName string `json:"profile_name,omitempty"`
+	Limit       int32  `json:"limit,omitempty"`
+}
+
+// RetryJobsResult summarizes a bulk job retry operation.
+type RetryJobsResult struct {
+	RetriedCount int     `json:"retried_count"`
+	JobIDs       []int64 `json:"job_ids"`
+}
+
+// CancelJobRequest carries an optional reason when cancelling a single job.
+type CancelJobRequest struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+// CancelJobsRequest filters pending extraction_jobs to cancel.
+type CancelJobsRequest struct {
+	JobKind     string `json:"job_kind,omitempty"`
+	DocumentID  string `json:"document_id,omitempty"`
+	ProfileName string `json:"profile_name,omitempty"`
+	Reason      string `json:"reason,omitempty"`
+	Limit       int32  `json:"limit,omitempty"`
+}
+
+// CancelJobsResult summarizes a bulk job cancellation operation.
+type CancelJobsResult struct {
+	CancelledCount int     `json:"cancelled_count"`
+	JobIDs         []int64 `json:"job_ids"`
+}
+
+// ListBatchesFilter filters extraction_batches for GET /v1/batches.
+type ListBatchesFilter struct {
+	Status      string
+	ProfileName string
+	Limit       int32
+	Offset      int32
+}
+
+// BatchView represents a summary record in extraction_batches.
+type BatchView struct {
+	ID              int64      `json:"id"`
+	ProviderBatchID *string    `json:"provider_batch_id,omitempty"`
+	InputFileID     *string    `json:"input_file_id,omitempty"`
+	OutputFileID    *string    `json:"output_file_id,omitempty"`
+	ProfileName     string     `json:"profile_name"`
+	ProfileVersion  int32      `json:"profile_version"`
+	Model           string     `json:"model"`
+	Status          string     `json:"status"`
+	LastError       *string    `json:"last_error,omitempty"`
+	ItemCount       int64      `json:"item_count"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	ImportedAt      *time.Time `json:"imported_at,omitempty"`
+}
+
+// BatchListResult is returned by GET /v1/batches.
+type BatchListResult struct {
+	Batches []BatchView      `json:"batches"`
+	Counts  map[string]int64 `json:"counts"`
+}
+
+// BatchItemView represents a single item inside extraction_batch_items.
+type BatchItemView struct {
+	BatchID     int64           `json:"batch_id"`
+	CustomID    string          `json:"custom_id"`
+	JobID       int64           `json:"job_id"`
+	ContentHash string          `json:"content_hash"`
+	DocumentID  *string         `json:"document_id,omitempty"`
+	RevisionID  *int64          `json:"revision_id,omitempty"`
+	Status      string          `json:"status"`
+	LastError   *string         `json:"last_error,omitempty"`
+	RequestBody json.RawMessage `json:"request_body,omitempty"`
+}
+
+// BatchDetail is returned by GET /v1/batches/{id}.
+type BatchDetail struct {
+	BatchView
+	ItemCounts map[string]int64 `json:"item_counts"`
+	Items      []BatchItemView  `json:"items"`
 }
 
 // MatchState represents 3-valued logic outcome for a condition.
@@ -332,9 +418,9 @@ type GeoNearPredicate struct {
 	RadiusMeters float64 `json:"radius_meters"`
 }
 
-// VectorPredicate matches documents by fact or content embedding similarity.
+// VectorPredicate matches documents by fact embedding similarity.
 type VectorPredicate struct {
-	TargetKind    string    `json:"target_kind,omitempty"` // fact (default) | content_text | content_image
+	TargetKind    string    `json:"target_kind,omitempty"` // fact (default)
 	Model         string    `json:"model"`
 	Vector        []float32 `json:"vector"`
 	MinSimilarity float64   `json:"min_similarity,omitempty"`

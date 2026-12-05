@@ -20,6 +20,7 @@ import (
 var (
 	ErrNotFound     = errors.New("not found")
 	ErrInvalidInput = errors.New("invalid input")
+	ErrConflict     = errors.New("conflict")
 )
 
 // Service implements the core knowledge engine: ingestion, revision diffing,
@@ -1001,47 +1002,38 @@ func (s *Service) materializeCachedProfileForDocument(ctx context.Context, docID
 	return tx.Commit(ctx)
 }
 
-// UpsertEmbedding stores a vector embedding for a fact or content unit.
+// UpsertEmbedding stores a vector embedding for a document fact.
 func (s *Service) UpsertEmbedding(ctx context.Context, in EmbeddingInput) error {
 	if strings.TrimSpace(in.Model) == "" || len(in.Vector) == 0 {
 		return fmt.Errorf("%w: model and non-empty vector are required", ErrInvalidInput)
 	}
+	kind := strings.TrimSpace(in.TargetKind)
+	if kind == "" {
+		kind = "fact"
+	}
+	if kind != "fact" {
+		return fmt.Errorf("%w: unsupported target_kind %q (only \"fact\" is supported)", ErrInvalidInput, in.TargetKind)
+	}
+	if in.DocumentFactID == nil || strings.TrimSpace(in.DocumentID) == "" {
+		return fmt.Errorf("%w: document_id and document_fact_id are required for fact embeddings", ErrInvalidInput)
+	}
+
 	vecStr := FormatVector(in.Vector)
 	dims := int32(len(in.Vector))
 
-	switch in.TargetKind {
-	case "fact":
-		if in.DocumentFactID == nil || in.DocumentID == "" {
-			return fmt.Errorf("%w: document_id and document_fact_id are required for fact embeddings", ErrInvalidInput)
-		}
-		var hash pgtype.Text
-		if in.ContentHash != "" {
-			hash = pgtype.Text{String: in.ContentHash, Valid: true}
-		}
-		_, err := s.queries.UpsertFactEmbedding(ctx, db.UpsertFactEmbeddingParams{
-			DocumentID:     pgtype.Text{String: in.DocumentID, Valid: true},
-			DocumentFactID: pgtype.Int8{Int64: *in.DocumentFactID, Valid: true},
-			ContentHash:    hash,
-			Model:          in.Model,
-			Dims:           dims,
-			Column6:        vecStr,
-		})
-		return err
-	case "content_text", "content_image":
-		if in.ContentHash == "" {
-			return fmt.Errorf("%w: content_hash is required for content embeddings", ErrInvalidInput)
-		}
-		_, err := s.queries.UpsertContentEmbedding(ctx, db.UpsertContentEmbeddingParams{
-			TargetKind:  in.TargetKind,
-			ContentHash: pgtype.Text{String: in.ContentHash, Valid: true},
-			Model:       in.Model,
-			Dims:        dims,
-			Column5:     vecStr,
-		})
-		return err
-	default:
-		return fmt.Errorf("%w: unsupported target_kind %q", ErrInvalidInput, in.TargetKind)
+	var hash pgtype.Text
+	if in.ContentHash != "" {
+		hash = pgtype.Text{String: in.ContentHash, Valid: true}
 	}
+	_, err := s.queries.UpsertFactEmbedding(ctx, db.UpsertFactEmbeddingParams{
+		DocumentID:     pgtype.Text{String: in.DocumentID, Valid: true},
+		DocumentFactID: pgtype.Int8{Int64: *in.DocumentFactID, Valid: true},
+		ContentHash:    hash,
+		Model:          in.Model,
+		Dims:           dims,
+		Column6:        vecStr,
+	})
+	return err
 }
 
 // ListEvents returns monotonically ordered events after a consumer-managed cursor.

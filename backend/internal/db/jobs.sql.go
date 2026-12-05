@@ -11,6 +11,196 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const bulkCancelExtractionJobs = `-- name: BulkCancelExtractionJobs :many
+WITH candidates AS (
+    SELECT j.id
+    FROM extraction_jobs j
+    WHERE j.status = 'pending'
+      AND ($2::text IS NULL OR j.job_kind = $2::text)
+      AND ($3::text IS NULL OR j.document_id = $3::text)
+      AND ($4::text IS NULL OR j.profile_name = $4::text)
+    ORDER BY j.id DESC
+    FOR UPDATE SKIP LOCKED
+    LIMIT $5::int
+)
+UPDATE extraction_jobs j
+SET status = 'cancelled',
+    locked_until = NULL,
+    last_error = COALESCE(NULLIF($1::text, ''), 'cancelled by operator'),
+    updated_at = now()
+FROM candidates
+WHERE j.id = candidates.id
+RETURNING j.id
+`
+
+type BulkCancelExtractionJobsParams struct {
+	Reason      string      `json:"reason"`
+	JobKind     pgtype.Text `json:"job_kind"`
+	DocumentID  pgtype.Text `json:"document_id"`
+	ProfileName pgtype.Text `json:"profile_name"`
+	LimitRows   int32       `json:"limit_rows"`
+}
+
+func (q *Queries) BulkCancelExtractionJobs(ctx context.Context, arg BulkCancelExtractionJobsParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, bulkCancelExtractionJobs,
+		arg.Reason,
+		arg.JobKind,
+		arg.DocumentID,
+		arg.ProfileName,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const bulkRetryExtractionJobs = `-- name: BulkRetryExtractionJobs :many
+WITH eligible AS (
+    SELECT DISTINCT ON (j.dedupe_key) j.id
+    FROM extraction_jobs j
+    WHERE j.status = $1::text
+      AND ($2::text IS NULL OR j.job_kind = $2::text)
+      AND ($3::text IS NULL OR j.document_id = $3::text)
+      AND ($4::text IS NULL OR j.profile_name = $4::text)
+      AND NOT EXISTS (
+          SELECT 1
+          FROM extraction_jobs active
+          WHERE active.dedupe_key = j.dedupe_key
+            AND active.status IN ('pending', 'running', 'batched')
+      )
+    ORDER BY j.dedupe_key, j.id DESC
+),
+limited AS (
+    SELECT id
+    FROM eligible
+    ORDER BY id DESC
+    LIMIT $5::int
+)
+UPDATE extraction_jobs j
+SET status = 'pending',
+    attempts = 0,
+    last_error = NULL,
+    locked_until = NULL,
+    batch_id = NULL,
+    next_run_at = now(),
+    updated_at = now()
+FROM limited
+WHERE j.id = limited.id
+RETURNING j.id
+`
+
+type BulkRetryExtractionJobsParams struct {
+	Status      string      `json:"status"`
+	JobKind     pgtype.Text `json:"job_kind"`
+	DocumentID  pgtype.Text `json:"document_id"`
+	ProfileName pgtype.Text `json:"profile_name"`
+	LimitRows   int32       `json:"limit_rows"`
+}
+
+func (q *Queries) BulkRetryExtractionJobs(ctx context.Context, arg BulkRetryExtractionJobsParams) ([]int64, error) {
+	rows, err := q.db.Query(ctx, bulkRetryExtractionJobs,
+		arg.Status,
+		arg.JobKind,
+		arg.DocumentID,
+		arg.ProfileName,
+		arg.LimitRows,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const cancelExtractionJobByID = `-- name: CancelExtractionJobByID :one
+UPDATE extraction_jobs
+SET status = 'cancelled',
+    locked_until = NULL,
+    last_error = COALESCE(NULLIF($2::text, ''), 'cancelled by operator'),
+    updated_at = now()
+WHERE id = $1
+  AND status = 'pending'
+RETURNING id, job_kind, content_hash, document_id, revision_id, document_fact_id,
+          profile_name, profile_version, status, attempts, max_attempts,
+          last_error, dedupe_key, batch_id, next_run_at, locked_until, created_at, updated_at
+`
+
+type CancelExtractionJobByIDParams struct {
+	ID     int64  `json:"id"`
+	Reason string `json:"reason"`
+}
+
+type CancelExtractionJobByIDRow struct {
+	ID             int64              `json:"id"`
+	JobKind        string             `json:"job_kind"`
+	ContentHash    pgtype.Text        `json:"content_hash"`
+	DocumentID     pgtype.Text        `json:"document_id"`
+	RevisionID     pgtype.Int8        `json:"revision_id"`
+	DocumentFactID pgtype.Int8        `json:"document_fact_id"`
+	ProfileName    string             `json:"profile_name"`
+	ProfileVersion int32              `json:"profile_version"`
+	Status         string             `json:"status"`
+	Attempts       int32              `json:"attempts"`
+	MaxAttempts    int32              `json:"max_attempts"`
+	LastError      pgtype.Text        `json:"last_error"`
+	DedupeKey      string             `json:"dedupe_key"`
+	BatchID        pgtype.Int8        `json:"batch_id"`
+	NextRunAt      pgtype.Timestamptz `json:"next_run_at"`
+	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) CancelExtractionJobByID(ctx context.Context, arg CancelExtractionJobByIDParams) (CancelExtractionJobByIDRow, error) {
+	row := q.db.QueryRow(ctx, cancelExtractionJobByID, arg.ID, arg.Reason)
+	var i CancelExtractionJobByIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.JobKind,
+		&i.ContentHash,
+		&i.DocumentID,
+		&i.RevisionID,
+		&i.DocumentFactID,
+		&i.ProfileName,
+		&i.ProfileVersion,
+		&i.Status,
+		&i.Attempts,
+		&i.MaxAttempts,
+		&i.LastError,
+		&i.DedupeKey,
+		&i.BatchID,
+		&i.NextRunAt,
+		&i.LockedUntil,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const claimNextExtractionJob = `-- name: ClaimNextExtractionJob :one
 WITH next_job AS (
     SELECT id
@@ -325,7 +515,7 @@ WITH candidates AS (
             AND j.document_fact_id = df.id
             AND j.profile_name = $1::text
             AND j.profile_version = $2::int
-            AND j.status IN ('pending', 'running', 'failed')
+            AND j.status IN ('pending', 'running', 'failed', 'cancelled')
       )
     ORDER BY df.id ASC
     LIMIT $3::int
@@ -394,6 +584,61 @@ type FailExtractionJobParams struct {
 func (q *Queries) FailExtractionJob(ctx context.Context, arg FailExtractionJobParams) error {
 	_, err := q.db.Exec(ctx, failExtractionJob, arg.ID, arg.LastError)
 	return err
+}
+
+const getExtractionJob = `-- name: GetExtractionJob :one
+SELECT id, job_kind, content_hash, document_id, revision_id, document_fact_id,
+       profile_name, profile_version, status, attempts, max_attempts,
+       last_error, dedupe_key, batch_id, next_run_at, locked_until, created_at, updated_at
+FROM extraction_jobs
+WHERE id = $1
+`
+
+type GetExtractionJobRow struct {
+	ID             int64              `json:"id"`
+	JobKind        string             `json:"job_kind"`
+	ContentHash    pgtype.Text        `json:"content_hash"`
+	DocumentID     pgtype.Text        `json:"document_id"`
+	RevisionID     pgtype.Int8        `json:"revision_id"`
+	DocumentFactID pgtype.Int8        `json:"document_fact_id"`
+	ProfileName    string             `json:"profile_name"`
+	ProfileVersion int32              `json:"profile_version"`
+	Status         string             `json:"status"`
+	Attempts       int32              `json:"attempts"`
+	MaxAttempts    int32              `json:"max_attempts"`
+	LastError      pgtype.Text        `json:"last_error"`
+	DedupeKey      string             `json:"dedupe_key"`
+	BatchID        pgtype.Int8        `json:"batch_id"`
+	NextRunAt      pgtype.Timestamptz `json:"next_run_at"`
+	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) GetExtractionJob(ctx context.Context, id int64) (GetExtractionJobRow, error) {
+	row := q.db.QueryRow(ctx, getExtractionJob, id)
+	var i GetExtractionJobRow
+	err := row.Scan(
+		&i.ID,
+		&i.JobKind,
+		&i.ContentHash,
+		&i.DocumentID,
+		&i.RevisionID,
+		&i.DocumentFactID,
+		&i.ProfileName,
+		&i.ProfileVersion,
+		&i.Status,
+		&i.Attempts,
+		&i.MaxAttempts,
+		&i.LastError,
+		&i.DedupeKey,
+		&i.BatchID,
+		&i.NextRunAt,
+		&i.LockedUntil,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const listBackfillTargets = `-- name: ListBackfillTargets :many
@@ -680,4 +925,67 @@ type RetryExtractionJobParams struct {
 func (q *Queries) RetryExtractionJob(ctx context.Context, arg RetryExtractionJobParams) error {
 	_, err := q.db.Exec(ctx, retryExtractionJob, arg.ID, arg.LastError, arg.DelaySeconds)
 	return err
+}
+
+const retryExtractionJobByID = `-- name: RetryExtractionJobByID :one
+UPDATE extraction_jobs
+SET status = 'pending',
+    attempts = 0,
+    last_error = NULL,
+    locked_until = NULL,
+    batch_id = NULL,
+    next_run_at = now(),
+    updated_at = now()
+WHERE id = $1
+  AND status IN ('failed', 'cancelled')
+RETURNING id, job_kind, content_hash, document_id, revision_id, document_fact_id,
+          profile_name, profile_version, status, attempts, max_attempts,
+          last_error, dedupe_key, batch_id, next_run_at, locked_until, created_at, updated_at
+`
+
+type RetryExtractionJobByIDRow struct {
+	ID             int64              `json:"id"`
+	JobKind        string             `json:"job_kind"`
+	ContentHash    pgtype.Text        `json:"content_hash"`
+	DocumentID     pgtype.Text        `json:"document_id"`
+	RevisionID     pgtype.Int8        `json:"revision_id"`
+	DocumentFactID pgtype.Int8        `json:"document_fact_id"`
+	ProfileName    string             `json:"profile_name"`
+	ProfileVersion int32              `json:"profile_version"`
+	Status         string             `json:"status"`
+	Attempts       int32              `json:"attempts"`
+	MaxAttempts    int32              `json:"max_attempts"`
+	LastError      pgtype.Text        `json:"last_error"`
+	DedupeKey      string             `json:"dedupe_key"`
+	BatchID        pgtype.Int8        `json:"batch_id"`
+	NextRunAt      pgtype.Timestamptz `json:"next_run_at"`
+	LockedUntil    pgtype.Timestamptz `json:"locked_until"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
+}
+
+func (q *Queries) RetryExtractionJobByID(ctx context.Context, id int64) (RetryExtractionJobByIDRow, error) {
+	row := q.db.QueryRow(ctx, retryExtractionJobByID, id)
+	var i RetryExtractionJobByIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.JobKind,
+		&i.ContentHash,
+		&i.DocumentID,
+		&i.RevisionID,
+		&i.DocumentFactID,
+		&i.ProfileName,
+		&i.ProfileVersion,
+		&i.Status,
+		&i.Attempts,
+		&i.MaxAttempts,
+		&i.LastError,
+		&i.DedupeKey,
+		&i.BatchID,
+		&i.NextRunAt,
+		&i.LockedUntil,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }

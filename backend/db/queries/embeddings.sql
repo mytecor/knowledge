@@ -6,14 +6,6 @@ SET dims = EXCLUDED.dims,
     embedding = EXCLUDED.embedding
 RETURNING id, target_kind, document_id, document_fact_id, content_hash, model, dims, created_at;
 
--- name: UpsertContentEmbedding :one
-INSERT INTO embeddings (target_kind, document_id, document_fact_id, content_hash, model, dims, embedding)
-VALUES ($1, NULL, NULL, $2, $3, $4, $5::text::vector)
-ON CONFLICT (target_kind, content_hash, model) WHERE content_hash IS NOT NULL AND document_fact_id IS NULL DO UPDATE
-SET dims = EXCLUDED.dims,
-    embedding = EXCLUDED.embedding
-RETURNING id, target_kind, document_id, document_fact_id, content_hash, model, dims, created_at;
-
 -- name: SearchFactEmbeddings :many
 SELECT e.document_id,
        e.document_fact_id,
@@ -54,23 +46,6 @@ WHERE e.target_kind = 'fact'
 ORDER BY e.embedding::vector(768) <=> sqlc.arg(query_vector)::text::vector(768)
 LIMIT sqlc.arg(row_limit);
 
--- name: SearchContentEmbeddings :many
-SELECT DISTINCT ON (d.id)
-       d.id AS document_id,
-       e.content_hash,
-       (1.0 - (e.embedding <=> sqlc.arg(query_vector)::text::vector))::float8 AS similarity
-FROM embeddings e
-JOIN revision_contents rc ON rc.content_hash = e.content_hash
-JOIN documents d ON d.current_revision_id = rc.revision_id
-WHERE e.target_kind = sqlc.arg(target_kind)
-  AND e.model = sqlc.arg(model)
-  AND e.dims = sqlc.arg(dims)
-  AND d.deleted_at IS NULL
-  AND (sqlc.arg(source)::text = '' OR d.source = sqlc.arg(source)::text)
-  AND (1.0 - (e.embedding <=> sqlc.arg(query_vector)::text::vector)) >= sqlc.arg(min_similarity)::float8
-ORDER BY d.id, e.embedding <=> sqlc.arg(query_vector)::text::vector
-LIMIT sqlc.arg(row_limit);
-
 -- name: SearchFactEmbeddingsForDocuments :many
 SELECT e.document_id,
        e.document_fact_id,
@@ -89,23 +64,6 @@ WHERE e.target_kind = 'fact'
   AND (sqlc.arg(source)::text = '' OR d.source = sqlc.arg(source)::text)
   AND df.valid_to IS NULL
   AND (1.0 - (e.embedding <=> sqlc.arg(query_vector)::text::vector)) >= sqlc.arg(min_similarity)::float8;
-
--- name: SearchContentEmbeddingsForDocuments :many
-SELECT DISTINCT ON (d.id)
-       d.id AS document_id,
-       e.content_hash,
-       (1.0 - (e.embedding <=> sqlc.arg(query_vector)::text::vector))::float8 AS similarity
-FROM embeddings e
-JOIN revision_contents rc ON rc.content_hash = e.content_hash
-JOIN documents d ON d.current_revision_id = rc.revision_id
-WHERE e.target_kind = sqlc.arg(target_kind)
-  AND e.model = sqlc.arg(model)
-  AND e.dims = sqlc.arg(dims)
-  AND d.id = ANY(sqlc.arg(document_ids)::text[])
-  AND d.deleted_at IS NULL
-  AND (sqlc.arg(source)::text = '' OR d.source = sqlc.arg(source)::text)
-  AND (1.0 - (e.embedding <=> sqlc.arg(query_vector)::text::vector)) >= sqlc.arg(min_similarity)::float8
-ORDER BY d.id, e.embedding <=> sqlc.arg(query_vector)::text::vector;
 
 -- name: GetQueryEmbeddingCache :one
 SELECT embedding::text AS vector_text
