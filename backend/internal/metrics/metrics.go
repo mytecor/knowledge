@@ -79,7 +79,6 @@ func New(stats QueueStatsProvider) *Metrics {
 		m.workerJobsTotal,
 		m.workerJobDuration,
 		m.workerErrorsTotal,
-		m.queueScrapeErrors,
 	)
 
 	if stats != nil {
@@ -99,6 +98,8 @@ func New(stats QueueStatsProvider) *Metrics {
 				nil,
 			),
 		})
+	} else {
+		reg.MustRegister(m.queueScrapeErrors)
 	}
 
 	return m
@@ -150,6 +151,7 @@ type queueCollector struct {
 func (c *queueCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- c.jobsDesc
 	ch <- c.batchesDesc
+	c.scrapeErrors.Describe(ch)
 }
 
 func (c *queueCollector) Collect(ch chan<- prometheus.Metric) {
@@ -159,8 +161,10 @@ func (c *queueCollector) Collect(ch chan<- prometheus.Metric) {
 	st, err := c.stats.QueueStats(ctx)
 	if err != nil {
 		c.scrapeErrors.Inc()
+		c.scrapeErrors.Collect(ch)
 		return
 	}
+	c.scrapeErrors.Collect(ch)
 
 	// Ensure baseline series exist for alerting even when queues are empty.
 	type jobKey struct{ kind, status string }
