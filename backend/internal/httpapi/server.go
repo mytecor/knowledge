@@ -130,7 +130,7 @@ func (s *Server) routes(workerOnly bool) {
 	// Embeddings
 	s.mux.HandleFunc("POST /v1/embeddings", s.handleUpsertEmbedding)
 
-	// Search (natural-language GLiNER + batch embeddings, exact, spatial, vector, temporal, 3VL)
+	// Search (natural-language GLiNER + batch embeddings, exact, vector, temporal, 3VL)
 	s.mux.HandleFunc("POST /v1/search", s.handleSearch)
 	s.mux.HandleFunc("POST /v1/search/parse", s.handleParseQuery)
 

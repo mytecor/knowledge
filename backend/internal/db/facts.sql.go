@@ -242,8 +242,6 @@ func (q *Queries) LiftDocumentFactSuppression(ctx context.Context, arg LiftDocum
 const listActiveDocumentFacts = `-- name: ListActiveDocumentFacts :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
 FROM document_facts
 WHERE document_id = $1
@@ -251,36 +249,15 @@ WHERE document_id = $1
 ORDER BY fact_key, id
 `
 
-type ListActiveDocumentFactsRow struct {
-	ID                int64              `json:"id"`
-	DocumentID        string             `json:"document_id"`
-	FactKey           string             `json:"fact_key"`
-	FactType          string             `json:"fact_type"`
-	Polarity          string             `json:"polarity"`
-	ValueFingerprint  string             `json:"value_fingerprint"`
-	ValueText         pgtype.Text        `json:"value_text"`
-	ValueNum          pgtype.Float8      `json:"value_num"`
-	ValueBool         pgtype.Bool        `json:"value_bool"`
-	ValueUnit         pgtype.Text        `json:"value_unit"`
-	Lat               interface{}        `json:"lat"`
-	Lon               interface{}        `json:"lon"`
-	ValueJson         []byte             `json:"value_json"`
-	Confidence        float64            `json:"confidence"`
-	ValidFrom         pgtype.Timestamptz `json:"valid_from"`
-	ValidTo           pgtype.Timestamptz `json:"valid_to"`
-	InvalidatedReason pgtype.Text        `json:"invalidated_reason"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-}
-
-func (q *Queries) ListActiveDocumentFacts(ctx context.Context, documentID string) ([]ListActiveDocumentFactsRow, error) {
+func (q *Queries) ListActiveDocumentFacts(ctx context.Context, documentID string) ([]DocumentFact, error) {
 	rows, err := q.db.Query(ctx, listActiveDocumentFacts, documentID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ListActiveDocumentFactsRow{}
+	items := []DocumentFact{}
 	for rows.Next() {
-		var i ListActiveDocumentFactsRow
+		var i DocumentFact
 		if err := rows.Scan(
 			&i.ID,
 			&i.DocumentID,
@@ -292,8 +269,6 @@ func (q *Queries) ListActiveDocumentFacts(ctx context.Context, documentID string
 			&i.ValueNum,
 			&i.ValueBool,
 			&i.ValueUnit,
-			&i.Lat,
-			&i.Lon,
 			&i.ValueJson,
 			&i.Confidence,
 			&i.ValidFrom,
@@ -314,8 +289,6 @@ func (q *Queries) ListActiveDocumentFacts(ctx context.Context, documentID string
 const listActiveDocumentFactsByDocIDs = `-- name: ListActiveDocumentFactsByDocIDs :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
 FROM document_facts
 WHERE document_id = ANY($1::text[])
@@ -329,36 +302,15 @@ type ListActiveDocumentFactsByDocIDsParams struct {
 	FactKeys    []string `json:"fact_keys"`
 }
 
-type ListActiveDocumentFactsByDocIDsRow struct {
-	ID                int64              `json:"id"`
-	DocumentID        string             `json:"document_id"`
-	FactKey           string             `json:"fact_key"`
-	FactType          string             `json:"fact_type"`
-	Polarity          string             `json:"polarity"`
-	ValueFingerprint  string             `json:"value_fingerprint"`
-	ValueText         pgtype.Text        `json:"value_text"`
-	ValueNum          pgtype.Float8      `json:"value_num"`
-	ValueBool         pgtype.Bool        `json:"value_bool"`
-	ValueUnit         pgtype.Text        `json:"value_unit"`
-	Lat               interface{}        `json:"lat"`
-	Lon               interface{}        `json:"lon"`
-	ValueJson         []byte             `json:"value_json"`
-	Confidence        float64            `json:"confidence"`
-	ValidFrom         pgtype.Timestamptz `json:"valid_from"`
-	ValidTo           pgtype.Timestamptz `json:"valid_to"`
-	InvalidatedReason pgtype.Text        `json:"invalidated_reason"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-}
-
-func (q *Queries) ListActiveDocumentFactsByDocIDs(ctx context.Context, arg ListActiveDocumentFactsByDocIDsParams) ([]ListActiveDocumentFactsByDocIDsRow, error) {
+func (q *Queries) ListActiveDocumentFactsByDocIDs(ctx context.Context, arg ListActiveDocumentFactsByDocIDsParams) ([]DocumentFact, error) {
 	rows, err := q.db.Query(ctx, listActiveDocumentFactsByDocIDs, arg.DocumentIds, arg.FactKeys)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ListActiveDocumentFactsByDocIDsRow{}
+	items := []DocumentFact{}
 	for rows.Next() {
-		var i ListActiveDocumentFactsByDocIDsRow
+		var i DocumentFact
 		if err := rows.Scan(
 			&i.ID,
 			&i.DocumentID,
@@ -370,8 +322,6 @@ func (q *Queries) ListActiveDocumentFactsByDocIDs(ctx context.Context, arg ListA
 			&i.ValueNum,
 			&i.ValueBool,
 			&i.ValueUnit,
-			&i.Lat,
-			&i.Lon,
 			&i.ValueJson,
 			&i.Confidence,
 			&i.ValidFrom,
@@ -469,45 +419,21 @@ const listAllContentFactsByHash = `-- name: ListAllContentFactsByHash :many
 SELECT id, content_hash, profile_name, profile_version,
     fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, extractor, excerpt, created_at
 FROM content_facts
 WHERE content_hash = $1
 ORDER BY id
 `
 
-type ListAllContentFactsByHashRow struct {
-	ID               int64              `json:"id"`
-	ContentHash      string             `json:"content_hash"`
-	ProfileName      string             `json:"profile_name"`
-	ProfileVersion   int32              `json:"profile_version"`
-	FactKey          string             `json:"fact_key"`
-	FactType         string             `json:"fact_type"`
-	Polarity         string             `json:"polarity"`
-	ValueFingerprint string             `json:"value_fingerprint"`
-	ValueText        pgtype.Text        `json:"value_text"`
-	ValueNum         pgtype.Float8      `json:"value_num"`
-	ValueBool        pgtype.Bool        `json:"value_bool"`
-	ValueUnit        pgtype.Text        `json:"value_unit"`
-	Lat              interface{}        `json:"lat"`
-	Lon              interface{}        `json:"lon"`
-	ValueJson        []byte             `json:"value_json"`
-	Confidence       float64            `json:"confidence"`
-	Extractor        string             `json:"extractor"`
-	Excerpt          pgtype.Text        `json:"excerpt"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-}
-
-func (q *Queries) ListAllContentFactsByHash(ctx context.Context, contentHash string) ([]ListAllContentFactsByHashRow, error) {
+func (q *Queries) ListAllContentFactsByHash(ctx context.Context, contentHash string) ([]ContentFact, error) {
 	rows, err := q.db.Query(ctx, listAllContentFactsByHash, contentHash)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ListAllContentFactsByHashRow{}
+	items := []ContentFact{}
 	for rows.Next() {
-		var i ListAllContentFactsByHashRow
+		var i ContentFact
 		if err := rows.Scan(
 			&i.ID,
 			&i.ContentHash,
@@ -521,8 +447,6 @@ func (q *Queries) ListAllContentFactsByHash(ctx context.Context, contentHash str
 			&i.ValueNum,
 			&i.ValueBool,
 			&i.ValueUnit,
-			&i.Lat,
-			&i.Lon,
 			&i.ValueJson,
 			&i.Confidence,
 			&i.Extractor,
@@ -575,8 +499,6 @@ const listContentFactsByHashAndProfile = `-- name: ListContentFactsByHashAndProf
 SELECT id, content_hash, profile_name, profile_version,
     fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, extractor, excerpt, created_at
 FROM content_facts
 WHERE content_hash = $1 AND profile_name = $2 AND profile_version = $3
@@ -589,37 +511,15 @@ type ListContentFactsByHashAndProfileParams struct {
 	ProfileVersion int32  `json:"profile_version"`
 }
 
-type ListContentFactsByHashAndProfileRow struct {
-	ID               int64              `json:"id"`
-	ContentHash      string             `json:"content_hash"`
-	ProfileName      string             `json:"profile_name"`
-	ProfileVersion   int32              `json:"profile_version"`
-	FactKey          string             `json:"fact_key"`
-	FactType         string             `json:"fact_type"`
-	Polarity         string             `json:"polarity"`
-	ValueFingerprint string             `json:"value_fingerprint"`
-	ValueText        pgtype.Text        `json:"value_text"`
-	ValueNum         pgtype.Float8      `json:"value_num"`
-	ValueBool        pgtype.Bool        `json:"value_bool"`
-	ValueUnit        pgtype.Text        `json:"value_unit"`
-	Lat              interface{}        `json:"lat"`
-	Lon              interface{}        `json:"lon"`
-	ValueJson        []byte             `json:"value_json"`
-	Confidence       float64            `json:"confidence"`
-	Extractor        string             `json:"extractor"`
-	Excerpt          pgtype.Text        `json:"excerpt"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-}
-
-func (q *Queries) ListContentFactsByHashAndProfile(ctx context.Context, arg ListContentFactsByHashAndProfileParams) ([]ListContentFactsByHashAndProfileRow, error) {
+func (q *Queries) ListContentFactsByHashAndProfile(ctx context.Context, arg ListContentFactsByHashAndProfileParams) ([]ContentFact, error) {
 	rows, err := q.db.Query(ctx, listContentFactsByHashAndProfile, arg.ContentHash, arg.ProfileName, arg.ProfileVersion)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ListContentFactsByHashAndProfileRow{}
+	items := []ContentFact{}
 	for rows.Next() {
-		var i ListContentFactsByHashAndProfileRow
+		var i ContentFact
 		if err := rows.Scan(
 			&i.ID,
 			&i.ContentHash,
@@ -633,8 +533,6 @@ func (q *Queries) ListContentFactsByHashAndProfile(ctx context.Context, arg List
 			&i.ValueNum,
 			&i.ValueBool,
 			&i.ValueUnit,
-			&i.Lat,
-			&i.Lon,
 			&i.ValueJson,
 			&i.Confidence,
 			&i.Extractor,
@@ -654,44 +552,21 @@ func (q *Queries) ListContentFactsByHashAndProfile(ctx context.Context, arg List
 const listDocumentFactHistory = `-- name: ListDocumentFactHistory :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
 FROM document_facts
 WHERE document_id = $1
 ORDER BY valid_from DESC, id DESC
 `
 
-type ListDocumentFactHistoryRow struct {
-	ID                int64              `json:"id"`
-	DocumentID        string             `json:"document_id"`
-	FactKey           string             `json:"fact_key"`
-	FactType          string             `json:"fact_type"`
-	Polarity          string             `json:"polarity"`
-	ValueFingerprint  string             `json:"value_fingerprint"`
-	ValueText         pgtype.Text        `json:"value_text"`
-	ValueNum          pgtype.Float8      `json:"value_num"`
-	ValueBool         pgtype.Bool        `json:"value_bool"`
-	ValueUnit         pgtype.Text        `json:"value_unit"`
-	Lat               interface{}        `json:"lat"`
-	Lon               interface{}        `json:"lon"`
-	ValueJson         []byte             `json:"value_json"`
-	Confidence        float64            `json:"confidence"`
-	ValidFrom         pgtype.Timestamptz `json:"valid_from"`
-	ValidTo           pgtype.Timestamptz `json:"valid_to"`
-	InvalidatedReason pgtype.Text        `json:"invalidated_reason"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-}
-
-func (q *Queries) ListDocumentFactHistory(ctx context.Context, documentID string) ([]ListDocumentFactHistoryRow, error) {
+func (q *Queries) ListDocumentFactHistory(ctx context.Context, documentID string) ([]DocumentFact, error) {
 	rows, err := q.db.Query(ctx, listDocumentFactHistory, documentID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ListDocumentFactHistoryRow{}
+	items := []DocumentFact{}
 	for rows.Next() {
-		var i ListDocumentFactHistoryRow
+		var i DocumentFact
 		if err := rows.Scan(
 			&i.ID,
 			&i.DocumentID,
@@ -703,8 +578,6 @@ func (q *Queries) ListDocumentFactHistory(ctx context.Context, documentID string
 			&i.ValueNum,
 			&i.ValueBool,
 			&i.ValueUnit,
-			&i.Lat,
-			&i.Lon,
 			&i.ValueJson,
 			&i.Confidence,
 			&i.ValidFrom,
@@ -725,8 +598,6 @@ func (q *Queries) ListDocumentFactHistory(ctx context.Context, documentID string
 const listDocumentFactHistoryByDocIDs = `-- name: ListDocumentFactHistoryByDocIDs :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
 FROM document_facts
 WHERE document_id = ANY($1::text[])
@@ -739,36 +610,15 @@ type ListDocumentFactHistoryByDocIDsParams struct {
 	FactKeys    []string `json:"fact_keys"`
 }
 
-type ListDocumentFactHistoryByDocIDsRow struct {
-	ID                int64              `json:"id"`
-	DocumentID        string             `json:"document_id"`
-	FactKey           string             `json:"fact_key"`
-	FactType          string             `json:"fact_type"`
-	Polarity          string             `json:"polarity"`
-	ValueFingerprint  string             `json:"value_fingerprint"`
-	ValueText         pgtype.Text        `json:"value_text"`
-	ValueNum          pgtype.Float8      `json:"value_num"`
-	ValueBool         pgtype.Bool        `json:"value_bool"`
-	ValueUnit         pgtype.Text        `json:"value_unit"`
-	Lat               interface{}        `json:"lat"`
-	Lon               interface{}        `json:"lon"`
-	ValueJson         []byte             `json:"value_json"`
-	Confidence        float64            `json:"confidence"`
-	ValidFrom         pgtype.Timestamptz `json:"valid_from"`
-	ValidTo           pgtype.Timestamptz `json:"valid_to"`
-	InvalidatedReason pgtype.Text        `json:"invalidated_reason"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-}
-
-func (q *Queries) ListDocumentFactHistoryByDocIDs(ctx context.Context, arg ListDocumentFactHistoryByDocIDsParams) ([]ListDocumentFactHistoryByDocIDsRow, error) {
+func (q *Queries) ListDocumentFactHistoryByDocIDs(ctx context.Context, arg ListDocumentFactHistoryByDocIDsParams) ([]DocumentFact, error) {
 	rows, err := q.db.Query(ctx, listDocumentFactHistoryByDocIDs, arg.DocumentIds, arg.FactKeys)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ListDocumentFactHistoryByDocIDsRow{}
+	items := []DocumentFact{}
 	for rows.Next() {
-		var i ListDocumentFactHistoryByDocIDsRow
+		var i DocumentFact
 		if err := rows.Scan(
 			&i.ID,
 			&i.DocumentID,
@@ -780,8 +630,6 @@ func (q *Queries) ListDocumentFactHistoryByDocIDs(ctx context.Context, arg ListD
 			&i.ValueNum,
 			&i.ValueBool,
 			&i.ValueUnit,
-			&i.Lat,
-			&i.Lon,
 			&i.ValueJson,
 			&i.Confidence,
 			&i.ValidFrom,
@@ -802,8 +650,6 @@ func (q *Queries) ListDocumentFactHistoryByDocIDs(ctx context.Context, arg ListD
 const listDocumentFactsAsOf = `-- name: ListDocumentFactsAsOf :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
 FROM document_facts
 WHERE document_id = $1
@@ -817,36 +663,15 @@ type ListDocumentFactsAsOfParams struct {
 	ValidFrom  pgtype.Timestamptz `json:"valid_from"`
 }
 
-type ListDocumentFactsAsOfRow struct {
-	ID                int64              `json:"id"`
-	DocumentID        string             `json:"document_id"`
-	FactKey           string             `json:"fact_key"`
-	FactType          string             `json:"fact_type"`
-	Polarity          string             `json:"polarity"`
-	ValueFingerprint  string             `json:"value_fingerprint"`
-	ValueText         pgtype.Text        `json:"value_text"`
-	ValueNum          pgtype.Float8      `json:"value_num"`
-	ValueBool         pgtype.Bool        `json:"value_bool"`
-	ValueUnit         pgtype.Text        `json:"value_unit"`
-	Lat               interface{}        `json:"lat"`
-	Lon               interface{}        `json:"lon"`
-	ValueJson         []byte             `json:"value_json"`
-	Confidence        float64            `json:"confidence"`
-	ValidFrom         pgtype.Timestamptz `json:"valid_from"`
-	ValidTo           pgtype.Timestamptz `json:"valid_to"`
-	InvalidatedReason pgtype.Text        `json:"invalidated_reason"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-}
-
-func (q *Queries) ListDocumentFactsAsOf(ctx context.Context, arg ListDocumentFactsAsOfParams) ([]ListDocumentFactsAsOfRow, error) {
+func (q *Queries) ListDocumentFactsAsOf(ctx context.Context, arg ListDocumentFactsAsOfParams) ([]DocumentFact, error) {
 	rows, err := q.db.Query(ctx, listDocumentFactsAsOf, arg.DocumentID, arg.ValidFrom)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ListDocumentFactsAsOfRow{}
+	items := []DocumentFact{}
 	for rows.Next() {
-		var i ListDocumentFactsAsOfRow
+		var i DocumentFact
 		if err := rows.Scan(
 			&i.ID,
 			&i.DocumentID,
@@ -858,8 +683,6 @@ func (q *Queries) ListDocumentFactsAsOf(ctx context.Context, arg ListDocumentFac
 			&i.ValueNum,
 			&i.ValueBool,
 			&i.ValueUnit,
-			&i.Lat,
-			&i.Lon,
 			&i.ValueJson,
 			&i.Confidence,
 			&i.ValidFrom,
@@ -880,8 +703,6 @@ func (q *Queries) ListDocumentFactsAsOf(ctx context.Context, arg ListDocumentFac
 const listDocumentFactsAsOfByDocIDs = `-- name: ListDocumentFactsAsOfByDocIDs :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
 FROM document_facts
 WHERE document_id = ANY($1::text[])
@@ -897,36 +718,15 @@ type ListDocumentFactsAsOfByDocIDsParams struct {
 	FactKeys    []string           `json:"fact_keys"`
 }
 
-type ListDocumentFactsAsOfByDocIDsRow struct {
-	ID                int64              `json:"id"`
-	DocumentID        string             `json:"document_id"`
-	FactKey           string             `json:"fact_key"`
-	FactType          string             `json:"fact_type"`
-	Polarity          string             `json:"polarity"`
-	ValueFingerprint  string             `json:"value_fingerprint"`
-	ValueText         pgtype.Text        `json:"value_text"`
-	ValueNum          pgtype.Float8      `json:"value_num"`
-	ValueBool         pgtype.Bool        `json:"value_bool"`
-	ValueUnit         pgtype.Text        `json:"value_unit"`
-	Lat               interface{}        `json:"lat"`
-	Lon               interface{}        `json:"lon"`
-	ValueJson         []byte             `json:"value_json"`
-	Confidence        float64            `json:"confidence"`
-	ValidFrom         pgtype.Timestamptz `json:"valid_from"`
-	ValidTo           pgtype.Timestamptz `json:"valid_to"`
-	InvalidatedReason pgtype.Text        `json:"invalidated_reason"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-}
-
-func (q *Queries) ListDocumentFactsAsOfByDocIDs(ctx context.Context, arg ListDocumentFactsAsOfByDocIDsParams) ([]ListDocumentFactsAsOfByDocIDsRow, error) {
+func (q *Queries) ListDocumentFactsAsOfByDocIDs(ctx context.Context, arg ListDocumentFactsAsOfByDocIDsParams) ([]DocumentFact, error) {
 	rows, err := q.db.Query(ctx, listDocumentFactsAsOfByDocIDs, arg.DocumentIds, arg.AsOf, arg.FactKeys)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []ListDocumentFactsAsOfByDocIDsRow{}
+	items := []DocumentFact{}
 	for rows.Next() {
-		var i ListDocumentFactsAsOfByDocIDsRow
+		var i DocumentFact
 		if err := rows.Scan(
 			&i.ID,
 			&i.DocumentID,
@@ -938,8 +738,6 @@ func (q *Queries) ListDocumentFactsAsOfByDocIDs(ctx context.Context, arg ListDoc
 			&i.ValueNum,
 			&i.ValueBool,
 			&i.ValueUnit,
-			&i.Lat,
-			&i.Lon,
 			&i.ValueJson,
 			&i.Confidence,
 			&i.ValidFrom,
@@ -1264,22 +1062,18 @@ func (q *Queries) RevokeSupersededProfileEvidences(ctx context.Context, arg Revo
 const upsertActiveDocumentFact = `-- name: UpsertActiveDocumentFact :one
 INSERT INTO document_facts (
     document_id, fact_key, fact_type, polarity, value_fingerprint,
-    value_text, value_num, value_bool, value_unit, value_geo, value_json,
+    value_text, value_num, value_bool, value_unit, value_json,
     confidence
 )
 VALUES (
     $1, $2, $3, $4, $5,
-    $6, $7, $8, $9,
-    CASE WHEN $12::bool THEN ST_SetSRID(ST_MakePoint($13::float8, $14::float8), 4326)::geography ELSE NULL END,
-    $10,
+    $6, $7, $8, $9, $10,
     $11
 )
 ON CONFLICT (document_id, fact_key, value_fingerprint) WHERE valid_to IS NULL DO UPDATE
 SET confidence = GREATEST(document_facts.confidence, EXCLUDED.confidence)
 RETURNING id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
 `
 
@@ -1295,33 +1089,9 @@ type UpsertActiveDocumentFactParams struct {
 	ValueUnit        pgtype.Text   `json:"value_unit"`
 	ValueJson        []byte        `json:"value_json"`
 	Confidence       float64       `json:"confidence"`
-	HasGeo           pgtype.Bool   `json:"has_geo"`
-	Lon              pgtype.Float8 `json:"lon"`
-	Lat              pgtype.Float8 `json:"lat"`
 }
 
-type UpsertActiveDocumentFactRow struct {
-	ID                int64              `json:"id"`
-	DocumentID        string             `json:"document_id"`
-	FactKey           string             `json:"fact_key"`
-	FactType          string             `json:"fact_type"`
-	Polarity          string             `json:"polarity"`
-	ValueFingerprint  string             `json:"value_fingerprint"`
-	ValueText         pgtype.Text        `json:"value_text"`
-	ValueNum          pgtype.Float8      `json:"value_num"`
-	ValueBool         pgtype.Bool        `json:"value_bool"`
-	ValueUnit         pgtype.Text        `json:"value_unit"`
-	Lat               interface{}        `json:"lat"`
-	Lon               interface{}        `json:"lon"`
-	ValueJson         []byte             `json:"value_json"`
-	Confidence        float64            `json:"confidence"`
-	ValidFrom         pgtype.Timestamptz `json:"valid_from"`
-	ValidTo           pgtype.Timestamptz `json:"valid_to"`
-	InvalidatedReason pgtype.Text        `json:"invalidated_reason"`
-	CreatedAt         pgtype.Timestamptz `json:"created_at"`
-}
-
-func (q *Queries) UpsertActiveDocumentFact(ctx context.Context, arg UpsertActiveDocumentFactParams) (UpsertActiveDocumentFactRow, error) {
+func (q *Queries) UpsertActiveDocumentFact(ctx context.Context, arg UpsertActiveDocumentFactParams) (DocumentFact, error) {
 	row := q.db.QueryRow(ctx, upsertActiveDocumentFact,
 		arg.DocumentID,
 		arg.FactKey,
@@ -1334,11 +1104,8 @@ func (q *Queries) UpsertActiveDocumentFact(ctx context.Context, arg UpsertActive
 		arg.ValueUnit,
 		arg.ValueJson,
 		arg.Confidence,
-		arg.HasGeo,
-		arg.Lon,
-		arg.Lat,
 	)
-	var i UpsertActiveDocumentFactRow
+	var i DocumentFact
 	err := row.Scan(
 		&i.ID,
 		&i.DocumentID,
@@ -1350,8 +1117,6 @@ func (q *Queries) UpsertActiveDocumentFact(ctx context.Context, arg UpsertActive
 		&i.ValueNum,
 		&i.ValueBool,
 		&i.ValueUnit,
-		&i.Lat,
-		&i.Lon,
 		&i.ValueJson,
 		&i.Confidence,
 		&i.ValidFrom,
@@ -1391,15 +1156,13 @@ const upsertContentFact = `-- name: UpsertContentFact :one
 INSERT INTO content_facts (
     content_hash, profile_name, profile_version,
     fact_key, fact_type, polarity, value_fingerprint,
-    value_text, value_num, value_bool, value_unit, value_geo, value_json,
+    value_text, value_num, value_bool, value_unit, value_json,
     confidence, extractor, excerpt
 )
 VALUES (
     $1, $2, $3,
     $4, $5, $6, $7,
-    $8, $9, $10, $11,
-    CASE WHEN $16::bool THEN ST_SetSRID(ST_MakePoint($17::float8, $18::float8), 4326)::geography ELSE NULL END,
-    $12,
+    $8, $9, $10, $11, $12,
     $13, $14, $15
 )
 ON CONFLICT (content_hash, profile_name, profile_version, fact_key, value_fingerprint) DO UPDATE
@@ -1408,8 +1171,6 @@ SET confidence = GREATEST(content_facts.confidence, EXCLUDED.confidence),
 RETURNING id, content_hash, profile_name, profile_version,
     fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, extractor, excerpt, created_at
 `
 
@@ -1429,34 +1190,9 @@ type UpsertContentFactParams struct {
 	Confidence       float64       `json:"confidence"`
 	Extractor        string        `json:"extractor"`
 	Excerpt          pgtype.Text   `json:"excerpt"`
-	HasGeo           pgtype.Bool   `json:"has_geo"`
-	Lon              pgtype.Float8 `json:"lon"`
-	Lat              pgtype.Float8 `json:"lat"`
 }
 
-type UpsertContentFactRow struct {
-	ID               int64              `json:"id"`
-	ContentHash      string             `json:"content_hash"`
-	ProfileName      string             `json:"profile_name"`
-	ProfileVersion   int32              `json:"profile_version"`
-	FactKey          string             `json:"fact_key"`
-	FactType         string             `json:"fact_type"`
-	Polarity         string             `json:"polarity"`
-	ValueFingerprint string             `json:"value_fingerprint"`
-	ValueText        pgtype.Text        `json:"value_text"`
-	ValueNum         pgtype.Float8      `json:"value_num"`
-	ValueBool        pgtype.Bool        `json:"value_bool"`
-	ValueUnit        pgtype.Text        `json:"value_unit"`
-	Lat              interface{}        `json:"lat"`
-	Lon              interface{}        `json:"lon"`
-	ValueJson        []byte             `json:"value_json"`
-	Confidence       float64            `json:"confidence"`
-	Extractor        string             `json:"extractor"`
-	Excerpt          pgtype.Text        `json:"excerpt"`
-	CreatedAt        pgtype.Timestamptz `json:"created_at"`
-}
-
-func (q *Queries) UpsertContentFact(ctx context.Context, arg UpsertContentFactParams) (UpsertContentFactRow, error) {
+func (q *Queries) UpsertContentFact(ctx context.Context, arg UpsertContentFactParams) (ContentFact, error) {
 	row := q.db.QueryRow(ctx, upsertContentFact,
 		arg.ContentHash,
 		arg.ProfileName,
@@ -1473,11 +1209,8 @@ func (q *Queries) UpsertContentFact(ctx context.Context, arg UpsertContentFactPa
 		arg.Confidence,
 		arg.Extractor,
 		arg.Excerpt,
-		arg.HasGeo,
-		arg.Lon,
-		arg.Lat,
 	)
-	var i UpsertContentFactRow
+	var i ContentFact
 	err := row.Scan(
 		&i.ID,
 		&i.ContentHash,
@@ -1491,8 +1224,6 @@ func (q *Queries) UpsertContentFact(ctx context.Context, arg UpsertContentFactPa
 		&i.ValueNum,
 		&i.ValueBool,
 		&i.ValueUnit,
-		&i.Lat,
-		&i.Lon,
 		&i.ValueJson,
 		&i.Confidence,
 		&i.Extractor,

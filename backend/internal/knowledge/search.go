@@ -52,7 +52,7 @@ type searchScope struct {
 
 // Search evaluates a natural-language query (parsed via GLiNER2.5 + batch leaf
 // embeddings) and/or a nested 3-valued boolean condition combining exact typed
-// filters, spatial proximity (PostGIS), vector similarity (pgvector/HNSW),
+// filters, vector similarity (pgvector/HNSW),
 // content hashes, document/source scoping, partial matching, and temporal as_of snapshots.
 func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, error) {
 	if q.Limit <= 0 {
@@ -764,8 +764,6 @@ func (s *Service) evalCondition(ctx context.Context, c *Condition, scope searchS
 		return s.evalOr(ctx, c.Or, scope)
 	case c.Not != nil:
 		return s.evalNot(ctx, c.Not, scope)
-	case c.GeoNear != nil:
-		return s.evalGeoNear(ctx, c.GeoNear, scope)
 	case c.Vector != nil:
 		return s.evalVector(ctx, c.Vector, scope)
 	case c.ContentHash != "":
@@ -858,7 +856,7 @@ func narrowCandidateDocIDs(set evalSet, existing []string) ([]string, bool) {
 
 func (s *Service) evalAnd(ctx context.Context, children []*Condition, scope searchScope) (evalSet, error) {
 	// Multi-phase query planning:
-	// Phase 1: fast structured predicates (FactKey / GeoNear / ContentHash) narrow candidates first.
+	// Phase 1: fast structured predicates (FactKey / ContentHash) narrow candidates first.
 	// Phase 2: positive vector predicates run over narrowed candidates (exact cosine, zero ANN recall loss).
 	// Phase 3: NOT branches run over further narrowed candidates.
 	var fastPos, vecPos, negChildren []*Condition
@@ -1426,94 +1424,6 @@ func compareFloat(op string, a, b float64) bool {
 	default:
 		return math.Abs(a-b) <= eps
 	}
-}
-
-func (s *Service) evalGeoNear(ctx context.Context, g *GeoNearPredicate, scope searchScope) (evalSet, error) {
-	if g.RadiusMeters <= 0 {
-		return evalSet{}, fmt.Errorf("%w: geo_near.radius_meters must be positive", ErrInvalidInput)
-	}
-
-	var (
-		clauses []string
-		args    = []any{g.Lon, g.Lat, g.RadiusMeters}
-	)
-	addArg := func(v any) string {
-		args = append(args, v)
-		return fmt.Sprintf("$%d", len(args))
-	}
-
-	clauses = append(clauses, "df.value_geo IS NOT NULL")
-	if strings.TrimSpace(g.FactKey) != "" {
-		clauses = append(clauses, "df.fact_key = "+addArg(strings.TrimSpace(g.FactKey)))
-	}
-	if len(scope.sources) > 0 {
-		clauses = append(clauses, "d.source = ANY("+addArg(scope.sources)+"::text[])")
-	}
-	if len(scope.candidateDocIDs) > 0 {
-		clauses = append(clauses, "df.document_id = ANY("+addArg(scope.candidateDocIDs)+"::text[])")
-	}
-	if scope.asOf != nil {
-		asOfParam := addArg(*scope.asOf)
-		clauses = append(clauses, "df.valid_from <= "+asOfParam)
-		clauses = append(clauses, "(df.valid_to IS NULL OR df.valid_to > "+asOfParam+")")
-	} else {
-		clauses = append(clauses, "d.deleted_at IS NULL")
-		clauses = append(clauses, "df.valid_to IS NULL")
-	}
-	if scope.exactFilterOnly {
-		clauses = append(clauses, "ST_DWithin(df.value_geo, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3)")
-	}
-
-	query := `
-		SELECT df.id, df.document_id, df.fact_key,
-		       ST_Distance(df.value_geo, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography)::float8 AS dist_m,
-		       ST_DWithin(df.value_geo, ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3) AS within_radius
-		FROM document_facts df
-		JOIN documents d ON d.id = df.document_id
-		WHERE ` + strings.Join(clauses, "\n		  AND ")
-
-	rows, err := s.pool.Query(ctx, query, args...)
-	if err != nil {
-		return evalSet{}, fmt.Errorf("geo_near query: %w", err)
-	}
-	defer rows.Close()
-
-	res := make(map[string]evalOutcome)
-	for rows.Next() {
-		var (
-			id           int64
-			docID        string
-			factKey      string
-			distM        float64
-			withinRadius bool
-		)
-		if err := rows.Scan(&id, &docID, &factKey, &distM, &withinRadius); err != nil {
-			return evalSet{}, err
-		}
-		d := distM
-		state := MatchNotMatched
-		score := 0.0
-		pos := 0
-		if withinRadius {
-			state = MatchMatched
-			score = 1.0 / (1.0 + distM/g.RadiusMeters)
-			pos = 1
-		}
-		ev := MatchedEvidence{
-			FactID:    id,
-			FactKey:   factKey,
-			State:     state,
-			DistanceM: &d,
-		}
-		prev, exists := res[docID]
-		if !exists || (state == MatchMatched && (prev.state != MatchMatched || score > prev.score)) {
-			res[docID] = evalOutcome{state: state, score: score, positiveMatches: pos, matches: append(prev.matches, ev)}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return evalSet{}, err
-	}
-	return evalSet{docs: res, defaultState: MatchUnknown}, nil
 }
 
 func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope searchScope) (evalSet, error) {

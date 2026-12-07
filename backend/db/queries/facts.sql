@@ -2,15 +2,13 @@
 INSERT INTO content_facts (
     content_hash, profile_name, profile_version,
     fact_key, fact_type, polarity, value_fingerprint,
-    value_text, value_num, value_bool, value_unit, value_geo, value_json,
+    value_text, value_num, value_bool, value_unit, value_json,
     confidence, extractor, excerpt
 )
 VALUES (
     $1, $2, $3,
     $4, $5, $6, $7,
-    $8, $9, $10, $11,
-    CASE WHEN sqlc.narg('has_geo')::bool THEN ST_SetSRID(ST_MakePoint(sqlc.narg('lon')::float8, sqlc.narg('lat')::float8), 4326)::geography ELSE NULL END,
-    $12,
+    $8, $9, $10, $11, $12,
     $13, $14, $15
 )
 ON CONFLICT (content_hash, profile_name, profile_version, fact_key, value_fingerprint) DO UPDATE
@@ -19,16 +17,12 @@ SET confidence = GREATEST(content_facts.confidence, EXCLUDED.confidence),
 RETURNING id, content_hash, profile_name, profile_version,
     fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, extractor, excerpt, created_at;
 
 -- name: ListContentFactsByHashAndProfile :many
 SELECT id, content_hash, profile_name, profile_version,
     fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, extractor, excerpt, created_at
 FROM content_facts
 WHERE content_hash = $1 AND profile_name = $2 AND profile_version = $3
@@ -38,8 +32,6 @@ ORDER BY id;
 SELECT id, content_hash, profile_name, profile_version,
     fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, extractor, excerpt, created_at
 FROM content_facts
 WHERE content_hash = $1
@@ -48,22 +40,18 @@ ORDER BY id;
 -- name: UpsertActiveDocumentFact :one
 INSERT INTO document_facts (
     document_id, fact_key, fact_type, polarity, value_fingerprint,
-    value_text, value_num, value_bool, value_unit, value_geo, value_json,
+    value_text, value_num, value_bool, value_unit, value_json,
     confidence
 )
 VALUES (
     $1, $2, $3, $4, $5,
-    $6, $7, $8, $9,
-    CASE WHEN sqlc.narg('has_geo')::bool THEN ST_SetSRID(ST_MakePoint(sqlc.narg('lon')::float8, sqlc.narg('lat')::float8), 4326)::geography ELSE NULL END,
-    $10,
+    $6, $7, $8, $9, $10,
     $11
 )
 ON CONFLICT (document_id, fact_key, value_fingerprint) WHERE valid_to IS NULL DO UPDATE
 SET confidence = GREATEST(document_facts.confidence, EXCLUDED.confidence)
 RETURNING id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, valid_from, valid_to, invalidated_reason, created_at;
 
 -- name: InsertFactEvidence :one
@@ -109,8 +97,6 @@ RETURNING df.id, df.fact_key, df.value_fingerprint;
 -- name: ListActiveDocumentFacts :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
 FROM document_facts
 WHERE document_id = $1
@@ -120,8 +106,6 @@ ORDER BY fact_key, id;
 -- name: ListDocumentFactsAsOf :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
 FROM document_facts
 WHERE document_id = $1
@@ -132,8 +116,6 @@ ORDER BY fact_key, id;
 -- name: ListDocumentFactHistory :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
 FROM document_facts
 WHERE document_id = $1
@@ -295,8 +277,6 @@ SELECT EXISTS (
 -- name: ListActiveDocumentFactsByDocIDs :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
 FROM document_facts
 WHERE document_id = ANY(sqlc.arg('document_ids')::text[])
@@ -307,8 +287,6 @@ ORDER BY document_id, fact_key, id;
 -- name: ListDocumentFactsAsOfByDocIDs :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
 FROM document_facts
 WHERE document_id = ANY(sqlc.arg('document_ids')::text[])
@@ -320,8 +298,6 @@ ORDER BY document_id, fact_key, id;
 -- name: ListDocumentFactHistoryByDocIDs :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    CASE WHEN value_geo IS NOT NULL THEN ST_Y(value_geo::geometry)::float8 ELSE NULL END AS lat,
-    CASE WHEN value_geo IS NOT NULL THEN ST_X(value_geo::geometry)::float8 ELSE NULL END AS lon,
     value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
 FROM document_facts
 WHERE document_id = ANY(sqlc.arg('document_ids')::text[])

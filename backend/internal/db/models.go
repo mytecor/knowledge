@@ -41,7 +41,6 @@ type ContentFact struct {
 	ValueNum         pgtype.Float8      `json:"value_num"`
 	ValueBool        pgtype.Bool        `json:"value_bool"`
 	ValueUnit        pgtype.Text        `json:"value_unit"`
-	ValueGeo         interface{}        `json:"value_geo"`
 	ValueJson        []byte             `json:"value_json"`
 	Confidence       float64            `json:"confidence"`
 	Extractor        string             `json:"extractor"`
@@ -69,7 +68,6 @@ type DocumentFact struct {
 	ValueNum          pgtype.Float8      `json:"value_num"`
 	ValueBool         pgtype.Bool        `json:"value_bool"`
 	ValueUnit         pgtype.Text        `json:"value_unit"`
-	ValueGeo          interface{}        `json:"value_geo"`
 	ValueJson         []byte             `json:"value_json"`
 	Confidence        float64            `json:"confidence"`
 	ValidFrom         pgtype.Timestamptz `json:"valid_from"`

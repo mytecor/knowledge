@@ -210,11 +210,11 @@ func TestRevisionInvalidationSurvivingEvidenceAndContentReuse(t *testing.T) {
 	}
 }
 
-func TestSearch3ValuedLogicSpatialAndVector(t *testing.T) {
+func TestSearch3ValuedLogicAndVector(t *testing.T) {
 	svc, _ := openTestService(t)
 	ctx := context.Background()
 
-	// doc-a: price=8, balcony=true, stairs=false (explicit negation), geo=(16.0544, 108.2022) (Da Nang)
+	// doc-a: price=8, balcony=true, stairs=false (explicit negation)
 	_, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
 		DocumentID:     "doc-a",
 		SourceRevision: "v1",
@@ -223,7 +223,7 @@ func TestSearch3ValuedLogicSpatialAndVector(t *testing.T) {
 			{FactKey: "price", FactType: knowledge.FactTypeNumber, ValueNum: numPtr(8), ValueUnit: strPtr("M_VND")},
 			{FactKey: "balcony", FactType: knowledge.FactTypeBool, ValueBool: boolPtr(true)},
 			{FactKey: "stairs", FactType: knowledge.FactTypeBool, ValueBool: boolPtr(false)},
-			{FactKey: "location", FactType: knowledge.FactTypeGeo, ValueGeo: &knowledge.GeoPoint{Lat: 16.0544, Lon: 108.2022}},
+			{FactKey: "city", FactType: knowledge.FactTypeString, ValueText: strPtr("Da Nang")},
 			{FactKey: "feature", FactType: knowledge.FactTypeStatement, ValueText: strPtr("work desk by window")},
 		},
 	})
@@ -239,7 +239,7 @@ func TestSearch3ValuedLogicSpatialAndVector(t *testing.T) {
 		DeterministicFacts: []knowledge.FactInput{
 			{FactKey: "price", FactType: knowledge.FactTypeNumber, ValueNum: numPtr(7), ValueUnit: strPtr("M_VND")},
 			{FactKey: "balcony", FactType: knowledge.FactTypeBool, ValueBool: boolPtr(true)},
-			{FactKey: "location", FactType: knowledge.FactTypeGeo, ValueGeo: &knowledge.GeoPoint{Lat: 21.0285, Lon: 105.8542}}, // Hanoi (far)
+			{FactKey: "city", FactType: knowledge.FactTypeString, ValueText: strPtr("Hanoi")},
 		},
 	})
 	if err != nil {
@@ -270,7 +270,7 @@ func TestSearch3ValuedLogicSpatialAndVector(t *testing.T) {
 		t.Fatalf("upsert embedding: %v", err)
 	}
 
-	// Query: price <= 8 AND balcony == true AND NOT(stairs == true) AND near Da Nang (5km) AND vector ~ [1,0,0]
+	// Query: price <= 8 AND balcony == true AND NOT(stairs == true) AND city == "Da Nang" AND vector ~ [1,0,0]
 	// doc-a: matched on all 5!
 	// doc-b: stairs is UNKNOWN -> NOT(unknown) = unknown -> excluded when IncludeUnknown=false!
 	res, err := svc.Search(ctx, knowledge.SearchQuery{
@@ -279,7 +279,7 @@ func TestSearch3ValuedLogicSpatialAndVector(t *testing.T) {
 				{FactKey: "price", Op: "lte", Value: 8.0, Unit: "M_VND"},
 				{FactKey: "balcony", Op: "eq", Value: true},
 				{Not: &knowledge.Condition{FactKey: "stairs", Op: "eq", Value: true}},
-				{GeoNear: &knowledge.GeoNearPredicate{FactKey: "location", Lat: 16.0544, Lon: 108.2022, RadiusMeters: 5000}},
+				{FactKey: "city", Op: "eq", Value: "Da Nang"},
 				{Vector: &knowledge.VectorPredicate{TargetKind: "fact", Model: "test-embed", Vector: []float32{0.99, 0.1, 0}, MinSimilarity: 0.9}},
 			},
 		},

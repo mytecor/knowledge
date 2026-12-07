@@ -12,11 +12,10 @@ import (
 	"knowledge/backend/internal/llmclient"
 )
 
-func TestExtractJSONRules_TypedArraysGeoAndUnitPath(t *testing.T) {
+func TestExtractJSONRules_TypedArraysAndUnitPath(t *testing.T) {
 	payload := json.RawMessage(`{
 		"price": {"amount": 42000, "currency": "THB"},
 		"available": true,
-		"location": {"lat": 7.8804, "lon": 98.3923},
 		"amenities": ["pool", "gym"],
 		"meta": {"floor": 5, "view": "sea"}
 	}`)
@@ -24,7 +23,6 @@ func TestExtractJSONRules_TypedArraysGeoAndUnitPath(t *testing.T) {
 	rules := []knowledge.JSONRule{
 		{Path: "price.amount", FactKey: "price", FactType: knowledge.FactTypeNumber, UnitPath: "price.currency"},
 		{Path: "available", FactKey: "available", FactType: knowledge.FactTypeBool},
-		{LatPath: "location.lat", LonPath: "location.lon", FactKey: "location", FactType: knowledge.FactTypeGeo},
 		{Path: "amenities[*]", FactKey: "amenity", FactType: knowledge.FactTypeString},
 		{Path: "meta", FactKey: "meta_json", FactType: knowledge.FactTypeJSON},
 		{Path: "missing.field", FactKey: "should_skip", FactType: knowledge.FactTypeString},
@@ -34,8 +32,8 @@ func TestExtractJSONRules_TypedArraysGeoAndUnitPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExtractJSONRules: %v", err)
 	}
-	if len(facts) != 6 {
-		t.Fatalf("expected 6 facts, got %d: %+v", len(facts), facts)
+	if len(facts) != 5 {
+		t.Fatalf("expected 5 facts, got %d: %+v", len(facts), facts)
 	}
 
 	byKey := make(map[string][]knowledge.FactInput)
@@ -47,9 +45,6 @@ func TestExtractJSONRules_TypedArraysGeoAndUnitPath(t *testing.T) {
 	}
 	if byKey["available"][0].ValueBool == nil || !*byKey["available"][0].ValueBool {
 		t.Fatalf("unexpected available fact: %+v", byKey["available"][0])
-	}
-	if byKey["location"][0].ValueGeo == nil || byKey["location"][0].ValueGeo.Lat != 7.8804 {
-		t.Fatalf("unexpected geo fact: %+v", byKey["location"][0])
 	}
 	if len(byKey["amenity"]) != 2 {
 		t.Fatalf("expected 2 amenity facts, got %+v", byKey["amenity"])
@@ -64,7 +59,6 @@ func TestParseCanonicalFactsOutput_AllTypesAndMarkdownFence(t *testing.T) {
 		"facts": [
 			{"fact_key": "pets_allowed", "fact_type": "bool", "polarity": "negative", "value_bool": true, "confidence": 0.92, "excerpt": "no pets"},
 			{"fact_key": "price", "fact_type": "number", "polarity": "positive", "value_num": 1500, "value_unit": "USD"},
-			{"fact_key": "coords", "fact_type": "geo", "polarity": "positive", "value_geo": {"lat": 13.75, "lon": 100.5}},
 			{"fact_key": "tags", "fact_type": "json", "polarity": "positive", "value_json": ["modern", "renovated"]}
 		]
 	}` + "\n```"
@@ -73,8 +67,8 @@ func TestParseCanonicalFactsOutput_AllTypesAndMarkdownFence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseCanonicalFactsOutput: %v", err)
 	}
-	if len(facts) != 4 {
-		t.Fatalf("expected 4 facts, got %d", len(facts))
+	if len(facts) != 3 {
+		t.Fatalf("expected 3 facts, got %d", len(facts))
 	}
 	if facts[0].Polarity != knowledge.PolarityNegative || facts[0].Extractor != knowledge.ExtractorVLM || facts[0].Excerpt != "no pets" {
 		t.Fatalf("unexpected first fact: %+v", facts[0])
@@ -82,11 +76,8 @@ func TestParseCanonicalFactsOutput_AllTypesAndMarkdownFence(t *testing.T) {
 	if facts[1].ValueNum == nil || *facts[1].ValueNum != 1500 || facts[1].ValueUnit == nil || *facts[1].ValueUnit != "USD" {
 		t.Fatalf("unexpected second fact: %+v", facts[1])
 	}
-	if facts[2].ValueGeo == nil || facts[2].ValueGeo.Lat != 13.75 {
-		t.Fatalf("unexpected third fact: %+v", facts[2])
-	}
-	if string(facts[3].ValueJSON) != `["modern", "renovated"]` && string(facts[3].ValueJSON) != `["modern","renovated"]` {
-		t.Fatalf("unexpected fourth fact json: %s", string(facts[3].ValueJSON))
+	if string(facts[2].ValueJSON) != `["modern", "renovated"]` && string(facts[2].ValueJSON) != `["modern","renovated"]` {
+		t.Fatalf("unexpected third fact json: %s", string(facts[2].ValueJSON))
 	}
 }
 

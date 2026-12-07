@@ -497,30 +497,30 @@ func TestExternalFactsManualOverridesAndSuppressions(t *testing.T) {
 		t.Fatalf("apply photo facts: %v", err)
 	}
 
-	// 1. Async geocoder enrichment attaches location + street_name.
-	geo1, err := svc.AssertDocumentFacts(ctx, knowledge.AssertDocumentFactsRequest{
+	// 1. Async enrichment attaches district + street_name.
+	enr1, err := svc.AssertDocumentFacts(ctx, knowledge.AssertDocumentFactsRequest{
 		DocumentID: "apt-curate",
-		Source:     "geocoder",
+		Source:     "enricher",
 		Facts: []knowledge.FactInput{
-			{FactKey: "location", FactType: knowledge.FactTypeGeo, ValueGeo: &knowledge.GeoPoint{Lat: 16.05, Lon: 108.24}},
+			{FactKey: "district", FactType: knowledge.FactTypeString, ValueText: strPtr("Son Tra")},
 			{FactKey: "street_name", FactType: knowledge.FactTypeString, ValueText: strPtr("Vo Nguyen Giap")},
 		},
 	})
-	if err != nil || len(geo1.AppliedFacts) != 2 {
-		t.Fatalf("geocoder assert 1: res=%+v err=%v", geo1, err)
+	if err != nil || len(enr1.AppliedFacts) != 2 {
+		t.Fatalf("enricher assert 1: res=%+v err=%v", enr1, err)
 	}
 
-	// Geocoder refines only location (replace_keys=["location"]), keeping street_name intact.
-	geo2, err := svc.AssertDocumentFacts(ctx, knowledge.AssertDocumentFactsRequest{
+	// Enricher refines only district (replace_keys=["district"]), keeping street_name intact.
+	enr2, err := svc.AssertDocumentFacts(ctx, knowledge.AssertDocumentFactsRequest{
 		DocumentID:  "apt-curate",
-		Source:      "geocoder",
-		ReplaceKeys: []string{"location"},
+		Source:      "enricher",
+		ReplaceKeys: []string{"district"},
 		Facts: []knowledge.FactInput{
-			{FactKey: "location", FactType: knowledge.FactTypeGeo, ValueGeo: &knowledge.GeoPoint{Lat: 16.06, Lon: 108.25}},
+			{FactKey: "district", FactType: knowledge.FactTypeString, ValueText: strPtr("Ngu Hanh Son")},
 		},
 	})
-	if err != nil || len(geo2.InvalidatedFactIDs) != 1 {
-		t.Fatalf("geocoder replace location: res=%+v err=%v", geo2, err)
+	if err != nil || len(enr2.InvalidatedFactIDs) != 1 {
+		t.Fatalf("enricher replace district: res=%+v err=%v", enr2, err)
 	}
 
 	// 2. Manual override on bedrooms: 1 -> 2 (suppresses automated bedrooms updates).
@@ -564,7 +564,7 @@ func TestExternalFactsManualOverridesAndSuppressions(t *testing.T) {
 	foundBedrooms2 := false
 	foundBedrooms1 := false
 	foundStreet := false
-	foundNewGeo := false
+	foundNewDistrict := false
 	for _, f := range snapAfterR2.Facts {
 		switch f.FactKey {
 		case "bedrooms":
@@ -578,9 +578,9 @@ func TestExternalFactsManualOverridesAndSuppressions(t *testing.T) {
 			if f.ValueText != nil && *f.ValueText == "Vo Nguyen Giap" {
 				foundStreet = true
 			}
-		case "location":
-			if f.ValueGeo != nil && f.ValueGeo.Lat == 16.06 {
-				foundNewGeo = true
+		case "district":
+			if f.ValueText != nil && *f.ValueText == "Ngu Hanh Son" {
+				foundNewDistrict = true
 			}
 		case "amenity":
 			if f.ValueText != nil && *f.ValueText == "swimming pool" {
@@ -588,9 +588,9 @@ func TestExternalFactsManualOverridesAndSuppressions(t *testing.T) {
 			}
 		}
 	}
-	if !foundBedrooms2 || foundBedrooms1 || !foundStreet || !foundNewGeo || poolFactID == 0 {
-		t.Fatalf("unexpected facts after r2: bed2=%v bed1=%v street=%v geo=%v poolID=%d facts=%+v",
-			foundBedrooms2, foundBedrooms1, foundStreet, foundNewGeo, poolFactID, snapAfterR2.Facts)
+	if !foundBedrooms2 || foundBedrooms1 || !foundStreet || !foundNewDistrict || poolFactID == 0 {
+		t.Fatalf("unexpected facts after r2: bed2=%v bed1=%v street=%v district=%v poolID=%d facts=%+v",
+			foundBedrooms2, foundBedrooms1, foundStreet, foundNewDistrict, poolFactID, snapAfterR2.Facts)
 	}
 
 	// 3. Value-level suppression by fact_id on false "swimming pool" fact.

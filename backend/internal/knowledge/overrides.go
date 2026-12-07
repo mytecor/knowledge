@@ -195,7 +195,7 @@ func (s *Service) AssertDocumentFacts(ctx context.Context, req AssertDocumentFac
 
 		applied = append(applied, factRowToView(
 			df.ID, df.DocumentID, df.FactKey, df.FactType, df.Polarity,
-			df.ValueText, df.ValueNum, df.ValueBool, df.ValueUnit, df.Lat, df.Lon, df.ValueJson,
+			df.ValueText, df.ValueNum, df.ValueBool, df.ValueUnit, df.ValueJson,
 			df.Confidence, df.ValidFrom, df.ValidTo, df.InvalidatedReason,
 		))
 	}
@@ -522,7 +522,7 @@ func (s *Service) BatchGetDocuments(ctx context.Context, req BatchGetDocumentsRe
 			}
 			for _, r := range rows {
 				fv := factRowToView(r.ID, r.DocumentID, r.FactKey, r.FactType, r.Polarity,
-					r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.Lat, r.Lon, r.ValueJson,
+					r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.ValueJson,
 					r.Confidence, r.ValidFrom, r.ValidTo, r.InvalidatedReason)
 				factsByDoc[r.DocumentID] = append(factsByDoc[r.DocumentID], fv)
 				allFactIDs = append(allFactIDs, r.ID)
@@ -538,7 +538,7 @@ func (s *Service) BatchGetDocuments(ctx context.Context, req BatchGetDocumentsRe
 			}
 			for _, r := range rows {
 				fv := factRowToView(r.ID, r.DocumentID, r.FactKey, r.FactType, r.Polarity,
-					r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.Lat, r.Lon, r.ValueJson,
+					r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.ValueJson,
 					r.Confidence, r.ValidFrom, r.ValidTo, r.InvalidatedReason)
 				factsByDoc[r.DocumentID] = append(factsByDoc[r.DocumentID], fv)
 				allFactIDs = append(allFactIDs, r.ID)
@@ -553,7 +553,7 @@ func (s *Service) BatchGetDocuments(ctx context.Context, req BatchGetDocumentsRe
 			}
 			for _, r := range rows {
 				fv := factRowToView(r.ID, r.DocumentID, r.FactKey, r.FactType, r.Polarity,
-					r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.Lat, r.Lon, r.ValueJson,
+					r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.ValueJson,
 					r.Confidence, r.ValidFrom, r.ValidTo, r.InvalidatedReason)
 				factsByDoc[r.DocumentID] = append(factsByDoc[r.DocumentID], fv)
 				allFactIDs = append(allFactIDs, r.ID)

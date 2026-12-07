@@ -533,7 +533,7 @@ func (s *Service) ApplyContentExtraction(ctx context.Context, req ApplyExtractio
 	q := s.queries.WithTx(tx)
 
 	// Store immutable content_facts regardless of whether a specific document revision is stale.
-	stored := make([]db.UpsertContentFactRow, 0, len(req.Facts))
+	stored := make([]db.ContentFact, 0, len(req.Facts))
 	for _, f := range req.Facts {
 		cf, err := upsertContentFactTx(ctx, q, req.ContentHash, req.ProfileName, req.ProfileVersion, f)
 		if err != nil {
@@ -806,7 +806,7 @@ func (s *Service) GetDocument(ctx context.Context, documentID string, asOf *time
 		}
 		for _, r := range rows {
 			factViews = append(factViews, factRowToView(r.ID, r.DocumentID, r.FactKey, r.FactType, r.Polarity,
-				r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.Lat, r.Lon, r.ValueJson,
+				r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.ValueJson,
 				r.Confidence, r.ValidFrom, r.ValidTo, r.InvalidatedReason))
 		}
 	case asOf != nil:
@@ -819,7 +819,7 @@ func (s *Service) GetDocument(ctx context.Context, documentID string, asOf *time
 		}
 		for _, r := range rows {
 			factViews = append(factViews, factRowToView(r.ID, r.DocumentID, r.FactKey, r.FactType, r.Polarity,
-				r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.Lat, r.Lon, r.ValueJson,
+				r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.ValueJson,
 				r.Confidence, r.ValidFrom, r.ValidTo, r.InvalidatedReason))
 		}
 	default:
@@ -829,7 +829,7 @@ func (s *Service) GetDocument(ctx context.Context, documentID string, asOf *time
 		}
 		for _, r := range rows {
 			factViews = append(factViews, factRowToView(r.ID, r.DocumentID, r.FactKey, r.FactType, r.Polarity,
-				r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.Lat, r.Lon, r.ValueJson,
+				r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.ValueJson,
 				r.Confidence, r.ValidFrom, r.ValidTo, r.InvalidatedReason))
 		}
 	}
@@ -1094,8 +1094,7 @@ func (s *Service) materializeCachedProfileForDocument(ctx context.Context, docID
 		return fmt.Errorf("list cached content facts: %w", err)
 	}
 	for _, cf := range cached {
-		row := db.ListAllContentFactsByHashRow(cf)
-		if _, err := s.materializeContentFactToDocumentTx(ctx, q, docID, doc.CurrentRevisionID.Int64, row); err != nil {
+		if _, err := s.materializeContentFactToDocumentTx(ctx, q, docID, doc.CurrentRevisionID.Int64, cf); err != nil {
 			return err
 		}
 	}
@@ -1388,7 +1387,7 @@ func (s *Service) applyDeterministicFactTx(ctx context.Context, q *db.Queries, d
 	return nil
 }
 
-func (s *Service) materializeContentFactToDocumentTx(ctx context.Context, q *db.Queries, docID string, revID int64, cf db.ListAllContentFactsByHashRow) (bool, error) {
+func (s *Service) materializeContentFactToDocumentTx(ctx context.Context, q *db.Queries, docID string, revID int64, cf db.ContentFact) (bool, error) {
 	suppressed, err := q.IsDocumentFactSuppressed(ctx, db.IsDocumentFactSuppressedParams{
 		DocumentID:       docID,
 		FactKey:          cf.FactKey,
@@ -1426,9 +1425,6 @@ func (s *Service) materializeContentFactToDocumentTx(ctx context.Context, q *db.
 		v := cf.ValueUnit.String
 		f.ValueUnit = &v
 	}
-	if lat, lon, ok := extractLatLon(cf.Lat, cf.Lon); ok {
-		f.ValueGeo = &GeoPoint{Lat: lat, Lon: lon}
-	}
 	if cf.Excerpt.Valid {
 		f.Excerpt = cf.Excerpt.String
 	}
@@ -1463,7 +1459,7 @@ func (s *Service) maybeEnqueueFactEmbeddingTx(
 	docID string,
 	revID int64,
 	contentHash pgtype.Text,
-	df db.UpsertActiveDocumentFactRow,
+	df db.DocumentFact,
 ) error {
 	if s.embeddingModel == "" {
 		return nil
@@ -1497,8 +1493,8 @@ func (s *Service) maybeEnqueueFactEmbeddingTx(
 	return nil
 }
 
-func (s *Service) materializeContentFactRowToDocumentTx(ctx context.Context, q *db.Queries, docID string, revID int64, cf db.UpsertContentFactRow) (bool, error) {
-	return s.materializeContentFactToDocumentTx(ctx, q, docID, revID, db.ListAllContentFactsByHashRow(cf))
+func (s *Service) materializeContentFactRowToDocumentTx(ctx context.Context, q *db.Queries, docID string, revID int64, cf db.ContentFact) (bool, error) {
+	return s.materializeContentFactToDocumentTx(ctx, q, docID, revID, cf)
 }
 
 func profileMatchesAnyAttachment(cfg ProfileConfig, source string, attachments []ContentInput) bool {
@@ -1510,7 +1506,7 @@ func profileMatchesAnyAttachment(cfg ProfileConfig, source string, attachments [
 	return false
 }
 
-func upsertContentFactTx(ctx context.Context, q *db.Queries, contentHash, profileName string, profileVersion int32, f FactInput) (db.UpsertContentFactRow, error) {
+func upsertContentFactTx(ctx context.Context, q *db.Queries, contentHash, profileName string, profileVersion int32, f FactInput) (db.ContentFact, error) {
 	if f.FactType == "" {
 		f.FactType = FactTypeStatement
 	}
@@ -1548,18 +1544,13 @@ func upsertContentFactTx(ctx context.Context, q *db.Queries, contentHash, profil
 	if f.ValueUnit != nil {
 		params.ValueUnit = pgtype.Text{String: *f.ValueUnit, Valid: true}
 	}
-	if f.ValueGeo != nil {
-		params.HasGeo = pgtype.Bool{Bool: true, Valid: true}
-		params.Lat = pgtype.Float8{Float64: f.ValueGeo.Lat, Valid: true}
-		params.Lon = pgtype.Float8{Float64: f.ValueGeo.Lon, Valid: true}
-	}
 	if f.Excerpt != "" {
 		params.Excerpt = pgtype.Text{String: f.Excerpt, Valid: true}
 	}
 	return q.UpsertContentFact(ctx, params)
 }
 
-func upsertActiveDocumentFactTx(ctx context.Context, q *db.Queries, docID string, f FactInput) (db.UpsertActiveDocumentFactRow, error) {
+func upsertActiveDocumentFactTx(ctx context.Context, q *db.Queries, docID string, f FactInput) (db.DocumentFact, error) {
 	if f.FactType == "" {
 		f.FactType = FactTypeStatement
 	}
@@ -1591,18 +1582,13 @@ func upsertActiveDocumentFactTx(ctx context.Context, q *db.Queries, docID string
 	if f.ValueUnit != nil {
 		params.ValueUnit = pgtype.Text{String: *f.ValueUnit, Valid: true}
 	}
-	if f.ValueGeo != nil {
-		params.HasGeo = pgtype.Bool{Bool: true, Valid: true}
-		params.Lat = pgtype.Float8{Float64: f.ValueGeo.Lat, Valid: true}
-		params.Lon = pgtype.Float8{Float64: f.ValueGeo.Lon, Valid: true}
-	}
 	return q.UpsertActiveDocumentFact(ctx, params)
 }
 
 func factRowToView(
 	id int64, docID, factKey, factType, polarity string,
 	valText pgtype.Text, valNum pgtype.Float8, valBool pgtype.Bool, valUnit pgtype.Text,
-	latRaw, lonRaw any, valJSON []byte,
+	valJSON []byte,
 	confidence float64, validFrom, validTo pgtype.Timestamptz, invalidatedReason pgtype.Text,
 ) FactView {
 	fv := FactView{
@@ -1631,9 +1617,6 @@ func factRowToView(
 		v := valUnit.String
 		fv.ValueUnit = &v
 	}
-	if lat, lon, ok := extractLatLon(latRaw, lonRaw); ok {
-		fv.ValueGeo = &GeoPoint{Lat: lat, Lon: lon}
-	}
 	if validTo.Valid {
 		t := validTo.Time
 		fv.ValidTo = &t
@@ -1643,15 +1626,6 @@ func factRowToView(
 		fv.InvalidatedReason = &s
 	}
 	return fv
-}
-
-func extractLatLon(latRaw, lonRaw any) (float64, float64, bool) {
-	lat, ok1 := asFloat64(latRaw)
-	lon, ok2 := asFloat64(lonRaw)
-	if !ok1 || !ok2 {
-		return 0, 0, false
-	}
-	return lat, lon, true
 }
 
 func asFloat64(v any) (float64, bool) {

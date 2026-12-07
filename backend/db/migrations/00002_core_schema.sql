@@ -60,14 +60,13 @@ CREATE TABLE content_facts (
     profile_name TEXT NOT NULL,
     profile_version INT NOT NULL,
     fact_key TEXT NOT NULL,
-    fact_type TEXT NOT NULL CHECK (fact_type IN ('string', 'number', 'bool', 'geo', 'json', 'statement')),
+    fact_type TEXT NOT NULL CHECK (fact_type IN ('string', 'number', 'bool', 'json', 'statement')),
     polarity TEXT NOT NULL DEFAULT 'positive' CHECK (polarity IN ('positive', 'negative')),
     value_fingerprint TEXT NOT NULL,
     value_text TEXT,
     value_num DOUBLE PRECISION,
     value_bool BOOLEAN,
     value_unit TEXT,
-    value_geo geography(Point, 4326),
     value_json JSONB,
     confidence DOUBLE PRECISION NOT NULL DEFAULT 1.0,
     extractor TEXT NOT NULL DEFAULT 'deterministic',
@@ -82,14 +81,13 @@ CREATE TABLE document_facts (
     id BIGSERIAL PRIMARY KEY,
     document_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
     fact_key TEXT NOT NULL,
-    fact_type TEXT NOT NULL CHECK (fact_type IN ('string', 'number', 'bool', 'geo', 'json', 'statement')),
+    fact_type TEXT NOT NULL CHECK (fact_type IN ('string', 'number', 'bool', 'json', 'statement')),
     polarity TEXT NOT NULL DEFAULT 'positive' CHECK (polarity IN ('positive', 'negative')),
     value_fingerprint TEXT NOT NULL,
     value_text TEXT,
     value_num DOUBLE PRECISION,
     value_bool BOOLEAN,
     value_unit TEXT,
-    value_geo geography(Point, 4326),
     value_json JSONB,
     confidence DOUBLE PRECISION NOT NULL DEFAULT 1.0,
     valid_from TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -117,10 +115,6 @@ CREATE INDEX idx_document_facts_key_text_active
 CREATE INDEX idx_document_facts_key_bool_active
     ON document_facts (fact_key, value_bool)
     WHERE valid_to IS NULL AND value_bool IS NOT NULL;
-
-CREATE INDEX idx_document_facts_geo
-    ON document_facts USING GIST (value_geo)
-    WHERE value_geo IS NOT NULL;
 
 CREATE INDEX idx_document_facts_temporal
     ON document_facts (document_id, valid_from, valid_to);

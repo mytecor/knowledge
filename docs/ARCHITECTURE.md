@@ -6,13 +6,13 @@
 
 ## 1. High-Level Overview
 
-The service runs as a single Go binary (`backend/cmd/knowledge`) backed by PostgreSQL (`PostGIS` + `pgvector`). The extraction queue, batch state, and event log live transactionally in PostgreSQL — no external message brokers or object storage are required.
+The service runs as a single Go binary (`backend/cmd/knowledge`) backed by PostgreSQL (`pgvector`). The extraction queue, batch state, and event log live transactionally in PostgreSQL — no external message brokers or object storage are required.
 
 ```mermaid
 flowchart LR
     Clients["Producers & Consumers"] --> HTTP["HTTP/JSON API"]
     HTTP --> Core["Knowledge Core"]
-    Core --> DB[("PostgreSQL (PostGIS + pgvector)")]
+    Core --> DB[("PostgreSQL (pgvector)")]
     DB --> Worker["Extraction Worker (sync / batch)"]
     Worker --> LLM["OpenAI-compatible LLM / GLiNER API"]
     Worker --> Core
@@ -176,7 +176,7 @@ flowchart LR
     GLiNER --> AST["Deterministic AST Builder"]
     AST --> Emb["Batch Leaf Embeddings (768d)"]
     Emb --> Vec["Parallel pgvector / HNSW"]
-    P1["Typed Facts / Geo / Hash"] --> Bool["Boolean Engine (K3 / Exclude)"]
+    P1["Typed Facts / Hash"] --> Bool["Boolean Engine (K3 / Exclude)"]
     Vec --> Bool
     Bool --> Out["document_id + state + score + matches"]
 ```
@@ -230,7 +230,7 @@ sequenceDiagram
 | `PUT /v1/profiles`, `GET /v1/profiles` | Manage versioned Extraction Profiles (`gliner`, `llm`, `vlm`, `json_rules`) |
 | `POST /v1/profiles/{name}/{version}/backfill` | Trigger explicit backfill over existing documents (zero-downtime replacement) |
 | `POST /v1/embeddings` | Store fact vector embeddings (`target_kind = "fact"`) |
-| `POST /v1/search` | Combined search (NL GLiNER + batch embeddings, exact, spatial, vector, temporal, 3VL) |
+| `POST /v1/search` | Combined search (NL GLiNER + batch embeddings, exact, vector, temporal, 3VL) |
 | `POST /v1/search/parse` | Parse a natural-language query into a recursive boolean `QueryAST` via GLiNER2.5 |
 | `GET /v1/events` | Cursor-based event stream (`after`, `limit`, `type`, `document_id`) |
 | `GET /v1/jobs`, `GET /v1/jobs/{id}` | Inspect `extraction_jobs` queue (`status`, `job_kind`, `document_id`, `profile_name`, `limit`, `offset`) + status counts |

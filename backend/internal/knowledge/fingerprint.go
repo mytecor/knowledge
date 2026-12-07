@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 )
@@ -51,12 +50,6 @@ func ComputeFactFingerprint(in FactInput) string {
 	case FactTypeBool:
 		if in.ValueBool != nil {
 			valPart = strconv.FormatBool(*in.ValueBool)
-		}
-	case FactTypeGeo:
-		if in.ValueGeo != nil {
-			lat := math.Round(in.ValueGeo.Lat*1e6) / 1e6
-			lon := math.Round(in.ValueGeo.Lon*1e6) / 1e6
-			valPart = fmt.Sprintf("%.6f,%.6f", lat, lon)
 		}
 	case FactTypeJSON:
 		valPart = string(canonicalJSON(in.ValueJSON))

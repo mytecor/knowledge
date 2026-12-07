@@ -22,7 +22,6 @@ const (
 	FactTypeString    FactType = "string"
 	FactTypeNumber    FactType = "number"
 	FactTypeBool      FactType = "bool"
-	FactTypeGeo       FactType = "geo"
 	FactTypeJSON      FactType = "json"
 	FactTypeStatement FactType = "statement"
 )
@@ -34,12 +33,6 @@ const (
 	PolarityPositive Polarity = "positive"
 	PolarityNegative Polarity = "negative"
 )
-
-// GeoPoint represents a WGS84 latitude/longitude point.
-type GeoPoint struct {
-	Lat float64 `json:"lat"`
-	Lon float64 `json:"lon"`
-}
 
 // ContentInput describes an immutable content unit attached to a document revision.
 type ContentInput struct {
@@ -64,7 +57,6 @@ type FactInput struct {
 	ValueNum    *float64        `json:"value_num,omitempty"`
 	ValueBool   *bool           `json:"value_bool,omitempty"`
 	ValueUnit   *string         `json:"value_unit,omitempty"`
-	ValueGeo    *GeoPoint       `json:"value_geo,omitempty"`
 	ValueJSON   json.RawMessage `json:"value_json,omitempty"`
 	Confidence  float64         `json:"confidence,omitempty"`
 	Extractor   string          `json:"extractor,omitempty"`
@@ -174,7 +166,6 @@ type FactView struct {
 	ValueNum          *float64           `json:"value_num,omitempty"`
 	ValueBool         *bool              `json:"value_bool,omitempty"`
 	ValueUnit         *string            `json:"value_unit,omitempty"`
-	ValueGeo          *GeoPoint          `json:"value_geo,omitempty"`
 	ValueJSON         json.RawMessage    `json:"value_json,omitempty"`
 	Confidence        float64            `json:"confidence"`
 	ValidFrom         time.Time          `json:"valid_from"`
@@ -493,7 +484,7 @@ const (
 )
 
 // SearchQuery supports natural-language queries (parsed via GLiNER2.5 + batch embeddings),
-// nested boolean conditions (3-valued logic), typed filters, spatial filters,
+// nested boolean conditions (3-valued logic), typed filters,
 // vector similarity, content hash lookup, document/source scoping, and temporal as_of queries.
 type SearchQuery struct {
 	Query              string     `json:"query,omitempty"`
@@ -528,22 +519,11 @@ type Condition struct {
 	Value   any    `json:"value,omitempty"`
 	Unit    string `json:"unit,omitempty"`
 
-	// Spatial leaf (PostGIS ST_DWithin)
-	GeoNear *GeoNearPredicate `json:"geo_near,omitempty"`
-
 	// Semantic / vector leaf (pgvector cosine similarity)
 	Vector *VectorPredicate `json:"vector,omitempty"`
 
 	// Identical content hash leaf
 	ContentHash string `json:"content_hash,omitempty"`
-}
-
-// GeoNearPredicate matches documents with a geo fact within RadiusMeters of (Lat, Lon).
-type GeoNearPredicate struct {
-	FactKey      string  `json:"fact_key,omitempty"`
-	Lat          float64 `json:"lat"`
-	Lon          float64 `json:"lon"`
-	RadiusMeters float64 `json:"radius_meters"`
 }
 
 // VectorPredicate matches documents by fact embedding similarity.
@@ -576,7 +556,6 @@ type MatchedEvidence struct {
 	Polarity    Polarity   `json:"polarity,omitempty"`
 	State       MatchState `json:"state"`
 	Similarity  *float64   `json:"similarity,omitempty"`
-	DistanceM   *float64   `json:"distance_meters,omitempty"`
 	ContentHash string     `json:"content_hash,omitempty"`
 	ContentKind string     `json:"content_kind,omitempty"`
 	MediaRef    string     `json:"media_ref,omitempty"`

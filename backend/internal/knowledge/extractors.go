@@ -49,8 +49,6 @@ type GLiNERProfileConfig = ProfileConfig
 // from a json content unit into a normalized FactInput.
 type JSONRule struct {
 	Path       string   `json:"path,omitempty"`
-	LatPath    string   `json:"lat_path,omitempty"`
-	LonPath    string   `json:"lon_path,omitempty"`
 	FactKey    string   `json:"fact_key"`
 	FactType   FactType `json:"fact_type,omitempty"`
 	Polarity   Polarity `json:"polarity,omitempty"`
@@ -216,22 +214,6 @@ func ExtractJSONRules(jsonBody json.RawMessage, rules []JSONRule) ([]FactInput, 
 			}
 		}
 
-		if rule.FactType == FactTypeGeo || (rule.LatPath != "" && rule.LonPath != "") {
-			pts := extractGeoRulePoints(root, rule)
-			for _, pt := range pts {
-				p := pt
-				out = append(out, FactInput{
-					FactKey:    factKey,
-					FactType:   FactTypeGeo,
-					Polarity:   polarity,
-					ValueGeo:   &p,
-					Confidence: conf,
-					Extractor:  ExtractorJSONRules,
-				})
-			}
-			continue
-		}
-
 		if strings.TrimSpace(rule.Path) == "" {
 			continue
 		}
@@ -243,51 +225,6 @@ func ExtractJSONRules(jsonBody json.RawMessage, rules []JSONRule) ([]FactInput, 
 		}
 	}
 	return out, nil
-}
-
-func extractGeoRulePoints(root any, rule JSONRule) []GeoPoint {
-	if rule.LatPath != "" && rule.LonPath != "" {
-		lats := resolveJSONPath(root, rule.LatPath)
-		lons := resolveJSONPath(root, rule.LonPath)
-		n := min(len(lats), len(lons))
-		pts := make([]GeoPoint, 0, n)
-		for i := 0; i < n; i++ {
-			lat, okLat := toFloat64(lats[i])
-			lon, okLon := toFloat64(lons[i])
-			if okLat && okLon {
-				pts = append(pts, GeoPoint{Lat: lat, Lon: lon})
-			}
-		}
-		return pts
-	}
-	if rule.Path == "" {
-		return nil
-	}
-	vals := resolveJSONPath(root, rule.Path)
-	pts := make([]GeoPoint, 0, len(vals))
-	for _, v := range vals {
-		m, ok := v.(map[string]any)
-		if !ok {
-			continue
-		}
-		latRaw, ok1 := m["lat"]
-		if !ok1 {
-			latRaw = m["latitude"]
-		}
-		lonRaw, ok2 := m["lon"]
-		if !ok2 {
-			lonRaw = m["lng"]
-		}
-		if lonRaw == nil {
-			lonRaw = m["longitude"]
-		}
-		lat, okLat := toFloat64(latRaw)
-		lon, okLon := toFloat64(lonRaw)
-		if okLat && okLon {
-			pts = append(pts, GeoPoint{Lat: lat, Lon: lon})
-		}
-	}
-	return pts
 }
 
 func resolveJSONPath(root any, path string) []any {
@@ -501,21 +438,12 @@ func CanonicalFactsJSONSchema() map[string]any {
 							"required":             []string{"fact_key", "fact_type", "polarity"},
 							"properties": map[string]any{
 								"fact_key":   map[string]any{"type": "string"},
-								"fact_type":  map[string]any{"type": "string", "enum": []string{"string", "number", "bool", "geo", "json", "statement"}},
+								"fact_type":  map[string]any{"type": "string", "enum": []string{"string", "number", "bool", "json", "statement"}},
 								"polarity":   map[string]any{"type": "string", "enum": []string{"positive", "negative"}},
 								"value_text": map[string]any{"type": []string{"string", "null"}},
 								"value_num":  map[string]any{"type": []string{"number", "null"}},
 								"value_bool": map[string]any{"type": []string{"boolean", "null"}},
 								"value_unit": map[string]any{"type": []string{"string", "null"}},
-								"value_geo": map[string]any{
-									"type": []string{"object", "null"},
-									"properties": map[string]any{
-										"lat": map[string]any{"type": "number"},
-										"lon": map[string]any{"type": "number"},
-									},
-									"required":             []string{"lat", "lon"},
-									"additionalProperties": false,
-								},
 								"value_json": map[string]any{"type": []string{"object", "array", "null"}},
 								"confidence": map[string]any{"type": []string{"number", "null"}},
 								"excerpt":    map[string]any{"type": []string{"string", "null"}},
@@ -532,9 +460,9 @@ const defaultCanonicalSystemPrompt = `Extract structured facts from the provided
 Return a JSON object with a single key "facts" containing an array of fact objects.
 Each fact object must have:
 - "fact_key": snake_case key
-- "fact_type": one of "string", "number", "bool", "geo", "json", "statement"
+- "fact_type": one of "string", "number", "bool", "json", "statement"
 - "polarity": "positive" (confirmed) or "negative" (explicitly refuted/absent)
-- typed value field matching fact_type ("value_text", "value_num", "value_bool", "value_geo": {"lat": ..., "lon": ...}, or "value_json")
+- typed value field matching fact_type ("value_text", "value_num", "value_bool", or "value_json")
 - optional "value_unit", "confidence" (0..1), and "excerpt"
 If no facts apply, return {"facts": []}.`
 
@@ -736,7 +664,6 @@ type canonicalFactItem struct {
 	ValueNum   *float64        `json:"value_num,omitempty"`
 	ValueBool  *bool           `json:"value_bool,omitempty"`
 	ValueUnit  *string         `json:"value_unit,omitempty"`
-	ValueGeo   *GeoPoint       `json:"value_geo,omitempty"`
 	ValueJSON  json.RawMessage `json:"value_json,omitempty"`
 	Confidence *float64        `json:"confidence,omitempty"`
 	Excerpt    *string         `json:"excerpt,omitempty"`
@@ -818,7 +745,6 @@ func ParseCanonicalFactsOutput(rawJSON string, extractor string) ([]FactInput, e
 			ValueNum:   item.ValueNum,
 			ValueBool:  item.ValueBool,
 			ValueUnit:  valUnit,
-			ValueGeo:   item.ValueGeo,
 			ValueJSON:  valJSON,
 			Confidence: conf,
 			Extractor:  extractor,
@@ -830,8 +756,6 @@ func ParseCanonicalFactsOutput(rawJSON string, extractor string) ([]FactInput, e
 
 func inferCanonicalFactType(item canonicalFactItem) FactType {
 	switch {
-	case item.ValueGeo != nil:
-		return FactTypeGeo
 	case item.ValueNum != nil:
 		return FactTypeNumber
 	case item.ValueBool != nil:
