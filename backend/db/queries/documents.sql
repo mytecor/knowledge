@@ -68,7 +68,8 @@ ORDER BY revision_number DESC;
 INSERT INTO contents (content_hash, kind, mime_type, media_ref, text_body, json_body, metadata)
 VALUES ($1, $2, $3, $4, $5, $6, $7)
 ON CONFLICT (content_hash) DO UPDATE
-SET mime_type = CASE WHEN contents.mime_type = '' THEN EXCLUDED.mime_type ELSE contents.mime_type END
+SET mime_type = CASE WHEN contents.mime_type = '' THEN EXCLUDED.mime_type ELSE contents.mime_type END,
+    media_ref = COALESCE(NULLIF(EXCLUDED.media_ref, ''), contents.media_ref)
 RETURNING content_hash, kind, mime_type, media_ref, text_body, json_body, metadata, created_at;
 
 -- name: GetContent :one

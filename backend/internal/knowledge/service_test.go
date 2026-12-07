@@ -576,3 +576,49 @@ func TestEventStream_NoMVCCGapOnConcurrentTransactions(t *testing.T) {
 		t.Fatalf("expected [%d, %d] after commit, got %+v", seq1, seq2, pageAfter)
 	}
 }
+
+func TestUpsertContentRefreshesMediaRef(t *testing.T) {
+	svc, _ := openTestService(t)
+	ctx := context.Background()
+
+	_, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+		DocumentID:     "doc-media",
+		SourceRevision: "v1",
+		Contents: []knowledge.ContentInput{
+			{
+				ContentHash: "sha256:img-1",
+				Kind:        knowledge.ContentKindImage,
+				MimeType:    "image/jpeg",
+				MediaRef:    "https://s3.example/img-1?X-Amz-Signature=old",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ingest v1: %v", err)
+	}
+
+	// Re-ingest with refreshed presigned URL for the same content_hash.
+	_, err = svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+		DocumentID:     "doc-media",
+		SourceRevision: "v2",
+		Contents: []knowledge.ContentInput{
+			{
+				ContentHash: "sha256:img-1",
+				Kind:        knowledge.ContentKindImage,
+				MimeType:    "image/jpeg",
+				MediaRef:    "https://s3.example/img-1?X-Amz-Signature=new",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ingest v2: %v", err)
+	}
+
+	snap, err := svc.GetDocument(ctx, "doc-media", nil, false)
+	if err != nil {
+		t.Fatalf("get doc-media: %v", err)
+	}
+	if len(snap.Contents) != 1 || snap.Contents[0].MediaRef == nil || *snap.Contents[0].MediaRef != "https://s3.example/img-1?X-Amz-Signature=new" {
+		t.Fatalf("expected refreshed media_ref, got %+v", snap.Contents)
+	}
+}
