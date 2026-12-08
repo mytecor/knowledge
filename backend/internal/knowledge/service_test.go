@@ -622,3 +622,51 @@ func TestUpsertContentRefreshesMediaRef(t *testing.T) {
 		t.Fatalf("expected refreshed media_ref, got %+v", snap.Contents)
 	}
 }
+
+func TestIngestRevisionConcurrentSharedContentNoDeadlock(t *testing.T) {
+	svc, _ := openTestService(t)
+	ctx := context.Background()
+
+	const rounds = 20
+	errCh := make(chan error, 2*rounds)
+	for i := 0; i < rounds; i++ {
+		rev := fmt.Sprintf("r-%d", i)
+		done := make(chan struct{}, 2)
+		go func() {
+			defer func() { done <- struct{}{} }()
+			_, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+				DocumentID:     fmt.Sprintf("doc-ab-%d", i),
+				SourceRevision: rev,
+				Contents: []knowledge.ContentInput{
+					{ContentHash: "sha256:shared-a", Kind: knowledge.ContentKindImage, Position: 0, MediaRef: "https://s3.example/a?sig=" + rev + "1"},
+					{ContentHash: "sha256:shared-b", Kind: knowledge.ContentKindImage, Position: 1, MediaRef: "https://s3.example/b?sig=" + rev + "1"},
+					{ContentHash: "sha256:shared-c", Kind: knowledge.ContentKindImage, Position: 2, MediaRef: "https://s3.example/c?sig=" + rev + "1"},
+				},
+			})
+			if err != nil {
+				errCh <- err
+			}
+		}()
+		go func() {
+			defer func() { done <- struct{}{} }()
+			_, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+				DocumentID:     fmt.Sprintf("doc-ba-%d", i),
+				SourceRevision: rev,
+				Contents: []knowledge.ContentInput{
+					{ContentHash: "sha256:shared-c", Kind: knowledge.ContentKindImage, Position: 0, MediaRef: "https://s3.example/c?sig=" + rev + "2"},
+					{ContentHash: "sha256:shared-b", Kind: knowledge.ContentKindImage, Position: 1, MediaRef: "https://s3.example/b?sig=" + rev + "2"},
+					{ContentHash: "sha256:shared-a", Kind: knowledge.ContentKindImage, Position: 2, MediaRef: "https://s3.example/a?sig=" + rev + "2"},
+				},
+			})
+			if err != nil {
+				errCh <- err
+			}
+		}()
+		<-done
+		<-done
+	}
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent ingest with opposite shared-content order failed: %v", err)
+	}
+}

@@ -185,7 +185,9 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 		}
 	}
 
-	// Upsert all contents and compute new hash set.
+	// Normalize all contents first, then upsert unique rows in canonical sorted
+	// content_hash order so concurrent revisions sharing content hashes in
+	// different gallery orders cannot AB/BA deadlock on contents row locks.
 	newHashSet := make(map[string]ContentInput, len(req.Contents))
 	contentsByHash := make(map[string][]ContentInput, len(req.Contents))
 	resolvedContents := make([]ContentInput, 0, len(req.Contents))
@@ -201,6 +203,21 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 			c.Position = int32(i)
 		}
 
+		resolvedContents = append(resolvedContents, c)
+		if _, exists := newHashSet[c.ContentHash]; !exists {
+			newHashSet[c.ContentHash] = c
+		}
+		contentsByHash[c.ContentHash] = append(contentsByHash[c.ContentHash], c)
+	}
+
+	sortedContentHashes := make([]string, 0, len(newHashSet))
+	for h := range newHashSet {
+		sortedContentHashes = append(sortedContentHashes, h)
+	}
+	slices.Sort(sortedContentHashes)
+
+	for _, h := range sortedContentHashes {
+		c := newHashSet[h]
 		var mediaRef, textBody pgtype.Text
 		if c.MediaRef != "" {
 			mediaRef = pgtype.Text{String: c.MediaRef, Valid: true}
@@ -228,10 +245,6 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 		}); err != nil {
 			return nil, fmt.Errorf("upsert content %s: %w", c.ContentHash, err)
 		}
-
-		resolvedContents = append(resolvedContents, c)
-		newHashSet[c.ContentHash] = c
-		contentsByHash[c.ContentHash] = append(contentsByHash[c.ContentHash], c)
 	}
 
 	nextRevNum, err := q.NextRevisionNumber(ctx, req.DocumentID)
