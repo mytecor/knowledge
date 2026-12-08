@@ -1624,12 +1624,20 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 			}
 			res[r.documentID] = evalOutcome{state: state, score: score, positiveMatches: pos, matches: []MatchedEvidence{ev}}
 		} else {
-			if state == MatchMatched && (prev.state != MatchMatched || sim > prev.score) {
-				prev.state = MatchMatched
-				prev.score = sim
-				prev.positiveMatches = 1
+			prevSim := -1.0
+			if len(prev.matches) > 0 && prev.matches[0].Similarity != nil {
+				prevSim = *prev.matches[0].Similarity
 			}
-			prev.matches = append(prev.matches, ev)
+			if state == MatchMatched {
+				if prev.state != MatchMatched || sim > prev.score {
+					prev.state = MatchMatched
+					prev.score = sim
+					prev.positiveMatches = 1
+					prev.matches = []MatchedEvidence{ev}
+				}
+			} else if prev.state != MatchMatched && sim > prevSim {
+				prev.matches = []MatchedEvidence{ev}
+			}
 			res[r.documentID] = prev
 		}
 	}

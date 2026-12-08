@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"compress/gzip"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"knowledge/backend/internal/knowledge"
@@ -66,6 +68,44 @@ func (r *statusRecorder) WriteHeader(code int) {
 	r.ResponseWriter.WriteHeader(code)
 }
 
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	gw          *gzip.Writer
+	wroteHeader bool
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.wroteHeader = true
+	if code == http.StatusNoContent || code == http.StatusNotModified {
+		g.ResponseWriter.WriteHeader(code)
+		return
+	}
+	g.Header().Del("Content-Length")
+	g.Header().Set("Content-Encoding", "gzip")
+	g.Header().Add("Vary", "Accept-Encoding")
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.gw == nil {
+		return g.ResponseWriter.Write(p)
+	}
+	return g.gw.Write(p)
+}
+
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
@@ -79,7 +119,22 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.mux.ServeHTTP(rec, r)
+	var handlerWriter http.ResponseWriter = rec
+	if r.URL.Path != "/metrics" && strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+		gw := gzipWriterPool.Get().(*gzip.Writer)
+		gw.Reset(rec)
+		gzw := &gzipResponseWriter{ResponseWriter: rec, gw: gw}
+		handlerWriter = gzw
+		defer func() {
+			if gzw.wroteHeader && rec.status != http.StatusNoContent && rec.status != http.StatusNotModified {
+				_ = gw.Close()
+			}
+			gw.Reset(io.Discard)
+			gzipWriterPool.Put(gw)
+		}()
+	}
+
+	s.mux.ServeHTTP(handlerWriter, r)
 	s.metrics.ObserveHTTPRequest(r.Method, r.Pattern, rec.status, time.Since(started))
 }
 
