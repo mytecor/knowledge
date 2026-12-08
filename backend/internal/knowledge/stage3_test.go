@@ -548,3 +548,140 @@ func TestDocumentProcessingStatusLifecycle(t *testing.T) {
 		t.Fatalf("expected ready processing in BatchGetDocuments, got %+v err=%v", batchRes, err)
 	}
 }
+
+func TestIngestRevisionInlineExtractionsSkipDuplicateJobs(t *testing.T) {
+	svc, pool := openTestService(t)
+	ctx := context.Background()
+
+	_, err := svc.UpsertProfile(ctx, knowledge.ExtractionProfile{
+		Name:        "rentals.text",
+		Version:     1,
+		ContentKind: "text",
+		Active:      true,
+		Config:      json.RawMessage(`{"extractor":"llm","roles":["description"]}`),
+	})
+	if err != nil {
+		t.Fatalf("upsert text profile: %v", err)
+	}
+	_, err = svc.UpsertProfile(ctx, knowledge.ExtractionProfile{
+		Name:        "rentals.image",
+		Version:     1,
+		ContentKind: "image",
+		Active:      true,
+		Config:      json.RawMessage(`{"extractor":"vlm","roles":["gallery"]}`),
+	})
+	if err != nil {
+		t.Fatalf("upsert image profile: %v", err)
+	}
+
+	val := "balcony with sea view"
+	res, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+		DocumentID:     "inline-doc-1",
+		Source:         "telegram",
+		SourceRevision: "r1",
+		Contents: []knowledge.ContentInput{
+			{ContentHash: "sha256:text-inline-1", Kind: knowledge.ContentKindText, Role: "description", TextBody: "Nice flat with sea view balcony"},
+			{ContentHash: "sha256:img-inline-1", Kind: knowledge.ContentKindImage, Role: "gallery", MediaRef: "https://cdn/1.jpg"},
+		},
+		Extractions: []knowledge.ContentExtractionInput{
+			{
+				ContentHash:    "sha256:text-inline-1",
+				ProfileName:    "rentals.text",
+				ProfileVersion: 1,
+				Facts: []knowledge.FactInput{
+					{FactKey: "fact:unit", FactType: knowledge.FactTypeStatement, Polarity: knowledge.PolarityPositive, ValueText: &val, Extractor: "llm"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ingest with inline extraction: %v", err)
+	}
+	// Only the image job should be enqueued; text extraction was supplied inline.
+	if res.EnqueuedJobCount != 1 {
+		t.Fatalf("expected 1 enqueued job (image only), got %d", res.EnqueuedJobCount)
+	}
+
+	var textPending, imagePending int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM extraction_jobs WHERE job_kind = 'extract_facts' AND profile_name = 'rentals.text' AND status = 'pending'`).Scan(&textPending); err != nil {
+		t.Fatalf("count text jobs: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM extraction_jobs WHERE job_kind = 'extract_facts' AND profile_name = 'rentals.image' AND status = 'pending'`).Scan(&imagePending); err != nil {
+		t.Fatalf("count image jobs: %v", err)
+	}
+	if textPending != 0 || imagePending != 1 {
+		t.Fatalf("expected textPending=0 imagePending=1, got text=%d image=%d", textPending, imagePending)
+	}
+
+	snap, err := svc.GetDocument(ctx, "inline-doc-1", nil, false)
+	if err != nil {
+		t.Fatalf("get doc: %v", err)
+	}
+	found := false
+	for _, f := range snap.Facts {
+		if f.FactKey == "fact:unit" && f.ValueText != nil && *f.ValueText == val {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected inline fact materialized on document, got %+v", snap.Facts)
+	}
+}
+
+func TestApplyContentExtractionCompletesPendingJobs(t *testing.T) {
+	svc, pool := openTestService(t)
+	ctx := context.Background()
+
+	_, err := svc.UpsertProfile(ctx, knowledge.ExtractionProfile{
+		Name:        "rentals.text",
+		Version:     1,
+		ContentKind: "text",
+		Active:      true,
+		Config:      json.RawMessage(`{"extractor":"llm","roles":["description"]}`),
+	})
+	if err != nil {
+		t.Fatalf("upsert profile: %v", err)
+	}
+
+	_, err = svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+		DocumentID:     "apply-completes-doc",
+		Source:         "telegram",
+		SourceRevision: "r1",
+		Contents: []knowledge.ContentInput{
+			{ContentHash: "sha256:text-pending-1", Kind: knowledge.ContentKindText, Role: "description", TextBody: "Studio near beach"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ingest: %v", err)
+	}
+
+	var pendingBefore int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM extraction_jobs WHERE job_kind = 'extract_facts' AND content_hash = 'sha256:text-pending-1' AND status = 'pending'`).Scan(&pendingBefore); err != nil {
+		t.Fatalf("count pending before: %v", err)
+	}
+	if pendingBefore != 1 {
+		t.Fatalf("expected 1 pending job before ApplyContentExtraction, got %d", pendingBefore)
+	}
+
+	val := "near beach"
+	_, err = svc.ApplyContentExtraction(ctx, knowledge.ApplyExtractionRequest{
+		ContentHash:    "sha256:text-pending-1",
+		ProfileName:    "rentals.text",
+		ProfileVersion: 1,
+		DocumentID:     "apply-completes-doc",
+		Facts: []knowledge.FactInput{
+			{FactKey: "fact:area", FactType: knowledge.FactTypeStatement, Polarity: knowledge.PolarityPositive, ValueText: &val, Extractor: "llm"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("apply extraction: %v", err)
+	}
+
+	var pendingAfter, completedAfter int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FILTER (WHERE status = 'pending'), COUNT(*) FILTER (WHERE status = 'completed') FROM extraction_jobs WHERE job_kind = 'extract_facts' AND content_hash = 'sha256:text-pending-1'`).Scan(&pendingAfter, &completedAfter); err != nil {
+		t.Fatalf("count after: %v", err)
+	}
+	if pendingAfter != 0 || completedAfter != 1 {
+		t.Fatalf("expected pending=0 completed=1 after ApplyContentExtraction, got pending=%d completed=%d", pendingAfter, completedAfter)
+	}
+}

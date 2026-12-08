@@ -81,6 +81,15 @@ SET status = 'completed',
     updated_at = now()
 WHERE id = ANY(sqlc.arg('ids')::bigint[]);
 
+-- name: CompletePendingExtractionJobsByDedupeKey :execrows
+UPDATE extraction_jobs
+SET status = 'completed',
+    locked_until = NULL,
+    last_error = NULL,
+    updated_at = now()
+WHERE dedupe_key = $1
+  AND status = 'pending';
+
 -- name: MarkExtractionJobStale :exec
 UPDATE extraction_jobs
 SET status = 'stale',

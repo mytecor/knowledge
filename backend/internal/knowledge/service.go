@@ -387,6 +387,67 @@ func (s *Service) IngestRevision(ctx context.Context, req IngestRevisionRequest)
 		profileConfigs[key] = cfg
 	}
 
+	addedSet := make(map[string]struct{}, len(added))
+	for _, h := range added {
+		addedSet[h] = struct{}{}
+	}
+
+	// Store any pre-extracted profile facts attached inline with this revision before
+	// checking missing extractions so matching profiles reuse them atomically without
+	// enqueueing duplicate LLM/VLM extraction jobs.
+	for _, ext := range req.Extractions {
+		ch := strings.TrimSpace(ext.ContentHash)
+		if ch == "" {
+			return nil, fmt.Errorf("%w: extraction content_hash is required", ErrInvalidInput)
+		}
+		if _, ok := newHashSet[ch]; !ok {
+			return nil, fmt.Errorf("%w: extraction references content_hash %s not in revision", ErrInvalidInput, ch)
+		}
+		profName := strings.TrimSpace(ext.ProfileName)
+		if profName == "" {
+			profName = "default"
+		}
+		profVer := ext.ProfileVersion
+		if profVer <= 0 {
+			profVer = 1
+		}
+
+		stored := make([]db.ContentFact, 0, len(ext.Facts))
+		for _, f := range ext.Facts {
+			cf, err := upsertContentFactTx(ctx, q, ch, profName, profVer, f)
+			if err != nil {
+				return nil, err
+			}
+			stored = append(stored, cf)
+		}
+		if err := q.UpsertContentExtraction(ctx, db.UpsertContentExtractionParams{
+			ContentHash:    ch,
+			ProfileName:    profName,
+			ProfileVersion: profVer,
+			FactCount:      int32(len(stored)),
+		}); err != nil {
+			return nil, fmt.Errorf("record inline content extraction: %w", err)
+		}
+		dedupeKey := fmt.Sprintf("extract:%s:%s:%d", ch, profName, profVer)
+		if _, err := q.CompletePendingExtractionJobsByDedupeKey(ctx, dedupeKey); err != nil {
+			return nil, fmt.Errorf("complete pending extraction job: %w", err)
+		}
+
+		// For content hashes already present in the previous revision (kept), materialize
+		// inline facts directly; added hashes materialize all cached/inline facts below.
+		if _, isAdded := addedSet[ch]; !isAdded {
+			key := fmt.Sprintf("%s:%d", profName, profVer)
+			_, isActive := activeProfileSet[key]
+			if profName == "deterministic" || (isActive && profileMatchesAnyAttachment(profileConfigs[key], effectiveSource, contentsByHash[ch])) {
+				for _, cf := range stored {
+					if _, err := s.materializeContentFactRowToDocumentTx(ctx, q, req.DocumentID, rev.ID, cf); err != nil {
+						return nil, err
+					}
+				}
+			}
+		}
+	}
+
 	reusedCount := 0
 	enqueuedCount := 0
 	for _, h := range added {
@@ -561,6 +622,10 @@ func (s *Service) ApplyContentExtraction(ctx context.Context, req ApplyExtractio
 		FactCount:      int32(len(stored)),
 	}); err != nil {
 		return nil, fmt.Errorf("record content extraction: %w", err)
+	}
+	dedupeKey := fmt.Sprintf("extract:%s:%s:%d", req.ContentHash, req.ProfileName, req.ProfileVersion)
+	if _, err := q.CompletePendingExtractionJobsByDedupeKey(ctx, dedupeKey); err != nil {
+		return nil, fmt.Errorf("complete pending extraction job: %w", err)
 	}
 
 	res := &ApplyExtractionResult{

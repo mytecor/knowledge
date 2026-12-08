@@ -436,6 +436,24 @@ func (q *Queries) CompleteExtractionJobsBatch(ctx context.Context, ids []int64) 
 	return err
 }
 
+const completePendingExtractionJobsByDedupeKey = `-- name: CompletePendingExtractionJobsByDedupeKey :execrows
+UPDATE extraction_jobs
+SET status = 'completed',
+    locked_until = NULL,
+    last_error = NULL,
+    updated_at = now()
+WHERE dedupe_key = $1
+  AND status = 'pending'
+`
+
+func (q *Queries) CompletePendingExtractionJobsByDedupeKey(ctx context.Context, dedupeKey string) (int64, error) {
+	result, err := q.db.Exec(ctx, completePendingExtractionJobsByDedupeKey, dedupeKey)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const countEmbeddingJobsByDocIDs = `-- name: CountEmbeddingJobsByDocIDs :many
 SELECT document_id, status, COUNT(*)::int AS count
 FROM extraction_jobs

@@ -63,17 +63,28 @@ type FactInput struct {
 	Excerpt     string          `json:"excerpt,omitempty"`
 }
 
+// ContentExtractionInput supplies pre-extracted profile facts for an attached content unit
+// during revision ingestion so knowledge stores and materializes them atomically without
+// enqueueing duplicate extraction jobs.
+type ContentExtractionInput struct {
+	ContentHash    string      `json:"content_hash"`
+	ProfileName    string      `json:"profile_name"`
+	ProfileVersion int32       `json:"profile_version"`
+	Facts          []FactInput `json:"facts"`
+}
+
 // IngestRevisionRequest is the payload delivered by scraper (or another producer).
 type IngestRevisionRequest struct {
-	DocumentID         string          `json:"document_id"`
-	Source             string          `json:"source,omitempty"`
-	SourceRevision     string          `json:"source_revision"`
-	SourceSequence     *int64          `json:"source_sequence,omitempty"`
-	SourceUpdatedAt    *time.Time      `json:"source_updated_at,omitempty"`
-	ExpectedRevision   *int32          `json:"expected_revision,omitempty"`
-	RawPayload         json.RawMessage `json:"raw_payload,omitempty"`
-	Contents           []ContentInput  `json:"contents"`
-	DeterministicFacts []FactInput     `json:"deterministic_facts,omitempty"`
+	DocumentID         string                   `json:"document_id"`
+	Source             string                   `json:"source,omitempty"`
+	SourceRevision     string                   `json:"source_revision"`
+	SourceSequence     *int64                   `json:"source_sequence,omitempty"`
+	SourceUpdatedAt    *time.Time               `json:"source_updated_at,omitempty"`
+	ExpectedRevision   *int32                   `json:"expected_revision,omitempty"`
+	RawPayload         json.RawMessage          `json:"raw_payload,omitempty"`
+	Contents           []ContentInput           `json:"contents"`
+	DeterministicFacts []FactInput              `json:"deterministic_facts,omitempty"`
+	Extractions        []ContentExtractionInput `json:"extractions,omitempty"`
 }
 
 // IngestRevisionResult summarizes revision application and immediate invalidation.
