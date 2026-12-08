@@ -97,13 +97,19 @@ func IsEmbeddableFactType(ft FactType) bool {
 	return ft == FactTypeStatement || ft == FactTypeString
 }
 
-// FormatFactForEmbedding formats a fact into the canonical "<fact_key>: <value_text>" string.
-func FormatFactForEmbedding(factKey, valueText string) string {
-	key := strings.TrimSpace(factKey)
+// FormatFactForEmbedding formats a fact for vector embedding.
+// Statement facts are self-contained assertions embedded as bare value_text so
+// scope/namespace keys do not add noise or fragment fact_embedding_cache.
+// String facts keep "<fact_key>: <value_text>" so short attribute values retain key context.
+func FormatFactForEmbedding(factType FactType, factKey, valueText string) string {
 	val := strings.TrimSpace(valueText)
 	if val == "" {
 		return ""
 	}
+	if factType == FactTypeStatement {
+		return val
+	}
+	key := strings.TrimSpace(factKey)
 	if key == "" {
 		return val
 	}
@@ -238,7 +244,7 @@ func (w *EmbeddingWorker) ProcessBatch(ctx context.Context) (int, error) {
 			}
 			continue
 		}
-		text := FormatFactForEmbedding(job.FactKey.String, job.ValueText.String)
+		text := FormatFactForEmbedding(FactType(job.FactType.String), job.FactKey.String, job.ValueText.String)
 		if text == "" {
 			_ = w.svc.queries.CompleteExtractionJob(ctx, job.ID)
 			if w.metrics != nil {

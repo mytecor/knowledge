@@ -92,7 +92,7 @@ func TestEmbeddingWorker_AutoEnqueueAndBatch(t *testing.T) {
 	if call.Model != "embedding-gemma" || call.Dimensions != 4 || call.TaskType != llmclient.TaskTypeRetrievalDocument || !call.Truncate {
 		t.Fatalf("unexpected embedding request config: %+v", call)
 	}
-	if len(call.Input) != 2 || call.Input[0] != "feature: balcony" || call.Input[1] != "district: central" {
+	if len(call.Input) != 2 || call.Input[0] != "balcony" || call.Input[1] != "district: central" {
 		t.Fatalf("unexpected formatted inputs: %+v", call.Input)
 	}
 
@@ -197,7 +197,7 @@ func TestEmbeddingWorker_IdleBackfill(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Fatalf("idle backfill ProcessBatch failed: n=%d err=%v", n, err)
 	}
-	if len(embedder.calls) != 1 || len(embedder.calls[0].Input) != 1 || embedder.calls[0].Input[0] != "note: quiet street" {
+	if len(embedder.calls) != 1 || len(embedder.calls[0].Input) != 1 || embedder.calls[0].Input[0] != "quiet street" {
 		t.Fatalf("unexpected backfill calls: %+v", embedder.calls)
 	}
 
