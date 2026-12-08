@@ -4,20 +4,43 @@ VALUES ($1, $2, $3, $4, $5, $6, $7)
 ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running', 'batched') DO NOTHING;
 
 -- name: ClaimNextExtractionJob :one
-WITH next_job AS (
-    SELECT j.id
+WITH pending_candidates AS (
+    SELECT j.id, j.next_run_at
     FROM extraction_jobs j
     LEFT JOIN extraction_profiles p
       ON p.name = j.profile_name AND p.version = j.profile_version
     WHERE j.job_kind = 'extract_facts'
-      AND COALESCE(LOWER(p.config->>'execution_mode'), '') <> 'batch'
-      AND (
-        (j.status = 'pending' AND j.next_run_at <= now())
-        OR (j.status = 'running' AND j.locked_until IS NOT NULL AND j.locked_until <= now())
-    )
+      AND j.status = 'pending'
+      AND j.next_run_at <= now()
       AND j.attempts < j.max_attempts
+      AND COALESCE(LOWER(p.config->>'execution_mode'), '') <> 'batch'
     ORDER BY j.next_run_at ASC, j.id ASC
     FOR UPDATE OF j SKIP LOCKED
+    LIMIT 1
+),
+expired_candidates AS (
+    SELECT j.id, j.next_run_at
+    FROM extraction_jobs j
+    LEFT JOIN extraction_profiles p
+      ON p.name = j.profile_name AND p.version = j.profile_version
+    WHERE j.job_kind = 'extract_facts'
+      AND j.status = 'running'
+      AND j.locked_until IS NOT NULL
+      AND j.locked_until <= now()
+      AND j.attempts < j.max_attempts
+      AND COALESCE(LOWER(p.config->>'execution_mode'), '') <> 'batch'
+    ORDER BY j.locked_until ASC, j.id ASC
+    FOR UPDATE OF j SKIP LOCKED
+    LIMIT 1
+),
+next_job AS (
+    SELECT id
+    FROM (
+        SELECT id, next_run_at FROM pending_candidates
+        UNION ALL
+        SELECT id, next_run_at FROM expired_candidates
+    ) combined
+    ORDER BY next_run_at ASC, id ASC
     LIMIT 1
 )
 UPDATE extraction_jobs j
@@ -49,6 +72,14 @@ SET status = 'completed',
     last_error = NULL,
     updated_at = now()
 WHERE id = $1;
+
+-- name: CompleteExtractionJobsBatch :exec
+UPDATE extraction_jobs
+SET status = 'completed',
+    locked_until = NULL,
+    last_error = NULL,
+    updated_at = now()
+WHERE id = ANY(sqlc.arg('ids')::bigint[]);
 
 -- name: MarkExtractionJobStale :exec
 UPDATE extraction_jobs
@@ -149,18 +180,39 @@ WHERE NOT EXISTS (
 ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running', 'batched') DO NOTHING;
 
 -- name: ClaimNextFactEmbeddingJobs :many
-WITH next_jobs AS (
-    SELECT id
+WITH pending_candidates AS (
+    SELECT id, next_run_at
     FROM extraction_jobs
     WHERE job_kind = 'embed_fact'
+      AND status = 'pending'
       AND profile_name = sqlc.arg('model')::text
-      AND (
-          (status = 'pending' AND next_run_at <= now())
-          OR (status = 'running' AND locked_until IS NOT NULL AND locked_until <= now())
-      )
+      AND next_run_at <= now()
       AND attempts < max_attempts
     ORDER BY next_run_at ASC, id ASC
     FOR UPDATE SKIP LOCKED
+    LIMIT sqlc.arg('limit_rows')::int
+),
+expired_candidates AS (
+    SELECT id, next_run_at
+    FROM extraction_jobs
+    WHERE job_kind = 'embed_fact'
+      AND status = 'running'
+      AND profile_name = sqlc.arg('model')::text
+      AND locked_until IS NOT NULL
+      AND locked_until <= now()
+      AND attempts < max_attempts
+    ORDER BY locked_until ASC, id ASC
+    FOR UPDATE SKIP LOCKED
+    LIMIT sqlc.arg('limit_rows')::int
+),
+next_jobs AS (
+    SELECT id
+    FROM (
+        SELECT id, next_run_at FROM pending_candidates
+        UNION ALL
+        SELECT id, next_run_at FROM expired_candidates
+    ) combined
+    ORDER BY next_run_at ASC, id ASC
     LIMIT sqlc.arg('limit_rows')::int
 ),
 claimed AS (

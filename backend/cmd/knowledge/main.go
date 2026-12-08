@@ -254,6 +254,7 @@ func main() {
 					Model:        embModel,
 					Dims:         embDims,
 					BatchSize:    int32(envInt("EMBEDDING_BATCH_SIZE", 32)),
+					Concurrency:  envInt("EMBEDDING_CONCURRENCY", 1),
 					PollInterval: envDuration("EMBEDDING_POLL_INTERVAL", 2*time.Second),
 				}
 				embWorker := knowledge.NewEmbeddingWorker(svc, embClient, logger, embCfg)
@@ -268,6 +269,7 @@ func main() {
 					"model", embCfg.Model,
 					"dims", embCfg.Dims,
 					"batch_size", embCfg.BatchSize,
+					"concurrency", embCfg.Concurrency,
 					"poll_interval", embCfg.PollInterval,
 					"timeout", embWorkerTimeout,
 				)

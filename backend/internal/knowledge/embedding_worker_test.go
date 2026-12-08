@@ -2,8 +2,10 @@ package knowledge_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,14 +14,18 @@ import (
 )
 
 type fakeFactEmbedder struct {
+	mu    sync.Mutex
 	calls []llmclient.EmbeddingsRequest
 	fn    func(ctx context.Context, req llmclient.EmbeddingsRequest) ([][]float32, error)
 }
 
 func (f *fakeFactEmbedder) CreateEmbeddings(ctx context.Context, req llmclient.EmbeddingsRequest) ([][]float32, error) {
+	f.mu.Lock()
 	f.calls = append(f.calls, req)
-	if f.fn != nil {
-		return f.fn(ctx, req)
+	fn := f.fn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
 	}
 	out := make([][]float32, len(req.Input))
 	for i := range req.Input {
@@ -313,5 +319,80 @@ func TestEmbeddingWorker_RetryAndSingleItemFallback(t *testing.T) {
 	}
 	if jobsRes.Counts["completed"] != 1 || jobsRes.Counts["failed"] != 1 {
 		t.Fatalf("expected 1 completed and 1 failed job, got %v", jobsRes.Counts)
+	}
+}
+
+func TestEmbeddingWorker_LargeBatchChunkingAndConcurrency(t *testing.T) {
+	svc, pool := openTestService(t)
+	ctx := context.Background()
+
+	svc.SetEmbeddingConfig("embedding-gemma", 4)
+
+	// Ingest 2 documents totaling 100 facts (75 unique + 25 duplicates).
+	var factsDoc1 []knowledge.FactInput
+	for i := 0; i < 75; i++ {
+		val := fmt.Sprintf("feature-%03d", i)
+		factsDoc1 = append(factsDoc1, knowledge.FactInput{
+			ContentHash: "c-chunk-1",
+			FactKey:     "feature",
+			FactType:    knowledge.FactTypeStatement,
+			ValueText:   &val,
+		})
+	}
+	if _, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+		DocumentID:         "chunk-doc-1",
+		Source:             "test",
+		SourceRevision:     "r1",
+		Contents:           []knowledge.ContentInput{{ContentHash: "c-chunk-1", Kind: knowledge.ContentKindText, TextBody: "doc1"}},
+		DeterministicFacts: factsDoc1,
+	}); err != nil {
+		t.Fatalf("ingest doc1: %v", err)
+	}
+
+	var factsDoc2 []knowledge.FactInput
+	for i := 0; i < 25; i++ {
+		val := fmt.Sprintf("feature-%03d", i)
+		factsDoc2 = append(factsDoc2, knowledge.FactInput{
+			ContentHash: "c-chunk-2",
+			FactKey:     "feature",
+			FactType:    knowledge.FactTypeStatement,
+			ValueText:   &val,
+		})
+	}
+	if _, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+		DocumentID:         "chunk-doc-2",
+		Source:             "test",
+		SourceRevision:     "r1",
+		Contents:           []knowledge.ContentInput{{ContentHash: "c-chunk-2", Kind: knowledge.ContentKindText, TextBody: "doc2"}},
+		DeterministicFacts: factsDoc2,
+	}); err != nil {
+		t.Fatalf("ingest doc2: %v", err)
+	}
+
+	embedder := &fakeFactEmbedder{}
+	worker := knowledge.NewEmbeddingWorker(svc, embedder, nil, knowledge.EmbeddingWorkerConfig{
+		Model:       "embedding-gemma",
+		Dims:        4,
+		BatchSize:   256,
+		Concurrency: 2,
+	})
+
+	n, err := worker.ProcessBatch(ctx)
+	if err != nil || n != 100 {
+		t.Fatalf("ProcessBatch failed: n=%d err=%v", n, err)
+	}
+	if len(embedder.calls) != 2 {
+		t.Fatalf("expected 2 chunked /v1/embeddings calls (64 + 11), got %d", len(embedder.calls))
+	}
+	if len(embedder.calls[0].Input) != llmclient.MaxEmbeddingBatchSize || len(embedder.calls[1].Input) != 11 {
+		t.Fatalf("unexpected chunk sizes: %d, %d", len(embedder.calls[0].Input), len(embedder.calls[1].Input))
+	}
+
+	var embCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM embeddings WHERE target_kind = 'fact' AND model = 'embedding-gemma'`).Scan(&embCount); err != nil {
+		t.Fatalf("count embeddings: %v", err)
+	}
+	if embCount != 100 {
+		t.Fatalf("expected 100 stored embeddings, got %d", embCount)
 	}
 }
