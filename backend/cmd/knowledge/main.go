@@ -124,7 +124,7 @@ func main() {
 		if enableAPI {
 			queryParserModel := strings.TrimSpace(os.Getenv("SEARCH_GLINER_MODEL"))
 			if queryParserModel == "" {
-				queryParserModel = strings.TrimSpace(os.Getenv("LLM_MODEL"))
+				queryParserModel = llmclient.DefaultGLiNERModel
 			}
 			queryParserClient := llmclient.NewClient(llmclient.Config{
 				BaseURL:    llmBaseURL,

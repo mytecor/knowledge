@@ -14,7 +14,7 @@ func TestBatchClient_FullLifecycle(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/batches/prepare":
-			_ = json.NewEncoder(w).Encode(map[string]string{"id": "batch-ws-1", "model": DefaultGLiNERModel})
+			_ = json.NewEncoder(w).Encode(map[string]string{"id": "batch-ws-1", "model": "gpt-4o-mini"})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/files":
 			if got := r.FormValue("purpose"); got != "batch" {
 				t.Errorf("expected purpose=batch, got %q", got)
@@ -48,7 +48,7 @@ func TestBatchClient_FullLifecycle(t *testing.T) {
 				"output_file_id": "file-out-1",
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/files/file-out-1/content":
-			line1 := `{"custom_id":"1","response":{"status_code":200,"body":{"choices":[{"message":{"content":"{\"entities\":{\"feature\":[\"balcony\"]}}"}}]}}}`
+			line1 := `{"custom_id":"1","response":{"status_code":200,"body":{"choices":[{"message":{"content":"{\"facts\":[{\"fact_key\":\"feature\",\"fact_type\":\"statement\",\"polarity\":\"positive\",\"value_text\":\"balcony\"}]}"}}]}}}`
 			line2 := `{"custom_id":"2","error":{"code":"upstream_failed","message":"boom"}}`
 			_, _ = io.WriteString(w, line1+"\n"+line2+"\n")
 		default:
@@ -60,7 +60,7 @@ func TestBatchClient_FullLifecycle(t *testing.T) {
 	c := NewClient(Config{BaseURL: srv.URL})
 	ctx := context.Background()
 
-	prep, err := c.PrepareBatch(ctx, DefaultGLiNERModel)
+	prep, err := c.PrepareBatch(ctx, "gpt-4o-mini")
 	if err != nil || prep.ID != "batch-ws-1" {
 		t.Fatalf("PrepareBatch: prep=%+v err=%v", prep, err)
 	}

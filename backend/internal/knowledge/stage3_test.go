@@ -19,10 +19,6 @@ type stage3FakeChatExtractor struct {
 	responseJSON string
 }
 
-func (f *stage3FakeChatExtractor) ExtractGLiNER(ctx context.Context, text string, schema map[string]any, threshold float64, includeConf, includeSpans bool) (map[string]any, error) {
-	return map[string]any{}, nil
-}
-
 func (f *stage3FakeChatExtractor) ChatCompletions(ctx context.Context, reqBody map[string]any) (string, error) {
 	f.calls.Add(1)
 	f.lastReqBody = reqBody

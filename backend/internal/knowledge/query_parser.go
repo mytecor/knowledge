@@ -77,6 +77,18 @@ func (a *QueryAST) Clone() *QueryAST {
 	return &cp
 }
 
+// GLiNERExtractor abstracts GLiNER2.5 inference calls used by GLiNERQueryParser.
+type GLiNERExtractor interface {
+	ExtractGLiNER(
+		ctx context.Context,
+		text string,
+		schema map[string]any,
+		threshold float64,
+		includeConfidence bool,
+		includeSpans bool,
+	) (map[string]any, error)
+}
+
 // QueryParser parses a natural-language search query into a QueryAST.
 type QueryParser interface {
 	ParseQuery(ctx context.Context, query string) (*QueryAST, error)

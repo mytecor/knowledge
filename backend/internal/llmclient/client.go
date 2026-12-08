@@ -91,9 +91,6 @@ type Client struct {
 // NewClient creates a new OpenAI-compatible LLM API client.
 func NewClient(cfg Config) *Client {
 	model := strings.TrimSpace(cfg.Model)
-	if model == "" {
-		model = DefaultGLiNERModel
-	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 35 * time.Second}
@@ -112,7 +109,7 @@ func (c *Client) DefaultModel() string {
 }
 
 // ChatCompletions sends an OpenAI-compatible /v1/chat/completions request body
-// (supporting GLiNER, LLM structured outputs, and VLM multimodal messages) and
+// (supporting LLM structured outputs and VLM multimodal messages) and
 // returns choices[0].message.content.
 func (c *Client) ChatCompletions(ctx context.Context, reqBody map[string]any) (string, error) {
 	if c.baseURL == "" {
@@ -126,7 +123,7 @@ func (c *Client) ChatCompletions(ctx context.Context, reqBody map[string]any) (s
 	for k, v := range reqBody {
 		bodyCopy[k] = v
 	}
-	if model, _ := bodyCopy["model"].(string); strings.TrimSpace(model) == "" {
+	if model, _ := bodyCopy["model"].(string); strings.TrimSpace(model) == "" && c.defaultModel != "" {
 		bodyCopy["model"] = c.defaultModel
 	}
 
@@ -265,8 +262,13 @@ func (c *Client) ExtractGLiNER(
 		threshold = 0.5
 	}
 
+	model := c.defaultModel
+	if model == "" {
+		model = DefaultGLiNERModel
+	}
+
 	reqBody := GLiNERRequest{
-		Model: c.defaultModel,
+		Model: model,
 		Messages: []ChatMessage{
 			{Role: "user", Content: text},
 		},

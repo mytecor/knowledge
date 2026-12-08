@@ -14,7 +14,7 @@ flowchart LR
     HTTP --> Core["Knowledge Core"]
     Core --> DB[("PostgreSQL (pgvector)")]
     DB --> Worker["Extraction Worker (sync / batch)"]
-    Worker --> LLM["OpenAI-compatible LLM / GLiNER API"]
+    Worker --> LLM["OpenAI-compatible LLM / VLM API"]
     Worker --> Core
 ```
 
@@ -23,7 +23,7 @@ flowchart LR
 | `backend/cmd/knowledge` | Env/flag configuration, worker mode selection, graceful shutdown |
 | `backend/internal/httpapi` | REST HTTP/JSON API |
 | `backend/internal/knowledge` | Revision diffing, invalidation, temporal search, extraction workers |
-| `backend/internal/llmclient` | OpenAI-compatible Chat Completions (including GLiNER) and Batch API client |
+| `backend/internal/llmclient` | OpenAI-compatible Chat Completions (LLM/VLM extraction and GLiNER search query parsing) and Batch API client |
 | `backend/internal/db` | `sqlc`-generated PostgreSQL query layer |
 
 ---
@@ -112,8 +112,7 @@ flowchart LR
 The worker mode is selected at startup via `LLM_MODE` (`sync` | `batch` | `hybrid` | `disabled`) or the `-llm-mode` flag. In `hybrid` mode both workers run simultaneously: profiles with `execution_mode: "batch"` are routed to `BatchExtractionWorker`, while profiles with `execution_mode: ""` or `"sync"` run on `ExtractionWorker` (with configurable `LLM_SYNC_CONCURRENCY`).
 
 Supported profile extractors (configured via `extraction_profiles.config.extractor`):
-- `gliner` — text extraction via GLiNER schema.
-- `llm` — universal LLM extraction for `text` and `json` using the canonical `{"facts": [...]}` structured output (`json_schema` or `json_object`), with optional `max_tokens` and `require_verbatim_excerpt: true` quote grounding.
+- `llm` *(default)* — universal LLM extraction for `text` and `json` using the canonical `{"facts": [...]}` structured output (`json_schema` or `json_object`), with optional `max_tokens` and `require_verbatim_excerpt: true` quote grounding.
 - `vlm` — multimodal image extraction (`media_ref` passed as `image_url`, or downloaded over HTTP(S), GIF/WebP-normalized to PNG, and base64-inlined when `inline_image: true`), with optional `max_tokens`.
 - `json_rules` — deterministic dot-path / array (`[*]`) rule mapping for `json` content; runs synchronously during `IngestRevision` and locally during backfill without LLM calls.
 
@@ -227,7 +226,7 @@ sequenceDiagram
 | `POST /v1/documents/{id}/facts` | Assert external enrichment or manual facts (with `replace_keys`, `replace_all`, and `override` suppression) |
 | `POST /v1/documents/{id}/suppressions`, `DELETE /v1/documents/{id}/suppressions/{suppression_id}` | Suppress a specific fact (`fact_id` or `fact_key`+`value_fingerprint`) or whole `fact_key`, and lift suppressions |
 | `POST /v1/extractions` | Apply external extraction results (with stale protection) |
-| `PUT /v1/profiles`, `GET /v1/profiles` | Manage versioned Extraction Profiles (`gliner`, `llm`, `vlm`, `json_rules`) |
+| `PUT /v1/profiles`, `GET /v1/profiles` | Manage versioned Extraction Profiles (`llm`, `vlm`, `json_rules`) |
 | `POST /v1/profiles/{name}/{version}/backfill` | Trigger explicit backfill over existing documents (zero-downtime replacement) |
 | `POST /v1/embeddings` | Store fact vector embeddings (`target_kind = "fact"`) |
 | `POST /v1/search` | Combined search (NL GLiNER + batch embeddings, exact, vector, temporal, 3VL) |
@@ -256,7 +255,7 @@ sequenceDiagram
 | `LLM_BASE_URL` | *(empty)* | OpenAI-compatible API base URL; worker stays disabled if empty |
 | `LLM_API_KEY` | *(empty)* | Interactive Bearer token (used by realtime query parser, and worker fallback) |
 | `LLM_WORKER_API_KEY` | `LLM_API_KEY` | Background worker Bearer token (separates background extraction priority from interactive search) |
-| `LLM_MODEL` | `fastino/gliner2.5-multi-v1` | Default model |
+| `LLM_MODEL` | *(empty)* | Default extraction model (overridable per profile via `config.model`) |
 | `LLM_MODE` | `sync` | Worker mode: `sync` \| `batch` \| `hybrid` \| `disabled` (or `-llm-mode` flag) |
 | `LLM_SYNC_CONCURRENCY` | `1` | Parallel sync extraction worker goroutines |
 | `LLM_BATCH_MIN_SIZE` | `1` | Minimum pending jobs per profile before submitting a batch (overridden by `LLM_BATCH_MAX_WAIT`) |
@@ -272,5 +271,5 @@ sequenceDiagram
 | `EMBEDDING_DIMS` | `768` | Requested embedding vector dimensionality |
 | `EMBEDDING_BATCH_SIZE` | `32` | Max `embed_fact` jobs per `/v1/embeddings` request (capped at 64) |
 | `EMBEDDING_POLL_INTERVAL` | `2s` | Polling interval when no `embed_fact` jobs are pending |
-| `SEARCH_GLINER_MODEL` | `LLM_MODEL` | GLiNER model name for realtime query parsing (`POST /v1/search`, `POST /v1/search/parse`) |
+| `SEARCH_GLINER_MODEL` | `fastino/gliner2.5-multi-v1` | GLiNER model name for realtime query parsing (`POST /v1/search`, `POST /v1/search/parse`) |
 | `SEARCH_GLINER_THRESHOLD` | `0.35` | Span confidence threshold for GLiNER query parsing |

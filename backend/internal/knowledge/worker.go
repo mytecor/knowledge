@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -17,20 +15,8 @@ import (
 	"knowledge/backend/internal/llmclient"
 )
 
-// GLiNERExtractor abstracts sync extraction API calls for testability.
-type GLiNERExtractor interface {
-	ExtractGLiNER(
-		ctx context.Context,
-		text string,
-		schema map[string]any,
-		threshold float64,
-		includeConfidence bool,
-		includeSpans bool,
-	) (map[string]any, error)
-}
-
 // ChatExtractor abstracts generic OpenAI-compatible /v1/chat/completions calls
-// for GLiNER, LLM, and VLM extraction.
+// for LLM and VLM extraction.
 type ChatExtractor interface {
 	ChatCompletions(ctx context.Context, reqBody map[string]any) (string, error)
 	DefaultModel() string
@@ -39,7 +25,7 @@ type ChatExtractor interface {
 // ExtractionWorker polls PostgreSQL extraction_jobs and runs sync extraction requests.
 type ExtractionWorker struct {
 	svc         *Service
-	extractor   GLiNERExtractor
+	extractor   ChatExtractor
 	logger      *slog.Logger
 	metrics     WorkerMetrics
 	pollEvery   time.Duration
@@ -49,7 +35,7 @@ type ExtractionWorker struct {
 }
 
 // NewExtractionWorker constructs a background worker for extraction_jobs.
-func NewExtractionWorker(svc *Service, extractor GLiNERExtractor, logger *slog.Logger) *ExtractionWorker {
+func NewExtractionWorker(svc *Service, extractor ChatExtractor, logger *slog.Logger) *ExtractionWorker {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -233,64 +219,12 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 			return "", err
 		}
 
-	case ExtractorGLiNER:
-		if chat, ok := w.extractor.(ChatExtractor); ok {
-			body, skip, err := BuildExtractionRequestBody(ctx, cfg, chat.DefaultModel(), content, nil)
-			if err != nil {
-				return "", err
-			}
-			if skip {
-				_ = w.svc.queries.UpsertContentExtraction(ctx, db.UpsertContentExtractionParams{
-					ContentHash:    job.ContentHash.String,
-					ProfileName:    job.ProfileName,
-					ProfileVersion: job.ProfileVersion,
-					FactCount:      0,
-				})
-				return "skipped", w.svc.queries.CompleteExtractionJob(ctx, job.ID)
-			}
-			rawContent, err := chat.ChatCompletions(ctx, body)
-			if err != nil {
-				return "", err
-			}
-			facts, err = ParseExtractorOutput(ext, rawContent)
-			if err != nil {
-				return "", err
-			}
-		} else {
-			if w.extractor == nil {
-				return "", fmt.Errorf("%w: no extractor client configured", ErrInvalidInput)
-			}
-			text := extractTextForLLM(content)
-			if text == "" {
-				_ = w.svc.queries.UpsertContentExtraction(ctx, db.UpsertContentExtractionParams{
-					ContentHash:    job.ContentHash.String,
-					ProfileName:    job.ProfileName,
-					ProfileVersion: job.ProfileVersion,
-					FactCount:      0,
-				})
-				return "skipped", w.svc.queries.CompleteExtractionJob(ctx, job.ID)
-			}
-			raw, err := w.extractor.ExtractGLiNER(
-				ctx,
-				text,
-				cfg.Schema,
-				cfg.Threshold,
-				cfg.IncludeConfidence,
-				cfg.IncludeSpans,
-			)
-			if err != nil {
-				return "", err
-			}
-			facts = ParseGLiNEROutput(raw)
-		}
-
 	case ExtractorLLM, ExtractorVLM:
-		chat, ok := w.extractor.(ChatExtractor)
-		if !ok {
+		if w.extractor == nil {
 			return "", fmt.Errorf("%w: extractor %q requires ChatExtractor client", ErrInvalidInput, ext)
 		}
 		inliner, _ := w.extractor.(ImageInliner)
-		body, skip, err := BuildExtractionRequestBody(ctx, cfg, chat.DefaultModel(), content, inliner)
+		body, skip, err := BuildExtractionRequestBody(ctx, cfg, w.extractor.DefaultModel(), content, inliner)
 		if err != nil {
 			return "", err
 		}
@@ -303,7 +237,7 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 			})
 			return "skipped", w.svc.queries.CompleteExtractionJob(ctx, job.ID)
 		}
-		rawContent, err := chat.ChatCompletions(ctx, body)
+		rawContent, err := w.extractor.ChatCompletions(ctx, body)
 		if err != nil {
 			return "", err
 		}
@@ -316,7 +250,7 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 		return "", fmt.Errorf("%w: unsupported profile extractor %q", ErrInvalidInput, ext)
 	}
 
-	if cfg.RequireVerbatimExcerpt && (ext == ExtractorLLM || ext == ExtractorGLiNER) {
+	if cfg.RequireVerbatimExcerpt && ext == ExtractorLLM {
 		facts = FilterVerbatimExcerptFacts(facts, extractTextForLLM(content))
 	}
 
@@ -340,83 +274,4 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 		})
 	}
 	return "completed", w.svc.queries.CompleteExtractionJob(ctx, job.ID)
-}
-
-// ParseGLiNEROutput converts GLiNER2.5 JSON responses (entities, classifications, or structures)
-// into normalized FactInput items.
-func ParseGLiNEROutput(raw map[string]any) []FactInput {
-	var out []FactInput
-	if entities, ok := raw["entities"].(map[string]any); ok {
-		for label, items := range entities {
-			out = append(out, parseGLiNERItems(label, items)...)
-		}
-	}
-	for k, v := range raw {
-		if k == "entities" {
-			continue
-		}
-		out = append(out, parseGLiNERItems(k, v)...)
-	}
-	return out
-}
-
-func parseGLiNERItems(factKey string, val any) []FactInput {
-	var out []FactInput
-	switch x := val.(type) {
-	case string:
-		out = append(out, buildGLiNERFact(factKey, x, 1.0))
-	case []any:
-		for _, item := range x {
-			switch elem := item.(type) {
-			case string:
-				out = append(out, buildGLiNERFact(factKey, elem, 1.0))
-			case map[string]any:
-				text, _ := elem["text"].(string)
-				if text == "" {
-					text, _ = elem["label"].(string)
-				}
-				conf := 1.0
-				if c, ok := elem["confidence"].(float64); ok && c > 0 {
-					conf = c
-				}
-				if text != "" {
-					out = append(out, buildGLiNERFact(factKey, text, conf))
-				}
-			}
-		}
-	case map[string]any:
-		if label, ok := x["label"].(string); ok && label != "" {
-			conf := 1.0
-			if c, ok := x["confidence"].(float64); ok && c > 0 {
-				conf = c
-			}
-			out = append(out, buildGLiNERFact(factKey, label, conf))
-		}
-	}
-	return out
-}
-
-func buildGLiNERFact(factKey, text string, conf float64) FactInput {
-	trimmed := strings.TrimSpace(text)
-	if n, err := strconv.ParseFloat(trimmed, 64); err == nil {
-		return FactInput{
-			FactKey:    factKey,
-			FactType:   FactTypeNumber,
-			Polarity:   PolarityPositive,
-			ValueNum:   &n,
-			ValueText:  &trimmed,
-			Confidence: conf,
-			Extractor:  "gliner",
-			Excerpt:    trimmed,
-		}
-	}
-	return FactInput{
-		FactKey:    factKey,
-		FactType:   FactTypeStatement,
-		Polarity:   PolarityPositive,
-		ValueText:  &trimmed,
-		Confidence: conf,
-		Extractor:  "gliner",
-		Excerpt:    trimmed,
-	}
 }

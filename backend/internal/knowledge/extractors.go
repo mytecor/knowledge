@@ -9,11 +9,9 @@ import (
 	"strings"
 
 	"knowledge/backend/internal/db"
-	"knowledge/backend/internal/llmclient"
 )
 
 const (
-	ExtractorGLiNER    = "gliner"
 	ExtractorLLM       = "llm"
 	ExtractorVLM       = "vlm"
 	ExtractorJSONRules = "json_rules"
@@ -21,29 +19,22 @@ const (
 
 // ProfileConfig is the expected JSON config inside extraction_profiles.config.
 type ProfileConfig struct {
-	Extractor              string         `json:"extractor"`                // "gliner" (default) | "llm" | "vlm" | "json_rules"
-	ExecutionMode          string         `json:"execution_mode,omitempty"` // "" (inherit) | "sync" | "batch"
-	Sources                []string       `json:"sources,omitempty"`
-	Roles                  []string       `json:"roles,omitempty"`
-	MimeTypes              []string       `json:"mime_types,omitempty"`
-	Model                  string         `json:"model,omitempty"`
-	SystemPrompt           string         `json:"system_prompt,omitempty"`
-	UserPrompt             string         `json:"user_prompt,omitempty"`
-	ResponseFormat         string         `json:"response_format,omitempty"` // "json_schema" (default) | "json_object"
-	Temperature            *float64       `json:"temperature,omitempty"`
-	MaxTokens              int            `json:"max_tokens,omitempty"`
-	RequireVerbatimExcerpt bool           `json:"require_verbatim_excerpt,omitempty"`
-	InlineImage            bool           `json:"inline_image,omitempty"`
-	ImageDetail            string         `json:"image_detail,omitempty"` // "auto" | "low" | "high"
-	Schema                 map[string]any `json:"schema,omitempty"`
-	Threshold              float64        `json:"threshold,omitempty"`
-	IncludeConfidence      bool           `json:"include_confidence,omitempty"`
-	IncludeSpans           bool           `json:"include_spans,omitempty"`
-	Rules                  []JSONRule     `json:"rules,omitempty"`
+	Extractor              string     `json:"extractor"`                // "llm" (default) | "vlm" | "json_rules"
+	ExecutionMode          string     `json:"execution_mode,omitempty"` // "" (inherit) | "sync" | "batch"
+	Sources                []string   `json:"sources,omitempty"`
+	Roles                  []string   `json:"roles,omitempty"`
+	MimeTypes              []string   `json:"mime_types,omitempty"`
+	Model                  string     `json:"model,omitempty"`
+	SystemPrompt           string     `json:"system_prompt,omitempty"`
+	UserPrompt             string     `json:"user_prompt,omitempty"`
+	ResponseFormat         string     `json:"response_format,omitempty"` // "json_schema" (default) | "json_object"
+	Temperature            *float64   `json:"temperature,omitempty"`
+	MaxTokens              int        `json:"max_tokens,omitempty"`
+	RequireVerbatimExcerpt bool       `json:"require_verbatim_excerpt,omitempty"`
+	InlineImage            bool       `json:"inline_image,omitempty"`
+	ImageDetail            string     `json:"image_detail,omitempty"` // "auto" | "low" | "high"
+	Rules                  []JSONRule `json:"rules,omitempty"`
 }
-
-// GLiNERProfileConfig is kept as an alias for backward compatibility.
-type GLiNERProfileConfig = ProfileConfig
 
 // JSONRule maps a JSON path (dot notation with optional [*] array wildcard)
 // from a json content unit into a normalized FactInput.
@@ -57,11 +48,11 @@ type JSONRule struct {
 	Confidence float64  `json:"confidence,omitempty"`
 }
 
-// NormalizedExtractor returns the effective extractor type (defaults to "gliner").
+// NormalizedExtractor returns the effective extractor type (defaults to "llm").
 func (c ProfileConfig) NormalizedExtractor() string {
 	ext := strings.ToLower(strings.TrimSpace(c.Extractor))
 	if ext == "" {
-		return ExtractorGLiNER
+		return ExtractorLLM
 	}
 	return ext
 }
@@ -146,6 +137,11 @@ func ParseProfileConfig(raw json.RawMessage) (ProfileConfig, error) {
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return ProfileConfig{}, fmt.Errorf("%w: parse profile config: %v", ErrInvalidInput, err)
+	}
+	switch ext := cfg.NormalizedExtractor(); ext {
+	case ExtractorLLM, ExtractorVLM, ExtractorJSONRules:
+	default:
+		return ProfileConfig{}, fmt.Errorf("%w: unsupported profile extractor %q (expected llm, vlm, or json_rules)", ErrInvalidInput, ext)
 	}
 	if em := strings.ToLower(strings.TrimSpace(cfg.ExecutionMode)); em != "" && em != "sync" && em != "batch" {
 		return ProfileConfig{}, fmt.Errorf("%w: invalid execution_mode %q (expected sync or batch)", ErrInvalidInput, cfg.ExecutionMode)
@@ -481,42 +477,8 @@ func BuildExtractionRequestBody(
 	if model == "" {
 		model = strings.TrimSpace(defaultModel)
 	}
-	if model == "" {
-		model = llmclient.DefaultGLiNERModel
-	}
 
 	switch extractor {
-	case ExtractorGLiNER:
-		text := extractTextForLLM(content)
-		if text == "" {
-			return nil, true, nil
-		}
-		messages := []map[string]any{}
-		if cfg.SystemPrompt != "" {
-			messages = append(messages, map[string]any{"role": "system", "content": cfg.SystemPrompt})
-		}
-		messages = append(messages, map[string]any{"role": "user", "content": text})
-
-		body := map[string]any{
-			"model":    model,
-			"messages": messages,
-		}
-		if len(cfg.Schema) > 0 {
-			body["schema"] = cfg.Schema
-		}
-		threshold := cfg.Threshold
-		if threshold <= 0 {
-			threshold = 0.5
-		}
-		body["threshold"] = threshold
-		if cfg.IncludeConfidence {
-			body["include_confidence"] = true
-		}
-		if cfg.IncludeSpans {
-			body["include_spans"] = true
-		}
-		return body, false, nil
-
 	case ExtractorLLM:
 		text := extractTextForLLM(content)
 		if text == "" {
@@ -531,12 +493,14 @@ func BuildExtractionRequestBody(
 			userContent = up + "\n\n" + text
 		}
 		body := map[string]any{
-			"model": model,
 			"messages": []map[string]any{
 				{"role": "system", "content": sysPrompt},
 				{"role": "user", "content": userContent},
 			},
 			"response_format": buildResponseFormat(cfg),
+		}
+		if model != "" {
+			body["model"] = model
 		}
 		if cfg.Temperature != nil {
 			body["temperature"] = *cfg.Temperature
@@ -573,12 +537,14 @@ func BuildExtractionRequestBody(
 			{"type": "image_url", "image_url": imageObj},
 		}
 		body := map[string]any{
-			"model": model,
 			"messages": []map[string]any{
 				{"role": "system", "content": sysPrompt},
 				{"role": "user", "content": userParts},
 			},
 			"response_format": buildResponseFormat(cfg),
+		}
+		if model != "" {
+			body["model"] = model
 		}
 		if cfg.Temperature != nil {
 			body["temperature"] = *cfg.Temperature
@@ -635,18 +601,14 @@ func resolveImageURL(ctx context.Context, mediaRef, mimeType string, inline bool
 	return inliner.FetchImageAsDataURI(ctx, trimmed, mimeType)
 }
 
-// ParseExtractorOutput parses raw response text from GLiNER, LLM, or VLM into FactInput slices.
+// ParseExtractorOutput parses raw response text from LLM or VLM into FactInput slices.
 func ParseExtractorOutput(extractor string, rawContent string) ([]FactInput, error) {
 	cleaned := stripMarkdownJSONFence(rawContent)
-	switch strings.ToLower(strings.TrimSpace(extractor)) {
-	case "", ExtractorGLiNER:
-		var raw map[string]any
-		if err := json.Unmarshal([]byte(cleaned), &raw); err != nil {
-			return nil, fmt.Errorf("decode gliner content json: %w", err)
-		}
-		return ParseGLiNEROutput(raw), nil
-	case ExtractorLLM, ExtractorVLM:
-		return ParseCanonicalFactsOutput(cleaned, strings.ToLower(strings.TrimSpace(extractor)))
+	switch ext := strings.ToLower(strings.TrimSpace(extractor)); ext {
+	case "", ExtractorLLM:
+		return ParseCanonicalFactsOutput(cleaned, ExtractorLLM)
+	case ExtractorVLM:
+		return ParseCanonicalFactsOutput(cleaned, ExtractorVLM)
 	default:
 		return nil, fmt.Errorf("%w: unsupported profile extractor %q", ErrInvalidInput, extractor)
 	}

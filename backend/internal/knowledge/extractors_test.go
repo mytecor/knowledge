@@ -3,6 +3,7 @@ package knowledge_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,20 @@ import (
 	"knowledge/backend/internal/knowledge"
 	"knowledge/backend/internal/llmclient"
 )
+
+func TestParseProfileConfig_ExtractorValidationAndDefault(t *testing.T) {
+	cfg, err := knowledge.ParseProfileConfig(json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("ParseProfileConfig empty: %v", err)
+	}
+	if got := cfg.NormalizedExtractor(); got != knowledge.ExtractorLLM {
+		t.Fatalf("expected default extractor %q, got %q", knowledge.ExtractorLLM, got)
+	}
+
+	if _, err := knowledge.ParseProfileConfig(json.RawMessage(`{"extractor":"gliner"}`)); !errors.Is(err, knowledge.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for gliner extractor, got %v", err)
+	}
+}
 
 func TestExtractJSONRules_TypedArraysAndUnitPath(t *testing.T) {
 	payload := json.RawMessage(`{

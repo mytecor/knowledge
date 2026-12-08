@@ -16,7 +16,7 @@ The core `knowledge` service is built with Go, PostgreSQL (`pgvector`), an HTTP/
 - `POST /v1/documents/{id}/facts` — attach external enrichment or manual facts with optional `replace_keys`, `replace_all`, and `override` suppression
 - `POST /v1/documents/{id}/suppressions`, `DELETE /v1/documents/{id}/suppressions/{suppression_id}` — suppress a fact value or entire `fact_key` from automated extraction/backfill, and lift suppressions
 - `POST /v1/extractions` — apply asynchronous extraction results (with stale-revision protection)
-- `PUT /v1/profiles`, `GET /v1/profiles` — manage versioned Extraction Profiles (`gliner`, `llm`, `vlm`, `json_rules`) with optional `sources`, `roles`, and `mime_types` selectors
+- `PUT /v1/profiles`, `GET /v1/profiles` — manage versioned Extraction Profiles (`llm`, `vlm`, `json_rules`) with optional `sources`, `roles`, and `mime_types` selectors
 - `POST /v1/profiles/{name}/{version}/backfill` — trigger explicit backfill for a profile over existing active documents (with zero-downtime version replacement)
 - `POST /v1/embeddings` — store fact vector embeddings (`pgvector`)
 - `POST /v1/search` — search with natural-language GLiNER + batch embeddings (with persistent parser/embedding cache & singleflight), `sources` / `document_ids` candidate scoping, typed filters (`eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `contains`, `in`), `fact_keys` / `fact_key_prefix` vector scoping, temporal (`as_of`), `negative_similarity`, `include_partial`, `ids_only`, and enriched match provenance (`content_hash`, `content_kind`, `media_ref`, `excerpt`)

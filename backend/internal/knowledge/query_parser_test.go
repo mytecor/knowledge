@@ -13,6 +13,14 @@ import (
 	"knowledge/backend/internal/llmclient"
 )
 
+type fakeGLiNER struct {
+	resp map[string]any
+}
+
+func (f fakeGLiNER) ExtractGLiNER(_ context.Context, _ string, _ map[string]any, _ float64, _, _ bool) (map[string]any, error) {
+	return f.resp, nil
+}
+
 func TestBuildQueryAST_SpecExampleNestedGroups(t *testing.T) {
 	query := "Квартира с балконом и ванной или душем, но без лестницы."
 	// Rune positions in query:

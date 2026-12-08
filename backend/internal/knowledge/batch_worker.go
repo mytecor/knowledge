@@ -203,8 +203,8 @@ func (w *BatchExtractionWorker) PollOnce(ctx context.Context) (int, error) {
 }
 
 func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profileName string, profileVersion int32, cfg ProfileConfig) (db.ExtractionBatch, bool, error) {
-	defaultModel := llmclient.DefaultGLiNERModel
-	if dm, ok := w.client.(interface{ DefaultModel() string }); ok && strings.TrimSpace(dm.DefaultModel()) != "" {
+	defaultModel := ""
+	if dm, ok := w.client.(interface{ DefaultModel() string }); ok {
 		defaultModel = strings.TrimSpace(dm.DefaultModel())
 	}
 	model := strings.TrimSpace(cfg.Model)
@@ -522,7 +522,7 @@ func (w *BatchExtractionWorker) importBatch(ctx context.Context, b db.Extraction
 		return fmt.Errorf("list items for import batch %d: %w", b.ID, err)
 	}
 
-	extractorType := ExtractorGLiNER
+	extractorType := ExtractorLLM
 	var profileCfg ProfileConfig
 	if profile, err := w.svc.queries.GetExtractionProfile(ctx, db.GetExtractionProfileParams{
 		Name:    b.ProfileName,
@@ -557,7 +557,7 @@ func (w *BatchExtractionWorker) importBatch(ctx context.Context, b db.Extraction
 			w.failOrRetryItem(ctx, b.ID, item, err.Error())
 			continue
 		}
-		if profileCfg.RequireVerbatimExcerpt && (extractorType == ExtractorLLM || extractorType == ExtractorGLiNER) {
+		if profileCfg.RequireVerbatimExcerpt && extractorType == ExtractorLLM {
 			if content, contentErr := w.svc.queries.GetContent(ctx, item.ContentHash); contentErr == nil {
 				facts = FilterVerbatimExcerptFacts(facts, extractTextForLLM(content))
 			}

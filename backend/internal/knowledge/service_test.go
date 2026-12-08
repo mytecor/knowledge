@@ -316,23 +316,25 @@ func TestSearch3ValuedLogicAndVector(t *testing.T) {
 	}
 }
 
-type fakeGLiNER struct {
-	resp map[string]any
+type fakeChatExtractor struct {
+	resp string
 }
 
-func (f fakeGLiNER) ExtractGLiNER(_ context.Context, _ string, _ map[string]any, _ float64, _, _ bool) (map[string]any, error) {
+func (f fakeChatExtractor) ChatCompletions(_ context.Context, _ map[string]any) (string, error) {
 	return f.resp, nil
 }
 
-func TestExtractionWorkerProcessesGLiNERJob(t *testing.T) {
+func (f fakeChatExtractor) DefaultModel() string {
+	return "test-llm"
+}
+
+func TestExtractionWorkerProcessesLLMJob(t *testing.T) {
 	svc, _ := openTestService(t)
 	ctx := context.Background()
 
-	cfg, _ := json.Marshal(knowledge.GLiNERProfileConfig{
-		Extractor:         "gliner",
-		Schema:            map[string]any{"entities": []string{"feature", "area_sqm"}},
-		Threshold:         0.5,
-		IncludeConfidence: true,
+	cfg, _ := json.Marshal(knowledge.ProfileConfig{
+		Extractor: knowledge.ExtractorLLM,
+		Model:     "test-llm",
 	})
 	_, err := svc.UpsertProfile(ctx, knowledge.ExtractionProfile{
 		Name:        "rentals.text",
@@ -346,7 +348,7 @@ func TestExtractionWorkerProcessesGLiNERJob(t *testing.T) {
 	}
 
 	ing, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
-		DocumentID:     "doc-gliner",
+		DocumentID:     "doc-llm",
 		SourceRevision: "v1",
 		Contents: []knowledge.ContentInput{
 			{Kind: knowledge.ContentKindText, TextBody: "45 sqm apartment with sea view"},
@@ -359,13 +361,11 @@ func TestExtractionWorkerProcessesGLiNERJob(t *testing.T) {
 		t.Fatalf("expected 1 enqueued job, got %d", ing.EnqueuedJobCount)
 	}
 
-	worker := knowledge.NewExtractionWorker(svc, fakeGLiNER{
-		resp: map[string]any{
-			"entities": map[string]any{
-				"feature":  []any{map[string]any{"text": "sea view", "confidence": 0.92}},
-				"area_sqm": []any{map[string]any{"text": "45", "confidence": 0.98}},
-			},
-		},
+	worker := knowledge.NewExtractionWorker(svc, fakeChatExtractor{
+		resp: `{"facts":[
+			{"fact_key":"feature","fact_type":"statement","polarity":"positive","value_text":"sea view","confidence":0.92},
+			{"fact_key":"area_sqm","fact_type":"number","polarity":"positive","value_num":45,"confidence":0.98}
+		]}`,
 	}, nil)
 
 	processed, err := worker.ProcessOne(ctx)
@@ -373,9 +373,9 @@ func TestExtractionWorkerProcessesGLiNERJob(t *testing.T) {
 		t.Fatalf("expected job processed, got processed=%v err=%v", processed, err)
 	}
 
-	snap, err := svc.GetDocument(ctx, "doc-gliner", nil, false)
+	snap, err := svc.GetDocument(ctx, "doc-llm", nil, false)
 	if err != nil {
-		t.Fatalf("get doc-gliner: %v", err)
+		t.Fatalf("get doc-llm: %v", err)
 	}
 	if len(snap.Facts) != 2 {
 		t.Fatalf("expected 2 extracted facts, got %d: %+v", len(snap.Facts), snap.Facts)
@@ -393,9 +393,9 @@ func TestExtractionWorker_ReclaimsExpiredLeaseAfterCrash(t *testing.T) {
 	svc, pool := openTestService(t)
 	ctx := context.Background()
 
-	cfg, _ := json.Marshal(knowledge.GLiNERProfileConfig{
-		Extractor: "gliner",
-		Schema:    map[string]any{"entities": []string{"feature"}},
+	cfg, _ := json.Marshal(knowledge.ProfileConfig{
+		Extractor: knowledge.ExtractorLLM,
+		Model:     "test-llm",
 	})
 	_, err := svc.UpsertProfile(ctx, knowledge.ExtractionProfile{
 		Name: "crash.text", Version: 1, ContentKind: "text", Config: cfg, Active: true,
@@ -422,10 +422,8 @@ func TestExtractionWorker_ReclaimsExpiredLeaseAfterCrash(t *testing.T) {
 		t.Fatalf("simulate crashed worker: %v", err)
 	}
 
-	worker := knowledge.NewExtractionWorker(svc, fakeGLiNER{
-		resp: map[string]any{
-			"entities": map[string]any{"feature": []any{"rooftop pool"}},
-		},
+	worker := knowledge.NewExtractionWorker(svc, fakeChatExtractor{
+		resp: `{"facts":[{"fact_key":"feature","fact_type":"statement","polarity":"positive","value_text":"rooftop pool"}]}`,
 	}, nil)
 
 	processed, err := worker.ProcessOne(ctx)
@@ -442,26 +440,30 @@ func TestExtractionWorker_ReclaimsExpiredLeaseAfterCrash(t *testing.T) {
 	}
 }
 
-type flakyGLiNER struct {
+type flakyChatExtractor struct {
 	calls int
-	resp  map[string]any
+	resp  string
 }
 
-func (f *flakyGLiNER) ExtractGLiNER(_ context.Context, _ string, _ map[string]any, _ float64, _, _ bool) (map[string]any, error) {
+func (f *flakyChatExtractor) ChatCompletions(_ context.Context, _ map[string]any) (string, error) {
 	f.calls++
 	if f.calls == 1 {
-		return nil, &llmclient.APIError{StatusCode: 429, Code: "busy", Message: "GLiNER is busy."}
+		return "", &llmclient.APIError{StatusCode: 429, Code: "busy", Message: "LLM is busy."}
 	}
 	return f.resp, nil
+}
+
+func (f *flakyChatExtractor) DefaultModel() string {
+	return "test-llm"
 }
 
 func TestExtractionWorker_RetriesOn429BusyWithBackoff(t *testing.T) {
 	svc, pool := openTestService(t)
 	ctx := context.Background()
 
-	cfg, _ := json.Marshal(knowledge.GLiNERProfileConfig{
-		Extractor: "gliner",
-		Schema:    map[string]any{"entities": []string{"feature"}},
+	cfg, _ := json.Marshal(knowledge.ProfileConfig{
+		Extractor: knowledge.ExtractorLLM,
+		Model:     "test-llm",
 	})
 	_, err := svc.UpsertProfile(ctx, knowledge.ExtractionProfile{
 		Name: "retry.text", Version: 1, ContentKind: "text", Config: cfg, Active: true,
@@ -478,8 +480,8 @@ func TestExtractionWorker_RetriesOn429BusyWithBackoff(t *testing.T) {
 		t.Fatalf("ingest: %v", err)
 	}
 
-	flaky := &flakyGLiNER{
-		resp: map[string]any{"entities": map[string]any{"feature": []any{"private garden"}}},
+	flaky := &flakyChatExtractor{
+		resp: `{"facts":[{"fact_key":"feature","fact_type":"statement","polarity":"positive","value_text":"private garden"}]}`,
 	}
 	worker := knowledge.NewExtractionWorker(svc, flaky, nil)
 	worker.SetRetryBase(20 * time.Millisecond)

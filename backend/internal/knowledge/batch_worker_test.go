@@ -34,7 +34,7 @@ func TestBatchWorker_504RecoveryPartialFailureAndStaleProtection(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/batches/prepare":
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"id":    "batch-001",
-				"model": llmclient.DefaultGLiNERModel,
+				"model": "test-llm",
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/v1/files":
 			_ = json.NewEncoder(w).Encode(map[string]string{"id": "file-batch-001"})
@@ -67,8 +67,8 @@ func TestBatchWorker_504RecoveryPartialFailureAndStaleProtection(t *testing.T) {
 			// custom_id 2 (doc-b2): ok, but doc-b2 will have replaced its content before import!
 			// custom_id 3 (doc-b3): upstream error -> only doc-b3 should be re-queued!
 			lines := []string{
-				`{"custom_id":"1","response":{"status_code":200,"body":{"choices":[{"message":{"content":"{\"entities\":{\"feature\":[\"ocean view\"]}}"}}]}}}`,
-				`{"custom_id":"2","response":{"status_code":200,"body":{"choices":[{"message":{"content":"{\"entities\":{\"feature\":[\"old sofa\"]}}"}}]}}}`,
+				`{"custom_id":"1","response":{"status_code":200,"body":{"choices":[{"message":{"content":"{\"facts\":[{\"fact_key\":\"feature\",\"fact_type\":\"statement\",\"polarity\":\"positive\",\"value_text\":\"ocean view\"}]}"}}]}}}`,
+				`{"custom_id":"2","response":{"status_code":200,"body":{"choices":[{"message":{"content":"{\"facts\":[{\"fact_key\":\"feature\",\"fact_type\":\"statement\",\"polarity\":\"positive\",\"value_text\":\"old sofa\"}]}"}}]}}}`,
 				`{"custom_id":"3","error":{"code":"upstream_failed","message":"rate limit"}}`,
 			}
 			_, _ = io.WriteString(w, strings.Join(lines, "\n")+"\n")
@@ -78,10 +78,9 @@ func TestBatchWorker_504RecoveryPartialFailureAndStaleProtection(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cfg, _ := json.Marshal(knowledge.GLiNERProfileConfig{
-		Extractor: "gliner",
-		Model:     llmclient.DefaultGLiNERModel,
-		Schema:    map[string]any{"entities": []string{"feature"}},
+	cfg, _ := json.Marshal(knowledge.ProfileConfig{
+		Extractor: knowledge.ExtractorLLM,
+		Model:     "test-llm",
 	})
 	_, err := svc.UpsertProfile(ctx, knowledge.ExtractionProfile{
 		Name: "batch.text", Version: 1, ContentKind: "text", Config: cfg, Active: true,
