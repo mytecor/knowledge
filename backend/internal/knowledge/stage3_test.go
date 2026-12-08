@@ -3,6 +3,7 @@ package knowledge_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -271,6 +272,26 @@ func TestFactEmbeddingCacheDeduplicationAndEvents(t *testing.T) {
 	})
 	if err != nil || sr.Total != 1 || sr.Hits[0].DocumentID != "emb-4" {
 		t.Fatalf("expected emb-4 searchable via cached vector, got %+v err=%v", sr, err)
+	}
+
+	// Also exercise the large candidate set (>500 DocumentIDs) exact-cache search path.
+	largeIDs := make([]string, 0, 510)
+	largeIDs = append(largeIDs, "emb-1", "emb-2", "emb-3", "emb-4")
+	for i := 0; i < 506; i++ {
+		largeIDs = append(largeIDs, fmt.Sprintf("missing-doc-%03d", i))
+	}
+	srLarge, err := svc.Search(ctx, knowledge.SearchQuery{
+		DocumentIDs: largeIDs,
+		Condition: &knowledge.Condition{
+			Vector: &knowledge.VectorPredicate{
+				Model:         "mock-emb-3d",
+				Vector:        unitVec3(1, 0, 0),
+				MinSimilarity: 0.99,
+			},
+		},
+	})
+	if err != nil || srLarge.Total != 4 {
+		t.Fatalf("expected 4 hits on large candidate search, got %+v err=%v", srLarge, err)
 	}
 }
 

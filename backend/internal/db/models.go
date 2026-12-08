@@ -109,6 +109,7 @@ type Embedding struct {
 	Dims           int32              `json:"dims"`
 	Embedding      pgvector.Vector    `json:"embedding"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	TextHash       pgtype.Text        `json:"text_hash"`
 }
 
 type ExtractionBatch struct {
@@ -172,7 +173,7 @@ type FactEmbeddingCache struct {
 	Model     string             `json:"model"`
 	Dims      int32              `json:"dims"`
 	TextHash  string             `json:"text_hash"`
-	Embedding pgvector.Vector    `json:"embedding"`
+	Embedding interface{}        `json:"embedding"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -208,7 +209,7 @@ type QueryEmbeddingCache struct {
 	Dims      int32              `json:"dims"`
 	TaskType  string             `json:"task_type"`
 	QueryText string             `json:"query_text"`
-	Embedding pgvector.Vector    `json:"embedding"`
+	Embedding interface{}        `json:"embedding"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
 }
 

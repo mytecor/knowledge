@@ -1,81 +1,155 @@
 -- name: UpsertFactEmbedding :one
-INSERT INTO embeddings (target_kind, document_id, document_fact_id, content_hash, model, dims, embedding)
-VALUES ('fact', $1, $2, $3, $4, $5, $6::text::vector)
+INSERT INTO embeddings (target_kind, document_id, document_fact_id, content_hash, model, dims, text_hash, embedding)
+VALUES ('fact', $1, $2, $3, $4, $5, $6, NULL)
 ON CONFLICT (document_fact_id, model) WHERE document_fact_id IS NOT NULL DO UPDATE
 SET dims = EXCLUDED.dims,
-    embedding = EXCLUDED.embedding
-RETURNING id, target_kind, document_id, document_fact_id, content_hash, model, dims, created_at;
+    text_hash = EXCLUDED.text_hash,
+    embedding = NULL
+RETURNING id, target_kind, document_id, document_fact_id, content_hash, model, dims, text_hash, created_at;
 
 -- name: SearchFactEmbeddings :many
+WITH matched_texts AS MATERIALIZED (
+    SELECT c.text_hash,
+           (1.0 - (c.embedding <=> sqlc.arg(query_vector)::text::halfvec))::float8 AS similarity
+    FROM fact_embedding_cache c
+    WHERE c.model = sqlc.arg(model)
+      AND c.dims = sqlc.arg(dims)
+      AND (1.0 - (c.embedding <=> sqlc.arg(query_vector)::text::halfvec)) >= sqlc.arg(min_similarity)::float8
+)
 SELECT e.document_id,
        e.document_fact_id,
        df.fact_key,
        df.polarity,
        df.value_text,
-       (1.0 - (e.embedding <=> sqlc.arg(query_vector)::text::vector))::float8 AS similarity
-FROM embeddings e
+       mt.similarity
+FROM matched_texts mt
+JOIN embeddings e
+  ON e.target_kind = 'fact'
+ AND e.model = sqlc.arg(model)
+ AND e.dims = sqlc.arg(dims)
+ AND e.text_hash = mt.text_hash
 JOIN document_facts df ON df.id = e.document_fact_id
 JOIN documents d ON d.id = e.document_id
-WHERE e.target_kind = 'fact'
-  AND e.model = sqlc.arg(model)
-  AND e.dims = sqlc.arg(dims)
-  AND (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::text[]))
+WHERE (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::text[]))
   AND (sqlc.narg(fact_keys)::text[] IS NULL OR df.fact_key = ANY(sqlc.narg(fact_keys)::text[]))
   AND (sqlc.arg(fact_key_prefix)::text = '' OR df.fact_key LIKE sqlc.arg(fact_key_prefix)::text || '%')
   AND (
       (sqlc.narg(as_of)::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
       OR (sqlc.narg(as_of)::timestamptz IS NOT NULL AND df.valid_from <= sqlc.narg(as_of)::timestamptz AND (df.valid_to IS NULL OR df.valid_to > sqlc.narg(as_of)::timestamptz))
   )
-  AND (1.0 - (e.embedding <=> sqlc.arg(query_vector)::text::vector)) >= sqlc.arg(min_similarity)::float8
-ORDER BY e.embedding <=> sqlc.arg(query_vector)::text::vector
+ORDER BY mt.similarity DESC, e.document_fact_id ASC
 LIMIT sqlc.arg(row_limit);
 
 -- name: SearchFactEmbeddings768 :many
+WITH nearest_texts AS (
+    SELECT c.text_hash,
+           (1.0 - (c.embedding::halfvec(768) <=> sqlc.arg(query_vector)::text::halfvec(768)))::float8 AS similarity
+    FROM fact_embedding_cache c
+    WHERE c.model = sqlc.arg(model)
+      AND c.dims = 768
+      AND (1.0 - (c.embedding::halfvec(768) <=> sqlc.arg(query_vector)::text::halfvec(768))) >= sqlc.arg(min_similarity)::float8
+    ORDER BY c.embedding::halfvec(768) <=> sqlc.arg(query_vector)::text::halfvec(768)
+    LIMIT sqlc.arg(row_limit)
+)
 SELECT e.document_id,
        e.document_fact_id,
        df.fact_key,
        df.polarity,
        df.value_text,
-       (1.0 - (e.embedding::vector(768) <=> sqlc.arg(query_vector)::text::vector(768)))::float8 AS similarity
-FROM embeddings e
+       nt.similarity
+FROM nearest_texts nt
+JOIN embeddings e
+  ON e.target_kind = 'fact'
+ AND e.model = sqlc.arg(model)
+ AND e.dims = 768
+ AND e.text_hash = nt.text_hash
 JOIN document_facts df ON df.id = e.document_fact_id
 JOIN documents d ON d.id = e.document_id
-WHERE e.target_kind = 'fact'
-  AND e.model = sqlc.arg(model)
-  AND e.dims = 768
-  AND (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::text[]))
+WHERE (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::text[]))
   AND (sqlc.narg(fact_keys)::text[] IS NULL OR df.fact_key = ANY(sqlc.narg(fact_keys)::text[]))
   AND (sqlc.arg(fact_key_prefix)::text = '' OR df.fact_key LIKE sqlc.arg(fact_key_prefix)::text || '%')
   AND (
       (sqlc.narg(as_of)::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
       OR (sqlc.narg(as_of)::timestamptz IS NOT NULL AND df.valid_from <= sqlc.narg(as_of)::timestamptz AND (df.valid_to IS NULL OR df.valid_to > sqlc.narg(as_of)::timestamptz))
   )
-  AND (1.0 - (e.embedding::vector(768) <=> sqlc.arg(query_vector)::text::vector(768))) >= sqlc.arg(min_similarity)::float8
-ORDER BY e.embedding::vector(768) <=> sqlc.arg(query_vector)::text::vector(768)
+ORDER BY nt.similarity DESC, e.document_fact_id ASC
 LIMIT sqlc.arg(row_limit);
 
--- name: SearchFactEmbeddingsForDocuments :many
-SELECT e.document_id,
-       e.document_fact_id,
+-- name: SearchFactEmbeddingsForSmallCandidates :many
+WITH doc_embs AS MATERIALIZED (
+    SELECT e.document_id,
+           e.document_fact_id,
+           e.text_hash
+    FROM embeddings e
+    WHERE e.target_kind = 'fact'
+      AND e.model = sqlc.arg(model)
+      AND e.dims = sqlc.arg(dims)
+      AND e.text_hash IS NOT NULL
+      AND e.document_id = ANY(sqlc.arg(document_ids)::text[])
+),
+unique_hashes AS MATERIALIZED (
+    SELECT DISTINCT text_hash
+    FROM doc_embs
+),
+matched_texts AS MATERIALIZED (
+    SELECT c.text_hash,
+           (1.0 - (c.embedding <=> sqlc.arg(query_vector)::text::halfvec))::float8 AS similarity
+    FROM unique_hashes uh
+    JOIN fact_embedding_cache c
+      ON c.model = sqlc.arg(model)
+     AND c.dims = sqlc.arg(dims)
+     AND c.text_hash = uh.text_hash
+    WHERE (1.0 - (c.embedding <=> sqlc.arg(query_vector)::text::halfvec)) >= sqlc.arg(min_similarity)::float8
+)
+SELECT de.document_id,
+       de.document_fact_id,
        df.fact_key,
        df.polarity,
        df.value_text,
-       (1.0 - (e.embedding <=> sqlc.arg(query_vector)::text::vector))::float8 AS similarity
-FROM embeddings e
-JOIN document_facts df ON df.id = e.document_fact_id
-JOIN documents d ON d.id = e.document_id
-WHERE e.target_kind = 'fact'
-  AND e.model = sqlc.arg(model)
-  AND e.dims = sqlc.arg(dims)
-  AND e.document_id = ANY(sqlc.arg(document_ids)::text[])
-  AND (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::text[]))
+       mt.similarity
+FROM matched_texts mt
+JOIN doc_embs de ON de.text_hash = mt.text_hash
+JOIN document_facts df ON df.id = de.document_fact_id
+JOIN documents d ON d.id = de.document_id
+WHERE (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::text[]))
   AND (sqlc.narg(fact_keys)::text[] IS NULL OR df.fact_key = ANY(sqlc.narg(fact_keys)::text[]))
   AND (sqlc.arg(fact_key_prefix)::text = '' OR df.fact_key LIKE sqlc.arg(fact_key_prefix)::text || '%')
   AND (
       (sqlc.narg(as_of)::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
       OR (sqlc.narg(as_of)::timestamptz IS NOT NULL AND df.valid_from <= sqlc.narg(as_of)::timestamptz AND (df.valid_to IS NULL OR df.valid_to > sqlc.narg(as_of)::timestamptz))
-  )
-  AND (1.0 - (e.embedding <=> sqlc.arg(query_vector)::text::vector)) >= sqlc.arg(min_similarity)::float8;
+  );
+
+-- name: SearchFactEmbeddingsForDocuments :many
+WITH matched_texts AS MATERIALIZED (
+    SELECT c.text_hash,
+           (1.0 - (c.embedding <=> sqlc.arg(query_vector)::text::halfvec))::float8 AS similarity
+    FROM fact_embedding_cache c
+    WHERE c.model = sqlc.arg(model)
+      AND c.dims = sqlc.arg(dims)
+      AND (1.0 - (c.embedding <=> sqlc.arg(query_vector)::text::halfvec)) >= sqlc.arg(min_similarity)::float8
+)
+SELECT e.document_id,
+       e.document_fact_id,
+       df.fact_key,
+       df.polarity,
+       df.value_text,
+       mt.similarity
+FROM matched_texts mt
+JOIN embeddings e
+  ON e.target_kind = 'fact'
+ AND e.model = sqlc.arg(model)
+ AND e.dims = sqlc.arg(dims)
+ AND e.text_hash = mt.text_hash
+ AND e.document_id = ANY(sqlc.arg(document_ids)::text[])
+JOIN document_facts df ON df.id = e.document_fact_id
+JOIN documents d ON d.id = e.document_id
+WHERE (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::text[]))
+  AND (sqlc.narg(fact_keys)::text[] IS NULL OR df.fact_key = ANY(sqlc.narg(fact_keys)::text[]))
+  AND (sqlc.arg(fact_key_prefix)::text = '' OR df.fact_key LIKE sqlc.arg(fact_key_prefix)::text || '%')
+  AND (
+      (sqlc.narg(as_of)::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
+      OR (sqlc.narg(as_of)::timestamptz IS NOT NULL AND df.valid_from <= sqlc.narg(as_of)::timestamptz AND (df.valid_to IS NULL OR df.valid_to > sqlc.narg(as_of)::timestamptz))
+  );
 
 -- name: GetQueryEmbeddingCache :one
 SELECT embedding::text AS vector_text
@@ -87,7 +161,7 @@ WHERE model = $1
 
 -- name: UpsertQueryEmbeddingCache :exec
 INSERT INTO query_embedding_cache (model, dims, task_type, query_text, embedding)
-VALUES ($1, $2, $3, $4, $5::text::vector)
+VALUES ($1, $2, $3, $4, $5::text::halfvec)
 ON CONFLICT (model, dims, task_type, query_text) DO UPDATE
 SET embedding = EXCLUDED.embedding,
     created_at = now();
@@ -105,8 +179,8 @@ SET query_text = EXCLUDED.query_text,
     ast_json = EXCLUDED.ast_json,
     created_at = now();
 
--- name: GetFactEmbeddingCacheBatch :many
-SELECT text_hash, embedding::text AS vector_text
+-- name: GetFactEmbeddingCacheHits :many
+SELECT text_hash
 FROM fact_embedding_cache
 WHERE model = $1
   AND dims = $2
@@ -114,7 +188,7 @@ WHERE model = $1
 
 -- name: UpsertFactEmbeddingCache :exec
 INSERT INTO fact_embedding_cache (model, dims, text_hash, embedding)
-VALUES ($1, $2, $3, $4::text::vector)
+VALUES ($1, $2, $3, $4::text::halfvec)
 ON CONFLICT (model, dims, text_hash) DO UPDATE
 SET embedding = EXCLUDED.embedding,
     created_at = now();

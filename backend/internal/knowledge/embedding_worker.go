@@ -258,15 +258,15 @@ func (w *EmbeddingWorker) ProcessBatch(ctx context.Context) (int, error) {
 		return len(jobs), nil
 	}
 
-	// Look up already-computed fact vectors in fact_embedding_cache.
-	cachedByHash := make(map[string]string, len(uniqueHashes))
-	if cacheRows, err := w.svc.queries.GetFactEmbeddingCacheBatch(ctx, db.GetFactEmbeddingCacheBatchParams{
+	// Look up already-computed fact vectors in fact_embedding_cache (hash-only; no vector bytes transferred).
+	cachedHashes := make(map[string]struct{}, len(uniqueHashes))
+	if hitHashes, err := w.svc.queries.GetFactEmbeddingCacheHits(ctx, db.GetFactEmbeddingCacheHitsParams{
 		Model:   w.cfg.Model,
 		Dims:    w.cfg.Dims,
 		Column3: uniqueHashes,
 	}); err == nil {
-		for _, cr := range cacheRows {
-			cachedByHash[cr.TextHash] = cr.VectorText
+		for _, th := range hitHashes {
+			cachedHashes[th] = struct{}{}
 		}
 	}
 
@@ -277,11 +277,11 @@ func (w *EmbeddingWorker) ProcessBatch(ctx context.Context) (int, error) {
 	missTextByHash := make(map[string]string)
 
 	for _, item := range liveItems {
-		if vecStr, hit := cachedByHash[item.textHash]; hit && vecStr != "" {
+		if _, hit := cachedHashes[item.textHash]; hit {
 			hitWrites = append(hitWrites, factEmbeddingWrite{
-				job:    item.job,
-				dims:   w.cfg.Dims,
-				vecStr: vecStr,
+				job:      item.job,
+				dims:     w.cfg.Dims,
+				textHash: item.textHash,
 			})
 			continue
 		}
@@ -320,9 +320,9 @@ type factCacheWrite struct {
 }
 
 type factEmbeddingWrite struct {
-	job    db.ClaimNextFactEmbeddingJobsRow
-	dims   int32
-	vecStr string
+	job      db.ClaimNextFactEmbeddingJobsRow
+	dims     int32
+	textHash string
 }
 
 func (w *EmbeddingWorker) embedAndStoreGroups(
@@ -399,9 +399,9 @@ func (w *EmbeddingWorker) embedAndStoreGroups(
 		})
 		for _, job := range groups[th] {
 			jobWrites = append(jobWrites, factEmbeddingWrite{
-				job:    job,
-				dims:   dims,
-				vecStr: vecStr,
+				job:      job,
+				dims:     dims,
+				textHash: th,
 			})
 		}
 	}
@@ -477,7 +477,7 @@ func (w *EmbeddingWorker) storeEmbeddingBatchTx(
 				ContentHash:    item.job.ContentHash,
 				Model:          w.cfg.Model,
 				Dims:           item.dims,
-				Column6:        item.vecStr,
+				TextHash:       pgtype.Text{String: item.textHash, Valid: true},
 			}); err != nil {
 				return err
 			}
@@ -514,17 +514,17 @@ func (w *EmbeddingWorker) storeEmbeddingBatchTx(
 		})
 	}
 	for _, item := range validWrites {
-		if storedFactID, ok := w.storeJobEmbeddingVectorStr(ctx, item.job, item.dims, item.vecStr); ok {
+		if storedFactID, ok := w.storeJobEmbeddingTextHash(ctx, item.job, item.dims, item.textHash); ok {
 			updatedByDoc[item.job.DocumentID.String] = append(updatedByDoc[item.job.DocumentID.String], storedFactID)
 		}
 	}
 }
 
-func (w *EmbeddingWorker) storeJobEmbeddingVectorStr(
+func (w *EmbeddingWorker) storeJobEmbeddingTextHash(
 	ctx context.Context,
 	job db.ClaimNextFactEmbeddingJobsRow,
 	dims int32,
-	vecStr string,
+	textHash string,
 ) (int64, bool) {
 	docID := job.DocumentID
 	if !docID.Valid {
@@ -543,7 +543,7 @@ func (w *EmbeddingWorker) storeJobEmbeddingVectorStr(
 		ContentHash:    job.ContentHash,
 		Model:          w.cfg.Model,
 		Dims:           dims,
-		Column6:        vecStr,
+		TextHash:       pgtype.Text{String: textHash, Valid: true},
 	}); err != nil {
 		delay := w.backoffDelay(job.Attempts)
 		_ = w.svc.queries.RetryExtractionJob(ctx, db.RetryExtractionJobParams{

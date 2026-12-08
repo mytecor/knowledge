@@ -11,38 +11,33 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const getFactEmbeddingCacheBatch = `-- name: GetFactEmbeddingCacheBatch :many
-SELECT text_hash, embedding::text AS vector_text
+const getFactEmbeddingCacheHits = `-- name: GetFactEmbeddingCacheHits :many
+SELECT text_hash
 FROM fact_embedding_cache
 WHERE model = $1
   AND dims = $2
   AND text_hash = ANY($3::text[])
 `
 
-type GetFactEmbeddingCacheBatchParams struct {
+type GetFactEmbeddingCacheHitsParams struct {
 	Model   string   `json:"model"`
 	Dims    int32    `json:"dims"`
 	Column3 []string `json:"column_3"`
 }
 
-type GetFactEmbeddingCacheBatchRow struct {
-	TextHash   string `json:"text_hash"`
-	VectorText string `json:"vector_text"`
-}
-
-func (q *Queries) GetFactEmbeddingCacheBatch(ctx context.Context, arg GetFactEmbeddingCacheBatchParams) ([]GetFactEmbeddingCacheBatchRow, error) {
-	rows, err := q.db.Query(ctx, getFactEmbeddingCacheBatch, arg.Model, arg.Dims, arg.Column3)
+func (q *Queries) GetFactEmbeddingCacheHits(ctx context.Context, arg GetFactEmbeddingCacheHitsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, getFactEmbeddingCacheHits, arg.Model, arg.Dims, arg.Column3)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []GetFactEmbeddingCacheBatchRow{}
+	items := []string{}
 	for rows.Next() {
-		var i GetFactEmbeddingCacheBatchRow
-		if err := rows.Scan(&i.TextHash, &i.VectorText); err != nil {
+		var text_hash string
+		if err := rows.Scan(&text_hash); err != nil {
 			return nil, err
 		}
-		items = append(items, i)
+		items = append(items, text_hash)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -92,40 +87,49 @@ func (q *Queries) GetQueryParserCache(ctx context.Context, cacheKey string) ([]b
 }
 
 const searchFactEmbeddings = `-- name: SearchFactEmbeddings :many
+WITH matched_texts AS MATERIALIZED (
+    SELECT c.text_hash,
+           (1.0 - (c.embedding <=> $8::text::halfvec))::float8 AS similarity
+    FROM fact_embedding_cache c
+    WHERE c.model = $1
+      AND c.dims = $2
+      AND (1.0 - (c.embedding <=> $8::text::halfvec)) >= $9::float8
+)
 SELECT e.document_id,
        e.document_fact_id,
        df.fact_key,
        df.polarity,
        df.value_text,
-       (1.0 - (e.embedding <=> $1::text::vector))::float8 AS similarity
-FROM embeddings e
+       mt.similarity
+FROM matched_texts mt
+JOIN embeddings e
+  ON e.target_kind = 'fact'
+ AND e.model = $1
+ AND e.dims = $2
+ AND e.text_hash = mt.text_hash
 JOIN document_facts df ON df.id = e.document_fact_id
 JOIN documents d ON d.id = e.document_id
-WHERE e.target_kind = 'fact'
-  AND e.model = $2
-  AND e.dims = $3
-  AND ($4::text[] IS NULL OR d.source = ANY($4::text[]))
-  AND ($5::text[] IS NULL OR df.fact_key = ANY($5::text[]))
-  AND ($6::text = '' OR df.fact_key LIKE $6::text || '%')
+WHERE ($3::text[] IS NULL OR d.source = ANY($3::text[]))
+  AND ($4::text[] IS NULL OR df.fact_key = ANY($4::text[]))
+  AND ($5::text = '' OR df.fact_key LIKE $5::text || '%')
   AND (
-      ($7::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
-      OR ($7::timestamptz IS NOT NULL AND df.valid_from <= $7::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $7::timestamptz))
+      ($6::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
+      OR ($6::timestamptz IS NOT NULL AND df.valid_from <= $6::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $6::timestamptz))
   )
-  AND (1.0 - (e.embedding <=> $1::text::vector)) >= $8::float8
-ORDER BY e.embedding <=> $1::text::vector
-LIMIT $9
+ORDER BY mt.similarity DESC, e.document_fact_id ASC
+LIMIT $7
 `
 
 type SearchFactEmbeddingsParams struct {
-	QueryVector   string             `json:"query_vector"`
 	Model         string             `json:"model"`
 	Dims          int32              `json:"dims"`
 	Sources       []string           `json:"sources"`
 	FactKeys      []string           `json:"fact_keys"`
 	FactKeyPrefix string             `json:"fact_key_prefix"`
 	AsOf          pgtype.Timestamptz `json:"as_of"`
-	MinSimilarity float64            `json:"min_similarity"`
 	RowLimit      int32              `json:"row_limit"`
+	QueryVector   string             `json:"query_vector"`
+	MinSimilarity float64            `json:"min_similarity"`
 }
 
 type SearchFactEmbeddingsRow struct {
@@ -139,15 +143,15 @@ type SearchFactEmbeddingsRow struct {
 
 func (q *Queries) SearchFactEmbeddings(ctx context.Context, arg SearchFactEmbeddingsParams) ([]SearchFactEmbeddingsRow, error) {
 	rows, err := q.db.Query(ctx, searchFactEmbeddings,
-		arg.QueryVector,
 		arg.Model,
 		arg.Dims,
 		arg.Sources,
 		arg.FactKeys,
 		arg.FactKeyPrefix,
 		arg.AsOf,
-		arg.MinSimilarity,
 		arg.RowLimit,
+		arg.QueryVector,
+		arg.MinSimilarity,
 	)
 	if err != nil {
 		return nil, err
@@ -175,39 +179,50 @@ func (q *Queries) SearchFactEmbeddings(ctx context.Context, arg SearchFactEmbedd
 }
 
 const searchFactEmbeddings768 = `-- name: SearchFactEmbeddings768 :many
+WITH nearest_texts AS (
+    SELECT c.text_hash,
+           (1.0 - (c.embedding::halfvec(768) <=> $7::text::halfvec(768)))::float8 AS similarity
+    FROM fact_embedding_cache c
+    WHERE c.model = $1
+      AND c.dims = 768
+      AND (1.0 - (c.embedding::halfvec(768) <=> $7::text::halfvec(768))) >= $8::float8
+    ORDER BY c.embedding::halfvec(768) <=> $7::text::halfvec(768)
+    LIMIT $6
+)
 SELECT e.document_id,
        e.document_fact_id,
        df.fact_key,
        df.polarity,
        df.value_text,
-       (1.0 - (e.embedding::vector(768) <=> $1::text::vector(768)))::float8 AS similarity
-FROM embeddings e
+       nt.similarity
+FROM nearest_texts nt
+JOIN embeddings e
+  ON e.target_kind = 'fact'
+ AND e.model = $1
+ AND e.dims = 768
+ AND e.text_hash = nt.text_hash
 JOIN document_facts df ON df.id = e.document_fact_id
 JOIN documents d ON d.id = e.document_id
-WHERE e.target_kind = 'fact'
-  AND e.model = $2
-  AND e.dims = 768
-  AND ($3::text[] IS NULL OR d.source = ANY($3::text[]))
-  AND ($4::text[] IS NULL OR df.fact_key = ANY($4::text[]))
-  AND ($5::text = '' OR df.fact_key LIKE $5::text || '%')
+WHERE ($2::text[] IS NULL OR d.source = ANY($2::text[]))
+  AND ($3::text[] IS NULL OR df.fact_key = ANY($3::text[]))
+  AND ($4::text = '' OR df.fact_key LIKE $4::text || '%')
   AND (
-      ($6::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
-      OR ($6::timestamptz IS NOT NULL AND df.valid_from <= $6::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $6::timestamptz))
+      ($5::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
+      OR ($5::timestamptz IS NOT NULL AND df.valid_from <= $5::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $5::timestamptz))
   )
-  AND (1.0 - (e.embedding::vector(768) <=> $1::text::vector(768))) >= $7::float8
-ORDER BY e.embedding::vector(768) <=> $1::text::vector(768)
-LIMIT $8
+ORDER BY nt.similarity DESC, e.document_fact_id ASC
+LIMIT $6
 `
 
 type SearchFactEmbeddings768Params struct {
-	QueryVector   string             `json:"query_vector"`
 	Model         string             `json:"model"`
 	Sources       []string           `json:"sources"`
 	FactKeys      []string           `json:"fact_keys"`
 	FactKeyPrefix string             `json:"fact_key_prefix"`
 	AsOf          pgtype.Timestamptz `json:"as_of"`
-	MinSimilarity float64            `json:"min_similarity"`
 	RowLimit      int32              `json:"row_limit"`
+	QueryVector   string             `json:"query_vector"`
+	MinSimilarity float64            `json:"min_similarity"`
 }
 
 type SearchFactEmbeddings768Row struct {
@@ -221,14 +236,14 @@ type SearchFactEmbeddings768Row struct {
 
 func (q *Queries) SearchFactEmbeddings768(ctx context.Context, arg SearchFactEmbeddings768Params) ([]SearchFactEmbeddings768Row, error) {
 	rows, err := q.db.Query(ctx, searchFactEmbeddings768,
-		arg.QueryVector,
 		arg.Model,
 		arg.Sources,
 		arg.FactKeys,
 		arg.FactKeyPrefix,
 		arg.AsOf,
-		arg.MinSimilarity,
 		arg.RowLimit,
+		arg.QueryVector,
+		arg.MinSimilarity,
 	)
 	if err != nil {
 		return nil, err
@@ -256,31 +271,39 @@ func (q *Queries) SearchFactEmbeddings768(ctx context.Context, arg SearchFactEmb
 }
 
 const searchFactEmbeddingsForDocuments = `-- name: SearchFactEmbeddingsForDocuments :many
+WITH matched_texts AS MATERIALIZED (
+    SELECT c.text_hash,
+           (1.0 - (c.embedding <=> $8::text::halfvec))::float8 AS similarity
+    FROM fact_embedding_cache c
+    WHERE c.model = $1
+      AND c.dims = $2
+      AND (1.0 - (c.embedding <=> $8::text::halfvec)) >= $9::float8
+)
 SELECT e.document_id,
        e.document_fact_id,
        df.fact_key,
        df.polarity,
        df.value_text,
-       (1.0 - (e.embedding <=> $1::text::vector))::float8 AS similarity
-FROM embeddings e
+       mt.similarity
+FROM matched_texts mt
+JOIN embeddings e
+  ON e.target_kind = 'fact'
+ AND e.model = $1
+ AND e.dims = $2
+ AND e.text_hash = mt.text_hash
+ AND e.document_id = ANY($3::text[])
 JOIN document_facts df ON df.id = e.document_fact_id
 JOIN documents d ON d.id = e.document_id
-WHERE e.target_kind = 'fact'
-  AND e.model = $2
-  AND e.dims = $3
-  AND e.document_id = ANY($4::text[])
-  AND ($5::text[] IS NULL OR d.source = ANY($5::text[]))
-  AND ($6::text[] IS NULL OR df.fact_key = ANY($6::text[]))
-  AND ($7::text = '' OR df.fact_key LIKE $7::text || '%')
+WHERE ($4::text[] IS NULL OR d.source = ANY($4::text[]))
+  AND ($5::text[] IS NULL OR df.fact_key = ANY($5::text[]))
+  AND ($6::text = '' OR df.fact_key LIKE $6::text || '%')
   AND (
-      ($8::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
-      OR ($8::timestamptz IS NOT NULL AND df.valid_from <= $8::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $8::timestamptz))
+      ($7::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
+      OR ($7::timestamptz IS NOT NULL AND df.valid_from <= $7::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $7::timestamptz))
   )
-  AND (1.0 - (e.embedding <=> $1::text::vector)) >= $9::float8
 `
 
 type SearchFactEmbeddingsForDocumentsParams struct {
-	QueryVector   string             `json:"query_vector"`
 	Model         string             `json:"model"`
 	Dims          int32              `json:"dims"`
 	DocumentIds   []string           `json:"document_ids"`
@@ -288,6 +311,7 @@ type SearchFactEmbeddingsForDocumentsParams struct {
 	FactKeys      []string           `json:"fact_keys"`
 	FactKeyPrefix string             `json:"fact_key_prefix"`
 	AsOf          pgtype.Timestamptz `json:"as_of"`
+	QueryVector   string             `json:"query_vector"`
 	MinSimilarity float64            `json:"min_similarity"`
 }
 
@@ -302,7 +326,6 @@ type SearchFactEmbeddingsForDocumentsRow struct {
 
 func (q *Queries) SearchFactEmbeddingsForDocuments(ctx context.Context, arg SearchFactEmbeddingsForDocumentsParams) ([]SearchFactEmbeddingsForDocumentsRow, error) {
 	rows, err := q.db.Query(ctx, searchFactEmbeddingsForDocuments,
-		arg.QueryVector,
 		arg.Model,
 		arg.Dims,
 		arg.DocumentIds,
@@ -310,6 +333,7 @@ func (q *Queries) SearchFactEmbeddingsForDocuments(ctx context.Context, arg Sear
 		arg.FactKeys,
 		arg.FactKeyPrefix,
 		arg.AsOf,
+		arg.QueryVector,
 		arg.MinSimilarity,
 	)
 	if err != nil {
@@ -337,13 +361,117 @@ func (q *Queries) SearchFactEmbeddingsForDocuments(ctx context.Context, arg Sear
 	return items, nil
 }
 
+const searchFactEmbeddingsForSmallCandidates = `-- name: SearchFactEmbeddingsForSmallCandidates :many
+WITH doc_embs AS MATERIALIZED (
+    SELECT e.document_id,
+           e.document_fact_id,
+           e.text_hash
+    FROM embeddings e
+    WHERE e.target_kind = 'fact'
+      AND e.model = $5
+      AND e.dims = $6
+      AND e.text_hash IS NOT NULL
+      AND e.document_id = ANY($7::text[])
+),
+unique_hashes AS MATERIALIZED (
+    SELECT DISTINCT text_hash
+    FROM doc_embs
+),
+matched_texts AS MATERIALIZED (
+    SELECT c.text_hash,
+           (1.0 - (c.embedding <=> $8::text::halfvec))::float8 AS similarity
+    FROM unique_hashes uh
+    JOIN fact_embedding_cache c
+      ON c.model = $5
+     AND c.dims = $6
+     AND c.text_hash = uh.text_hash
+    WHERE (1.0 - (c.embedding <=> $8::text::halfvec)) >= $9::float8
+)
+SELECT de.document_id,
+       de.document_fact_id,
+       df.fact_key,
+       df.polarity,
+       df.value_text,
+       mt.similarity
+FROM matched_texts mt
+JOIN doc_embs de ON de.text_hash = mt.text_hash
+JOIN document_facts df ON df.id = de.document_fact_id
+JOIN documents d ON d.id = de.document_id
+WHERE ($1::text[] IS NULL OR d.source = ANY($1::text[]))
+  AND ($2::text[] IS NULL OR df.fact_key = ANY($2::text[]))
+  AND ($3::text = '' OR df.fact_key LIKE $3::text || '%')
+  AND (
+      ($4::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
+      OR ($4::timestamptz IS NOT NULL AND df.valid_from <= $4::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $4::timestamptz))
+  )
+`
+
+type SearchFactEmbeddingsForSmallCandidatesParams struct {
+	Sources       []string           `json:"sources"`
+	FactKeys      []string           `json:"fact_keys"`
+	FactKeyPrefix string             `json:"fact_key_prefix"`
+	AsOf          pgtype.Timestamptz `json:"as_of"`
+	Model         string             `json:"model"`
+	Dims          int32              `json:"dims"`
+	DocumentIds   []string           `json:"document_ids"`
+	QueryVector   string             `json:"query_vector"`
+	MinSimilarity float64            `json:"min_similarity"`
+}
+
+type SearchFactEmbeddingsForSmallCandidatesRow struct {
+	DocumentID     pgtype.Text `json:"document_id"`
+	DocumentFactID pgtype.Int8 `json:"document_fact_id"`
+	FactKey        string      `json:"fact_key"`
+	Polarity       string      `json:"polarity"`
+	ValueText      pgtype.Text `json:"value_text"`
+	Similarity     float64     `json:"similarity"`
+}
+
+func (q *Queries) SearchFactEmbeddingsForSmallCandidates(ctx context.Context, arg SearchFactEmbeddingsForSmallCandidatesParams) ([]SearchFactEmbeddingsForSmallCandidatesRow, error) {
+	rows, err := q.db.Query(ctx, searchFactEmbeddingsForSmallCandidates,
+		arg.Sources,
+		arg.FactKeys,
+		arg.FactKeyPrefix,
+		arg.AsOf,
+		arg.Model,
+		arg.Dims,
+		arg.DocumentIds,
+		arg.QueryVector,
+		arg.MinSimilarity,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SearchFactEmbeddingsForSmallCandidatesRow{}
+	for rows.Next() {
+		var i SearchFactEmbeddingsForSmallCandidatesRow
+		if err := rows.Scan(
+			&i.DocumentID,
+			&i.DocumentFactID,
+			&i.FactKey,
+			&i.Polarity,
+			&i.ValueText,
+			&i.Similarity,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const upsertFactEmbedding = `-- name: UpsertFactEmbedding :one
-INSERT INTO embeddings (target_kind, document_id, document_fact_id, content_hash, model, dims, embedding)
-VALUES ('fact', $1, $2, $3, $4, $5, $6::text::vector)
+INSERT INTO embeddings (target_kind, document_id, document_fact_id, content_hash, model, dims, text_hash, embedding)
+VALUES ('fact', $1, $2, $3, $4, $5, $6, NULL)
 ON CONFLICT (document_fact_id, model) WHERE document_fact_id IS NOT NULL DO UPDATE
 SET dims = EXCLUDED.dims,
-    embedding = EXCLUDED.embedding
-RETURNING id, target_kind, document_id, document_fact_id, content_hash, model, dims, created_at
+    text_hash = EXCLUDED.text_hash,
+    embedding = NULL
+RETURNING id, target_kind, document_id, document_fact_id, content_hash, model, dims, text_hash, created_at
 `
 
 type UpsertFactEmbeddingParams struct {
@@ -352,7 +480,7 @@ type UpsertFactEmbeddingParams struct {
 	ContentHash    pgtype.Text `json:"content_hash"`
 	Model          string      `json:"model"`
 	Dims           int32       `json:"dims"`
-	Column6        string      `json:"column_6"`
+	TextHash       pgtype.Text `json:"text_hash"`
 }
 
 type UpsertFactEmbeddingRow struct {
@@ -363,6 +491,7 @@ type UpsertFactEmbeddingRow struct {
 	ContentHash    pgtype.Text        `json:"content_hash"`
 	Model          string             `json:"model"`
 	Dims           int32              `json:"dims"`
+	TextHash       pgtype.Text        `json:"text_hash"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 }
 
@@ -373,7 +502,7 @@ func (q *Queries) UpsertFactEmbedding(ctx context.Context, arg UpsertFactEmbeddi
 		arg.ContentHash,
 		arg.Model,
 		arg.Dims,
-		arg.Column6,
+		arg.TextHash,
 	)
 	var i UpsertFactEmbeddingRow
 	err := row.Scan(
@@ -384,6 +513,7 @@ func (q *Queries) UpsertFactEmbedding(ctx context.Context, arg UpsertFactEmbeddi
 		&i.ContentHash,
 		&i.Model,
 		&i.Dims,
+		&i.TextHash,
 		&i.CreatedAt,
 	)
 	return i, err
@@ -391,7 +521,7 @@ func (q *Queries) UpsertFactEmbedding(ctx context.Context, arg UpsertFactEmbeddi
 
 const upsertFactEmbeddingCache = `-- name: UpsertFactEmbeddingCache :exec
 INSERT INTO fact_embedding_cache (model, dims, text_hash, embedding)
-VALUES ($1, $2, $3, $4::text::vector)
+VALUES ($1, $2, $3, $4::text::halfvec)
 ON CONFLICT (model, dims, text_hash) DO UPDATE
 SET embedding = EXCLUDED.embedding,
     created_at = now()
@@ -416,7 +546,7 @@ func (q *Queries) UpsertFactEmbeddingCache(ctx context.Context, arg UpsertFactEm
 
 const upsertQueryEmbeddingCache = `-- name: UpsertQueryEmbeddingCache :exec
 INSERT INTO query_embedding_cache (model, dims, task_type, query_text, embedding)
-VALUES ($1, $2, $3, $4, $5::text::vector)
+VALUES ($1, $2, $3, $4, $5::text::halfvec)
 ON CONFLICT (model, dims, task_type, query_text) DO UPDATE
 SET embedding = EXCLUDED.embedding,
     created_at = now()

@@ -1465,8 +1465,39 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 	}
 	var simRows []factSimRow
 
-	if len(scope.candidateDocIDs) > 0 {
-		// Exact cosine similarity check over the narrowed candidate set (no ANN top_k truncation).
+	if len(scope.candidateDocIDs) > 0 && len(scope.candidateDocIDs) <= 500 {
+		// Exact cosine similarity over unique fact texts belonging to a small candidate set.
+		rows, err := s.queries.SearchFactEmbeddingsForSmallCandidates(ctx, db.SearchFactEmbeddingsForSmallCandidatesParams{
+			QueryVector:   vecStr,
+			Model:         v.Model,
+			Dims:          dims,
+			DocumentIds:   scope.candidateDocIDs,
+			Sources:       scope.sources,
+			FactKeys:      factKeys,
+			FactKeyPrefix: factKeyPrefix,
+			AsOf:          asOf,
+			MinSimilarity: v.MinSimilarity,
+		})
+		if err != nil {
+			return evalSet{}, fmt.Errorf("search fact embeddings (small candidates): %w", err)
+		}
+		simRows = make([]factSimRow, 0, len(rows))
+		for _, r := range rows {
+			if !r.DocumentID.Valid {
+				continue
+			}
+			simRows = append(simRows, factSimRow{
+				documentID:     r.DocumentID.String,
+				documentFactID: r.DocumentFactID.Int64,
+				hasFactID:      r.DocumentFactID.Valid,
+				factKey:        r.FactKey,
+				polarity:       r.Polarity,
+				valueText:      r.ValueText.String,
+				similarity:     r.Similarity,
+			})
+		}
+	} else if len(scope.candidateDocIDs) > 0 {
+		// Exact cosine similarity over deduplicated halfvec fact_embedding_cache joined to large candidate set.
 		rows, err := s.queries.SearchFactEmbeddingsForDocuments(ctx, db.SearchFactEmbeddingsForDocumentsParams{
 			QueryVector:   vecStr,
 			Model:         v.Model,

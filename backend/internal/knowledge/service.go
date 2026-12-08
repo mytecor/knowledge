@@ -1172,20 +1172,38 @@ func (s *Service) UpsertEmbedding(ctx context.Context, in EmbeddingInput) error 
 
 	vecStr := FormatVector(in.Vector)
 	dims := int32(len(in.Vector))
+	textHash := "vec:" + hashEmbeddingText(vecStr)
 
 	var hash pgtype.Text
 	if in.ContentHash != "" {
 		hash = pgtype.Text{String: in.ContentHash, Valid: true}
 	}
-	_, err := s.queries.UpsertFactEmbedding(ctx, db.UpsertFactEmbeddingParams{
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	q := s.queries.WithTx(tx)
+	if err := q.UpsertFactEmbeddingCache(ctx, db.UpsertFactEmbeddingCacheParams{
+		Model:    in.Model,
+		Dims:     dims,
+		TextHash: textHash,
+		Column4:  vecStr,
+	}); err != nil {
+		return err
+	}
+	if _, err := q.UpsertFactEmbedding(ctx, db.UpsertFactEmbeddingParams{
 		DocumentID:     pgtype.Text{String: in.DocumentID, Valid: true},
 		DocumentFactID: pgtype.Int8{Int64: *in.DocumentFactID, Valid: true},
 		ContentHash:    hash,
 		Model:          in.Model,
 		Dims:           dims,
-		Column6:        vecStr,
-	})
-	return err
+		TextHash:       pgtype.Text{String: textHash, Valid: true},
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // ListEvents returns monotonically ordered events after a consumer-managed cursor.
