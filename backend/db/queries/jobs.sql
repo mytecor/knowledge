@@ -243,13 +243,18 @@ LEFT JOIN document_facts df ON df.id = c.document_fact_id
 LEFT JOIN documents d ON d.id = df.document_id
 ORDER BY c.id ASC;
 
--- name: EnqueueIdleFactEmbeddingBackfill :execrows
+-- name: GetMaxDocumentFactID :one
+SELECT COALESCE(MAX(id), 0)::bigint AS max_id
+FROM document_facts;
+
+-- name: EnqueueIdleFactEmbeddingBackfill :one
 WITH candidates AS (
     SELECT df.id AS document_fact_id,
            df.document_id
     FROM document_facts df
     JOIN documents d ON d.id = df.document_id
-    WHERE d.deleted_at IS NULL
+    WHERE df.id > sqlc.arg('after_id')::bigint
+      AND d.deleted_at IS NULL
       AND df.valid_to IS NULL
       AND df.fact_type IN ('statement', 'string')
       AND df.value_text IS NOT NULL
@@ -258,6 +263,7 @@ WITH candidates AS (
           SELECT 1
           FROM embeddings e
           WHERE e.document_fact_id = df.id
+            AND e.document_fact_id > sqlc.arg('after_id')::bigint
             AND e.model = sqlc.arg('model')::text
             AND e.dims = sqlc.arg('dims')::int
       )
@@ -272,18 +278,24 @@ WITH candidates AS (
       )
     ORDER BY df.id ASC
     LIMIT sqlc.arg('limit_rows')::int
+),
+inserted AS (
+    INSERT INTO extraction_jobs (
+        job_kind, document_fact_id, document_id, profile_name, profile_version, dedupe_key
+    )
+    SELECT 'embed_fact',
+           c.document_fact_id,
+           c.document_id,
+           sqlc.arg('model')::text,
+           sqlc.arg('dims')::int,
+           'embed_fact:' || c.document_fact_id::text || ':' || sqlc.arg('model')::text || ':' || sqlc.arg('dims')::text
+    FROM candidates c
+    ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running', 'batched') DO NOTHING
+    RETURNING document_fact_id
 )
-INSERT INTO extraction_jobs (
-    job_kind, document_fact_id, document_id, profile_name, profile_version, dedupe_key
-)
-SELECT 'embed_fact',
-       c.document_fact_id,
-       c.document_id,
-       sqlc.arg('model')::text,
-       sqlc.arg('dims')::int,
-       'embed_fact:' || c.document_fact_id::text || ':' || sqlc.arg('model')::text || ':' || sqlc.arg('dims')::text
-FROM candidates c
-ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running', 'batched') DO NOTHING;
+SELECT COUNT(*)::bigint AS enqueued_count,
+       COALESCE(MAX(document_fact_id), 0)::bigint AS max_fact_id
+FROM inserted;
 
 -- name: ListExtractionJobs :many
 SELECT id, job_kind, content_hash, document_id, revision_id, document_fact_id,

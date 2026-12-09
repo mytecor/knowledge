@@ -635,13 +635,14 @@ func (q *Queries) EnqueueFactEmbeddingJob(ctx context.Context, arg EnqueueFactEm
 	return err
 }
 
-const enqueueIdleFactEmbeddingBackfill = `-- name: EnqueueIdleFactEmbeddingBackfill :execrows
+const enqueueIdleFactEmbeddingBackfill = `-- name: EnqueueIdleFactEmbeddingBackfill :one
 WITH candidates AS (
     SELECT df.id AS document_fact_id,
            df.document_id
     FROM document_facts df
     JOIN documents d ON d.id = df.document_id
-    WHERE d.deleted_at IS NULL
+    WHERE df.id > $1::bigint
+      AND d.deleted_at IS NULL
       AND df.valid_to IS NULL
       AND df.fact_type IN ('statement', 'string')
       AND df.value_text IS NOT NULL
@@ -650,46 +651,63 @@ WITH candidates AS (
           SELECT 1
           FROM embeddings e
           WHERE e.document_fact_id = df.id
-            AND e.model = $1::text
-            AND e.dims = $2::int
+            AND e.document_fact_id > $1::bigint
+            AND e.model = $2::text
+            AND e.dims = $3::int
       )
       AND NOT EXISTS (
           SELECT 1
           FROM extraction_jobs j
           WHERE j.job_kind = 'embed_fact'
             AND j.document_fact_id = df.id
-            AND j.profile_name = $1::text
-            AND j.profile_version = $2::int
+            AND j.profile_name = $2::text
+            AND j.profile_version = $3::int
             AND j.status IN ('pending', 'running', 'failed', 'cancelled')
       )
     ORDER BY df.id ASC
-    LIMIT $3::int
+    LIMIT $4::int
+),
+inserted AS (
+    INSERT INTO extraction_jobs (
+        job_kind, document_fact_id, document_id, profile_name, profile_version, dedupe_key
+    )
+    SELECT 'embed_fact',
+           c.document_fact_id,
+           c.document_id,
+           $2::text,
+           $3::int,
+           'embed_fact:' || c.document_fact_id::text || ':' || $2::text || ':' || $3::text
+    FROM candidates c
+    ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running', 'batched') DO NOTHING
+    RETURNING document_fact_id
 )
-INSERT INTO extraction_jobs (
-    job_kind, document_fact_id, document_id, profile_name, profile_version, dedupe_key
-)
-SELECT 'embed_fact',
-       c.document_fact_id,
-       c.document_id,
-       $1::text,
-       $2::int,
-       'embed_fact:' || c.document_fact_id::text || ':' || $1::text || ':' || $2::text
-FROM candidates c
-ON CONFLICT (dedupe_key) WHERE status IN ('pending', 'running', 'batched') DO NOTHING
+SELECT COUNT(*)::bigint AS enqueued_count,
+       COALESCE(MAX(document_fact_id), 0)::bigint AS max_fact_id
+FROM inserted
 `
 
 type EnqueueIdleFactEmbeddingBackfillParams struct {
+	AfterID   int64  `json:"after_id"`
 	Model     string `json:"model"`
 	Dims      int32  `json:"dims"`
 	LimitRows int32  `json:"limit_rows"`
 }
 
-func (q *Queries) EnqueueIdleFactEmbeddingBackfill(ctx context.Context, arg EnqueueIdleFactEmbeddingBackfillParams) (int64, error) {
-	result, err := q.db.Exec(ctx, enqueueIdleFactEmbeddingBackfill, arg.Model, arg.Dims, arg.LimitRows)
-	if err != nil {
-		return 0, err
-	}
-	return result.RowsAffected(), nil
+type EnqueueIdleFactEmbeddingBackfillRow struct {
+	EnqueuedCount int64 `json:"enqueued_count"`
+	MaxFactID     int64 `json:"max_fact_id"`
+}
+
+func (q *Queries) EnqueueIdleFactEmbeddingBackfill(ctx context.Context, arg EnqueueIdleFactEmbeddingBackfillParams) (EnqueueIdleFactEmbeddingBackfillRow, error) {
+	row := q.db.QueryRow(ctx, enqueueIdleFactEmbeddingBackfill,
+		arg.AfterID,
+		arg.Model,
+		arg.Dims,
+		arg.LimitRows,
+	)
+	var i EnqueueIdleFactEmbeddingBackfillRow
+	err := row.Scan(&i.EnqueuedCount, &i.MaxFactID)
+	return i, err
 }
 
 const failExhaustedExpiredJobs = `-- name: FailExhaustedExpiredJobs :execrows
@@ -836,6 +854,18 @@ func (q *Queries) GetExtractionJob(ctx context.Context, id int64) (GetExtraction
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const getMaxDocumentFactID = `-- name: GetMaxDocumentFactID :one
+SELECT COALESCE(MAX(id), 0)::bigint AS max_id
+FROM document_facts
+`
+
+func (q *Queries) GetMaxDocumentFactID(ctx context.Context) (int64, error) {
+	row := q.db.QueryRow(ctx, getMaxDocumentFactID)
+	var max_id int64
+	err := row.Scan(&max_id)
+	return max_id, err
 }
 
 const listBackfillTargets = `-- name: ListBackfillTargets :many

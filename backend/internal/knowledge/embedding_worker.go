@@ -31,13 +31,14 @@ type FactEmbedder interface {
 
 // EmbeddingWorkerConfig controls batching, polling, concurrency, and retry cadence for EmbeddingWorker.
 type EmbeddingWorkerConfig struct {
-	Model        string
-	Dims         int32
-	BatchSize    int32
-	Concurrency  int
-	PollInterval time.Duration
-	LeaseEvery   time.Duration
-	RetryBase    time.Duration
+	Model            string
+	Dims             int32
+	BatchSize        int32
+	Concurrency      int
+	PollInterval     time.Duration
+	BackfillInterval time.Duration
+	LeaseEvery       time.Duration
+	RetryBase        time.Duration
 }
 
 // EmbeddingWorker processes embed_fact jobs in batches via POST /v1/embeddings
@@ -50,6 +51,11 @@ type EmbeddingWorker struct {
 	logger  *slog.Logger
 	metrics WorkerMetrics
 	cfg     EmbeddingWorkerConfig
+
+	backfillMu         sync.Mutex
+	backfillCursorID   int64
+	backfillNextAt     time.Time
+	backfillFullScanAt time.Time
 }
 
 // SetMetrics attaches an optional WorkerMetrics observer.
@@ -77,6 +83,9 @@ func NewEmbeddingWorker(svc *Service, client FactEmbedder, logger *slog.Logger, 
 	}
 	if cfg.PollInterval <= 0 {
 		cfg.PollInterval = 2 * time.Second
+	}
+	if cfg.BackfillInterval <= 0 {
+		cfg.BackfillInterval = 10 * time.Minute
 	}
 	if cfg.LeaseEvery <= 0 {
 		cfg.LeaseEvery = 60 * time.Second
@@ -186,11 +195,7 @@ func (w *EmbeddingWorker) ProcessBatch(ctx context.Context) (int, error) {
 
 	// Priority 2: idle background backfill when no pending embed_fact jobs exist.
 	if len(jobs) == 0 {
-		enqueued, err := w.svc.queries.EnqueueIdleFactEmbeddingBackfill(ctx, db.EnqueueIdleFactEmbeddingBackfillParams{
-			Model:     w.cfg.Model,
-			Dims:      w.cfg.Dims,
-			LimitRows: w.cfg.BatchSize,
-		})
+		enqueued, err := w.tryEnqueueIdleBackfill(ctx)
 		if err != nil {
 			if w.metrics != nil {
 				w.metrics.IncWorkerError("embed_fact", "backfill")
@@ -621,6 +626,63 @@ func (w *EmbeddingWorker) emitEmbeddingsUpdatedEvents(ctx context.Context, updat
 			w.logger.Warn("failed to insert embeddings.updated event", "document_id", p.DocumentID, "error", err)
 		}
 	}
+}
+
+func (w *EmbeddingWorker) tryEnqueueIdleBackfill(ctx context.Context) (int64, error) {
+	// Single-flight: only one concurrent worker performs idle backfill at a time.
+	if !w.backfillMu.TryLock() {
+		return 0, nil
+	}
+	defer w.backfillMu.Unlock()
+
+	now := time.Now()
+	if !w.backfillNextAt.IsZero() && now.Before(w.backfillNextAt) {
+		return 0, nil
+	}
+
+	const fullRescanInterval = 6 * time.Hour
+	afterID := w.backfillCursorID
+	if afterID > 0 && !w.backfillFullScanAt.IsZero() && !now.Before(w.backfillFullScanAt) {
+		afterID = 0
+	}
+
+	// Snapshot max document_facts.id before scanning so rows committed concurrently
+	// with higher IDs are never skipped when this scan finds 0 candidates.
+	snapshotMaxID, err := w.svc.queries.GetMaxDocumentFactID(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("get max document_fact id: %w", err)
+	}
+	if afterID > 0 && snapshotMaxID <= afterID {
+		w.backfillNextAt = now.Add(w.cfg.BackfillInterval)
+		return 0, nil
+	}
+
+	res, err := w.svc.queries.EnqueueIdleFactEmbeddingBackfill(ctx, db.EnqueueIdleFactEmbeddingBackfillParams{
+		AfterID:   afterID,
+		Model:     w.cfg.Model,
+		Dims:      w.cfg.Dims,
+		LimitRows: w.cfg.BatchSize,
+	})
+	if err != nil {
+		return 0, err
+	}
+
+	if res.EnqueuedCount > 0 {
+		if res.MaxFactID > w.backfillCursorID {
+			w.backfillCursorID = res.MaxFactID
+		}
+		w.backfillNextAt = time.Time{}
+		return res.EnqueuedCount, nil
+	}
+
+	if snapshotMaxID > w.backfillCursorID {
+		w.backfillCursorID = snapshotMaxID
+	}
+	if afterID == 0 || w.backfillFullScanAt.IsZero() {
+		w.backfillFullScanAt = now.Add(fullRescanInterval)
+	}
+	w.backfillNextAt = now.Add(w.cfg.BackfillInterval)
+	return 0, nil
 }
 
 func (w *EmbeddingWorker) backoffDelay(attempts int32) time.Duration {

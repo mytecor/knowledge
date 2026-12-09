@@ -216,6 +216,78 @@ func TestEmbeddingWorker_IdleBackfill(t *testing.T) {
 	}
 }
 
+func TestEmbeddingWorker_IdleBackfillCooldownAndCursor(t *testing.T) {
+	svc, pool := openTestService(t)
+	ctx := context.Background()
+
+	// Ingest initial fact without embedding config.
+	if _, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+		DocumentID:     "backfill-cooldown-1",
+		SourceRevision: "r1",
+		Contents: []knowledge.ContentInput{
+			{ContentHash: "bc-c1", Kind: knowledge.ContentKindText, TextBody: "Near park"},
+		},
+		DeterministicFacts: []knowledge.FactInput{
+			{ContentHash: "bc-c1", FactKey: "note", FactType: knowledge.FactTypeStatement, ValueText: strPtr("near park")},
+		},
+	}); err != nil {
+		t.Fatalf("ingest 1: %v", err)
+	}
+
+	embedder := &fakeFactEmbedder{}
+	worker := knowledge.NewEmbeddingWorker(svc, embedder, nil, knowledge.EmbeddingWorkerConfig{
+		Model:            "embedding-gemma",
+		Dims:             4,
+		BackfillInterval: 150 * time.Millisecond,
+	})
+
+	// Pass 1 discovers and embeds the first fact.
+	n, err := worker.ProcessBatch(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("pass 1 failed: n=%d err=%v", n, err)
+	}
+	// Pass 2 observes 0 remaining facts and arms the cooldown timer.
+	n, err = worker.ProcessBatch(ctx)
+	if err != nil || n != 0 {
+		t.Fatalf("pass 2 failed: n=%d err=%v", n, err)
+	}
+
+	// Ingest a second fact without embedding config while inside the cooldown window.
+	if _, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+		DocumentID:     "backfill-cooldown-2",
+		SourceRevision: "r1",
+		Contents: []knowledge.ContentInput{
+			{ContentHash: "bc-c2", Kind: knowledge.ContentKindText, TextBody: "Sea view"},
+		},
+		DeterministicFacts: []knowledge.FactInput{
+			{ContentHash: "bc-c2", FactKey: "note", FactType: knowledge.FactTypeStatement, ValueText: strPtr("sea view")},
+		},
+	}); err != nil {
+		t.Fatalf("ingest 2: %v", err)
+	}
+
+	// Inside BackfillInterval, idle ProcessBatch must skip scanning completely.
+	n, err = worker.ProcessBatch(ctx)
+	if err != nil || n != 0 {
+		t.Fatalf("expected cooldown to suppress idle backfill, got n=%d err=%v", n, err)
+	}
+
+	// After BackfillInterval elapses, the cursor-based scan discovers only the new fact.
+	time.Sleep(180 * time.Millisecond)
+	n, err = worker.ProcessBatch(ctx)
+	if err != nil || n != 1 {
+		t.Fatalf("expected post-cooldown backfill to process 1 new fact, got n=%d err=%v", n, err)
+	}
+
+	var embCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM embeddings WHERE model = 'embedding-gemma'`).Scan(&embCount); err != nil {
+		t.Fatalf("count embeddings: %v", err)
+	}
+	if embCount != 2 {
+		t.Fatalf("expected 2 total embeddings, got %d", embCount)
+	}
+}
+
 func TestEmbeddingWorker_CancelledJobNotReEnqueuedByIdleBackfill(t *testing.T) {
 	svc, _ := openTestService(t)
 	ctx := context.Background()

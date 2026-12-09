@@ -251,11 +251,12 @@ func main() {
 					HTTPClient: &http.Client{Timeout: embWorkerTimeout},
 				})
 				embCfg := knowledge.EmbeddingWorkerConfig{
-					Model:        embModel,
-					Dims:         embDims,
-					BatchSize:    int32(envInt("EMBEDDING_BATCH_SIZE", 32)),
-					Concurrency:  envInt("EMBEDDING_CONCURRENCY", 1),
-					PollInterval: envDuration("EMBEDDING_POLL_INTERVAL", 2*time.Second),
+					Model:            embModel,
+					Dims:             embDims,
+					BatchSize:        int32(envInt("EMBEDDING_BATCH_SIZE", 32)),
+					Concurrency:      envInt("EMBEDDING_CONCURRENCY", 1),
+					PollInterval:     envDuration("EMBEDDING_POLL_INTERVAL", 2*time.Second),
+					BackfillInterval: envDuration("EMBEDDING_BACKFILL_INTERVAL", 10*time.Minute),
 				}
 				embWorker := knowledge.NewEmbeddingWorker(svc, embClient, logger, embCfg)
 				embWorker.SetMetrics(promMetrics)
@@ -271,6 +272,7 @@ func main() {
 					"batch_size", embCfg.BatchSize,
 					"concurrency", embCfg.Concurrency,
 					"poll_interval", embCfg.PollInterval,
+					"backfill_interval", embCfg.BackfillInterval,
 					"timeout", embWorkerTimeout,
 				)
 			}
