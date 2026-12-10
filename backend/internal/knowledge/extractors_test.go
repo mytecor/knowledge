@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"knowledge/backend/internal/db"
 	"knowledge/backend/internal/knowledge"
 	"knowledge/backend/internal/llmclient"
 )
@@ -510,5 +513,60 @@ func TestBatchWorker_LLMCanonicalAndLocalJSONRulesBackfill(t *testing.T) {
 	}
 	if len(snap.Facts) != 2 {
 		t.Fatalf("expected 2 facts (rooms from local json_rules + smoking_allowed from batch llm), got %d: %+v", len(snap.Facts), snap.Facts)
+	}
+}
+
+func TestBuildExtractionRequestBody_MediaSHA256Ref(t *testing.T) {
+	const sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const mediaRef = "media://sha256/" + sha
+
+	mediaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/media/"+sha+"/presign":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"url":"https://s3.example.test/fresh-presigned"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/media/"+sha:
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write([]byte{0xFF, 0xD8, 0xFF, 0xD9})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mediaSrv.Close()
+
+	client := llmclient.NewClient(llmclient.Config{MediaBaseURL: mediaSrv.URL})
+	content := db.Content{
+		ContentHash: "sha256:" + sha,
+		Kind:        string(knowledge.ContentKindImage),
+		MimeType:    "image/jpeg",
+		MediaRef:    pgtype.Text{String: mediaRef, Valid: true},
+	}
+
+	// URL / batch mode: resolves via /presign.
+	body, skip, err := knowledge.BuildExtractionRequestBody(context.Background(), knowledge.ProfileConfig{
+		Extractor:   knowledge.ExtractorVLM,
+		Model:       "vision-model",
+		InlineImage: false,
+	}, "", content, client)
+	if err != nil || skip {
+		t.Fatalf("BuildExtractionRequestBody presign: skip=%v err=%v", skip, err)
+	}
+	raw, _ := json.Marshal(body)
+	if !strings.Contains(string(raw), "https://s3.example.test/fresh-presigned") {
+		t.Fatalf("expected presigned URL in VLM body, got %s", raw)
+	}
+
+	// Inline mode: resolves via GET /v1/media/{sha} -> base64 data URI.
+	bodyInline, skip, err := knowledge.BuildExtractionRequestBody(context.Background(), knowledge.ProfileConfig{
+		Extractor:   knowledge.ExtractorVLM,
+		Model:       "vision-model",
+		InlineImage: true,
+	}, "", content, client)
+	if err != nil || skip {
+		t.Fatalf("BuildExtractionRequestBody inline: skip=%v err=%v", skip, err)
+	}
+	rawInline, _ := json.Marshal(bodyInline)
+	if !strings.Contains(string(rawInline), "data:image/jpeg;base64,") {
+		t.Fatalf("expected data URI in VLM body, got %s", rawInline)
 	}
 }

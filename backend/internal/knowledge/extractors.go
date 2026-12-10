@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"knowledge/backend/internal/db"
+	"knowledge/backend/internal/llmclient"
 )
 
 const (
@@ -173,6 +174,13 @@ func FilterVerbatimExcerptFacts(facts []FactInput, sourceText string) []FactInpu
 // ImageInliner downloads an http(s) image URL and returns a base64 data URI.
 type ImageInliner interface {
 	FetchImageAsDataURI(ctx context.Context, rawURL string, fallbackMIME string) (string, error)
+}
+
+// MediaRefResolver resolves canonical media://sha256/<hex> references into
+// either a fresh external http(s) URL (for VLM URL/batch mode) or a base64 data URI.
+type MediaRefResolver interface {
+	ResolveMediaURL(ctx context.Context, mediaRef string) (string, error)
+	FetchMediaAsDataURI(ctx context.Context, mediaRef string, fallbackMIME string) (string, error)
 }
 
 // ExtractJSONRules evaluates deterministic json_rules against a JSON document.
@@ -588,9 +596,22 @@ func resolveImageURL(ctx context.Context, mediaRef, mimeType string, inline bool
 	if strings.HasPrefix(trimmed, "data:") {
 		return trimmed, nil
 	}
+	if strings.HasPrefix(trimmed, "media://") {
+		if _, ok := llmclient.ParseMediaSHA256Ref(trimmed); !ok {
+			return "", fmt.Errorf("%w: invalid media_ref %q (expected media://sha256/<64-hex>)", ErrInvalidInput, mediaRef)
+		}
+		resolver, ok := inliner.(MediaRefResolver)
+		if !ok || resolver == nil {
+			return "", fmt.Errorf("media_ref %q requires a configured media resolver (MEDIA_BASE_URL)", mediaRef)
+		}
+		if inline {
+			return resolver.FetchMediaAsDataURI(ctx, trimmed, mimeType)
+		}
+		return resolver.ResolveMediaURL(ctx, trimmed)
+	}
 	u, err := url.Parse(trimmed)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", fmt.Errorf("%w: vlm media_ref must be http(s) URL or data URI, got %q", ErrInvalidInput, mediaRef)
+		return "", fmt.Errorf("%w: vlm media_ref must be http(s) URL, media://sha256/<hex>, or data URI, got %q", ErrInvalidInput, mediaRef)
 	}
 	if !inline {
 		return trimmed, nil

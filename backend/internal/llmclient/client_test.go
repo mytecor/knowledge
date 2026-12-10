@@ -188,3 +188,70 @@ func TestFetchImageAsDataURI_GIFTranscodedToPNG(t *testing.T) {
 		t.Fatalf("unexpected decoded png bounds: %v", decoded.Bounds())
 	}
 }
+
+func TestMediaSHA256Resolver(t *testing.T) {
+	const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const mediaRef = "media://sha256/" + sha
+
+	var gotPresignAuth, gotGetAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/media/"+sha+"/presign":
+			gotPresignAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"url":"https://s3.example.test/signed/` + sha + `"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/media/"+sha:
+			gotGetAuth = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "image/jpeg")
+			_, _ = w.Write([]byte{0xFF, 0xD8, 0xFF, 0xD9})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(Config{
+		MediaBaseURL: srv.URL,
+		MediaAPIKey:  "secret-media-token",
+	})
+
+	resolved, err := client.ResolveMediaURL(context.Background(), mediaRef)
+	if err != nil {
+		t.Fatalf("ResolveMediaURL: %v", err)
+	}
+	if resolved != "https://s3.example.test/signed/"+sha {
+		t.Fatalf("unexpected resolved URL: %q", resolved)
+	}
+	if gotPresignAuth != "Bearer secret-media-token" {
+		t.Fatalf("expected Bearer auth on presign, got %q", gotPresignAuth)
+	}
+
+	uri, err := client.FetchMediaAsDataURI(context.Background(), mediaRef, "image/jpeg")
+	if err != nil {
+		t.Fatalf("FetchMediaAsDataURI: %v", err)
+	}
+	if !strings.HasPrefix(uri, "data:image/jpeg;base64,") {
+		t.Fatalf("unexpected data URI: %q", uri)
+	}
+	if gotGetAuth != "Bearer secret-media-token" {
+		t.Fatalf("expected Bearer auth on GET, got %q", gotGetAuth)
+	}
+
+	// MediaPublicURL bypasses /presign.
+	pubClient := NewClient(Config{MediaPublicURL: "https://media.example.test"})
+	pubURL, err := pubClient.ResolveMediaURL(context.Background(), mediaRef)
+	if err != nil {
+		t.Fatalf("ResolveMediaURL public: %v", err)
+	}
+	if pubURL != "https://media.example.test/v1/media/"+sha {
+		t.Fatalf("unexpected public URL: %q", pubURL)
+	}
+
+	// Reject malformed hashes.
+	if _, err := client.ResolveMediaURL(context.Background(), "media://sha256/not-a-sha"); err == nil {
+		t.Fatalf("expected error for malformed sha256")
+	}
+	if _, err := client.FetchMediaAsDataURI(context.Background(), "media://sha256/UPPER", ""); err == nil {
+		t.Fatalf("expected error for uppercase/short sha256")
+	}
+}

@@ -137,11 +137,18 @@ func main() {
 
 		if enableWorkers {
 			mode := strings.ToLower(strings.TrimSpace(*llmModeFlag))
+			mediaAPIKey := strings.TrimSpace(os.Getenv("MEDIA_API_TOKEN"))
+			if mediaAPIKey == "" {
+				mediaAPIKey = strings.TrimSpace(os.Getenv("MEDIA_API_KEY"))
+			}
 			workerClient := llmclient.NewClient(llmclient.Config{
-				BaseURL:    llmBaseURL,
-				APIKey:     llmWorkerAPIKey,
-				Model:      os.Getenv("LLM_MODEL"),
-				HTTPClient: &http.Client{Timeout: llmWorkerTimeout},
+				BaseURL:        llmBaseURL,
+				APIKey:         llmWorkerAPIKey,
+				Model:          os.Getenv("LLM_MODEL"),
+				HTTPClient:     &http.Client{Timeout: llmWorkerTimeout},
+				MediaBaseURL:   strings.TrimSpace(os.Getenv("MEDIA_BASE_URL")),
+				MediaAPIKey:    mediaAPIKey,
+				MediaPublicURL: strings.TrimSpace(os.Getenv("MEDIA_PUBLIC_URL")),
 			})
 
 			startSync := func() {

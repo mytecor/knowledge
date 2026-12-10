@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,10 +25,13 @@ const DefaultGLiNERModel = "fastino/gliner2.5-multi-v1"
 
 // Config configures the OpenAI-compatible LLM API client.
 type Config struct {
-	BaseURL     string
-	APIKey      string
-	Model       string
-	HTTPClient  *http.Client
+	BaseURL        string
+	APIKey         string
+	Model          string
+	HTTPClient     *http.Client
+	MediaBaseURL   string
+	MediaAPIKey    string
+	MediaPublicURL string
 }
 
 // GLiNERRequest matches the Chat Completions contract for GLiNER2.5.
@@ -82,10 +86,13 @@ func (e *APIError) IsRetryable() bool {
 
 // Client calls an OpenAI-compatible LLM API over HTTP.
 type Client struct {
-	baseURL      string
-	apiKey       string
-	defaultModel string
-	httpClient   *http.Client
+	baseURL        string
+	apiKey         string
+	defaultModel   string
+	httpClient     *http.Client
+	mediaBaseURL   string
+	mediaAPIKey    string
+	mediaPublicURL string
 }
 
 // NewClient creates a new OpenAI-compatible LLM API client.
@@ -96,10 +103,13 @@ func NewClient(cfg Config) *Client {
 		httpClient = &http.Client{Timeout: 35 * time.Second}
 	}
 	return &Client{
-		baseURL:      strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
-		apiKey:       strings.TrimSpace(cfg.APIKey),
-		defaultModel: model,
-		httpClient:   httpClient,
+		baseURL:        strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/"),
+		apiKey:         strings.TrimSpace(cfg.APIKey),
+		defaultModel:   model,
+		httpClient:     httpClient,
+		mediaBaseURL:   strings.TrimRight(strings.TrimSpace(cfg.MediaBaseURL), "/"),
+		mediaAPIKey:    strings.TrimSpace(cfg.MediaAPIKey),
+		mediaPublicURL: strings.TrimRight(strings.TrimSpace(cfg.MediaPublicURL), "/"),
 	}
 }
 
@@ -166,6 +176,99 @@ func (c *Client) ChatCompletions(ctx context.Context, reqBody map[string]any) (s
 	return parsed.Choices[0].Message.Content, nil
 }
 
+// ParseMediaSHA256Ref extracts the 64-char lowercase hex SHA-256 hash from
+// a canonical media://sha256/<hex> reference.
+func ParseMediaSHA256Ref(mediaRef string) (string, bool) {
+	const prefix = "media://sha256/"
+	trimmed := strings.TrimSpace(mediaRef)
+	if !strings.HasPrefix(trimmed, prefix) {
+		return "", false
+	}
+	sha := strings.TrimPrefix(trimmed, prefix)
+	if len(sha) != 64 || strings.ToLower(sha) != sha {
+		return "", false
+	}
+	if _, err := hex.DecodeString(sha); err != nil {
+		return "", false
+	}
+	return sha, true
+}
+
+// ResolveMediaURL resolves a canonical media://sha256/<hex> reference into an
+// external http(s) URL (via MEDIA_PUBLIC_URL or POST {MEDIA_BASE_URL}/v1/media/{sha256}/presign).
+func (c *Client) ResolveMediaURL(ctx context.Context, mediaRef string) (string, error) {
+	sha, ok := ParseMediaSHA256Ref(mediaRef)
+	if !ok {
+		return "", fmt.Errorf("invalid media_ref %q (expected media://sha256/<64-hex>)", mediaRef)
+	}
+	if c.mediaPublicURL != "" {
+		return c.mediaPublicURL + "/v1/media/" + sha, nil
+	}
+	if c.mediaBaseURL == "" {
+		return "", fmt.Errorf("media:// reference %q requires MEDIA_BASE_URL or MEDIA_PUBLIC_URL", mediaRef)
+	}
+
+	endpoint := c.mediaBaseURL + "/v1/media/" + sha + "/presign"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, nil)
+	if err != nil {
+		return "", fmt.Errorf("create media presign request: %w", err)
+	}
+	if c.mediaAPIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.mediaAPIKey)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("presign media %s: %w", sha, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode >= 400 {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return "", &APIError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("media presign failed (%s): %s", http.StatusText(resp.StatusCode), strings.TrimSpace(string(msg))),
+		}
+	}
+
+	var parsed struct {
+		URL string `json:"url"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&parsed); err != nil {
+		return "", fmt.Errorf("decode media presign response: %w", err)
+	}
+	resolved := strings.TrimSpace(parsed.URL)
+	u, err := url.Parse(resolved)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("media presign returned invalid url %q", resolved)
+	}
+	return resolved, nil
+}
+
+// FetchMediaAsDataURI fetches a canonical media://sha256/<hex> object from the
+// configured media service and encodes it as a base64 data URI.
+func (c *Client) FetchMediaAsDataURI(ctx context.Context, mediaRef string, fallbackMIME string) (string, error) {
+	sha, ok := ParseMediaSHA256Ref(mediaRef)
+	if !ok {
+		return "", fmt.Errorf("invalid media_ref %q (expected media://sha256/<64-hex>)", mediaRef)
+	}
+	base := c.mediaBaseURL
+	if base == "" {
+		base = c.mediaPublicURL
+	}
+	if base == "" {
+		return "", fmt.Errorf("media:// reference %q requires MEDIA_BASE_URL or MEDIA_PUBLIC_URL", mediaRef)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/media/"+sha, nil)
+	if err != nil {
+		return "", fmt.Errorf("create media fetch request: %w", err)
+	}
+	if c.mediaAPIKey != "" && base == c.mediaBaseURL {
+		req.Header.Set("Authorization", "Bearer "+c.mediaAPIKey)
+	}
+	return c.fetchImageRequestAsDataURI(ctx, req, fallbackMIME)
+}
+
 // FetchImageAsDataURI downloads an image from an http(s) URL and encodes it as
 // a base64 data URI. Local file paths and non-HTTP(S) schemes are rejected.
 func (c *Client) FetchImageAsDataURI(ctx context.Context, rawURL string, fallbackMIME string) (string, error) {
@@ -182,6 +285,10 @@ func (c *Client) FetchImageAsDataURI(ctx context.Context, rawURL string, fallbac
 	if err != nil {
 		return "", fmt.Errorf("create image fetch request: %w", err)
 	}
+	return c.fetchImageRequestAsDataURI(ctx, req, fallbackMIME)
+}
+
+func (c *Client) fetchImageRequestAsDataURI(ctx context.Context, req *http.Request, fallbackMIME string) (string, error) {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("fetch image: %w", err)
