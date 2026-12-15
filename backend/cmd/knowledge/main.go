@@ -53,16 +53,17 @@ func main() {
 	defaultAutoMigrate := envBool("AUTO_MIGRATE", false)
 
 	llmModeFlag := flag.String("llm-mode", defaultMode, "extraction worker mode: sync | batch | hybrid | disabled")
-	roleFlag := flag.String("role", defaultRole, "process role: all | api | worker")
+	roleFlag := flag.String("role", defaultRole, "process role: all | api | search | worker")
 	autoMigrateFlag := flag.Bool("auto-migrate", defaultAutoMigrate, "apply embedded SQL migrations on startup")
 	flag.Parse()
 
 	role := strings.ToLower(strings.TrimSpace(*roleFlag))
-	if role != "all" && role != "api" && role != "worker" {
-		logger.Error("invalid role (expected all, api, or worker)", "role", role)
+	if role != "all" && role != "api" && role != "search" && role != "worker" {
+		logger.Error("invalid role (expected all, api, search, or worker)", "role", role)
 		os.Exit(1)
 	}
-	enableAPI := role == "all" || role == "api"
+	enableAPI := role == "all" || role == "api" || role == "search"
+	searchOnly := role == "search"
 	enableWorkers := role == "all" || role == "worker"
 
 	dbURL := databaseURLFromEnv()
@@ -120,8 +121,9 @@ func main() {
 	var workerWG sync.WaitGroup
 
 	var queryParser knowledge.QueryParser
+	glinerEnabled := envBool("SEARCH_GLINER_ENABLED", true)
 	if llmBaseURL != "" {
-		if enableAPI {
+		if enableAPI && glinerEnabled {
 			queryParserModel := strings.TrimSpace(os.Getenv("SEARCH_GLINER_MODEL"))
 			if queryParserModel == "" {
 				queryParserModel = llmclient.DefaultGLiNERModel
@@ -286,6 +288,9 @@ func main() {
 		}
 	}
 
+	if vectorSpace := strings.TrimSpace(os.Getenv("EMBEDDING_VECTOR_SPACE")); vectorSpace != "" {
+		svc.SetVectorSpace(vectorSpace)
+	}
 	if enableAPI && (queryParser != nil || queryEmbedder != nil) {
 		if gp, ok := queryParser.(*knowledge.GLiNERQueryParser); ok && queryEmbedder != nil {
 			embModel := strings.TrimSpace(os.Getenv("EMBEDDING_MODEL"))
@@ -309,6 +314,7 @@ func main() {
 			APIKeys:    apiKeys,
 			Metrics:    promMetrics,
 			WorkerOnly: !enableAPI,
+			SearchOnly: searchOnly,
 		})
 		srv = &http.Server{
 			Addr:              httpAddr,

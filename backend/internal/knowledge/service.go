@@ -31,8 +31,10 @@ type Service struct {
 	queries        *db.Queries
 	embeddingModel string
 	embeddingDims  int32
+	vectorSpace    string
 	queryParser    QueryParser
 	queryEmbedder  FactEmbedder
+	opClassifier   *SemanticOperatorClassifier
 
 	nlFlightMu sync.Mutex
 	nlFlights  map[string]*nlQueryFlight
@@ -63,11 +65,27 @@ func (s *Service) SetEmbeddingConfig(model string, dims int32) {
 	s.embeddingDims = dims
 }
 
+// SetVectorSpace sets an optional vector-space compatibility identifier validated
+// against ClientHints.VectorSpace when provided by clients.
+func (s *Service) SetVectorSpace(space string) {
+	s.vectorSpace = strings.TrimSpace(space)
+}
+
 // SetSearchPipeline wires the natural-language query parser (GLiNER2.5) and
 // query leaf batch embedder (EmbeddingGemma) used by Search when SearchQuery.Query is set.
 func (s *Service) SetSearchPipeline(parser QueryParser, embedder FactEmbedder) {
 	s.queryParser = parser
 	s.queryEmbedder = embedder
+	s.opClassifier = nil
+	if gp, ok := parser.(*GLiNERQueryParser); ok && gp != nil && gp.opClassifier != nil {
+		s.opClassifier = gp.opClassifier
+	} else if embedder != nil && s.embeddingModel != "" {
+		dims := int(s.embeddingDims)
+		if dims <= 0 {
+			dims = llmclient.DefaultEmbeddingDims
+		}
+		s.opClassifier = NewSemanticOperatorClassifier(embedder, s.embeddingModel, dims)
+	}
 }
 
 // ParseQuery parses a natural-language query into a recursive boolean QueryAST

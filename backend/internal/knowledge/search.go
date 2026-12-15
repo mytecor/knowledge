@@ -103,21 +103,22 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 	var (
 		parsedAST *QueryAST
 		nlCond    *Condition
+		planTrace *PlanTrace
 	)
 
-	if rawQuery := strings.TrimSpace(q.Query); rawQuery != "" {
-		if s.queryParser == nil {
-			return nil, fmt.Errorf("natural-language query parser is not configured")
-		}
-		if s.queryEmbedder == nil || s.embeddingModel == "" {
-			return nil, fmt.Errorf("query embedding pipeline is not configured")
+	planStarted := time.Now()
+	rawQuery := strings.TrimSpace(q.Query)
+	if rawQuery != "" || q.ClientHints != nil {
+		if rawQuery == "" && (q.ClientHints == nil || q.ClientHints.AST == nil) {
+			return nil, fmt.Errorf("%w: query or client_hints.ast is required when client_hints is set", ErrInvalidInput)
 		}
 
-		ast, vectors, err := s.resolveNLQuery(ctx, rawQuery, true)
+		ast, vectors, trace, err := s.resolveHybridNLQuery(ctx, rawQuery, q.ClientHints)
 		if err != nil {
 			return nil, err
 		}
 		parsedAST = ast
+		planTrace = trace
 
 		minSim := q.MinSimilarity
 		if minSim <= 0 {
@@ -131,9 +132,13 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 		if topK <= 0 {
 			topK = defaultNLTopK
 		}
+		embModel := s.embeddingModel
+		if embModel == "" {
+			embModel = "embedding"
+		}
 
 		nlCond, err = ast.ToConditionWithOptions(vectors, ConditionBuildOptions{
-			Model:              s.embeddingModel,
+			Model:              embModel,
 			MinSimilarity:      minSim,
 			NegativeSimilarity: negSim,
 			TopK:               topK,
@@ -143,11 +148,24 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 		if err != nil {
 			return nil, err
 		}
+		planTrace.PlanMs = float64(time.Since(planStarted).Microseconds()) / 1000.0
+	} else if q.Condition != nil {
+		embSrc := "skipped"
+		if containsVectorCondition(q.Condition) {
+			embSrc = "client"
+		}
+		planTrace = &PlanTrace{
+			GLiNER:     "skipped",
+			Embeddings: embSrc,
+			PlanMs:     float64(time.Since(planStarted).Microseconds()) / 1000.0,
+		}
 	}
 
 	if nlCond == nil && q.Condition == nil {
 		return s.listAllActiveDocuments(ctx, q, scope)
 	}
+
+	indexStarted := time.Now()
 
 	var resultSet evalSet
 	if nlCond != nil && q.Condition != nil && !q.IncludeUnknown {
@@ -318,6 +336,10 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 		return hits[i].DocumentID < hits[j].DocumentID
 	})
 
+	if planTrace != nil {
+		planTrace.IndexMs = float64(time.Since(indexStarted).Microseconds()) / 1000.0
+	}
+
 	total := len(hits)
 	if q.Offset >= total {
 		return &SearchResult{
@@ -325,6 +347,7 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 			FullCount:    fullCount,
 			PartialCount: partialCount,
 			ParsedQuery:  parsedAST,
+			PlanTrace:    planTrace,
 			Hits:         []SearchHit{},
 		}, nil
 	}
@@ -335,6 +358,9 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 		if err := s.enrichHitEvidences(ctx, pageHits, q.AsOf != nil); err != nil {
 			return nil, err
 		}
+		if planTrace != nil {
+			planTrace.IndexMs = float64(time.Since(indexStarted).Microseconds()) / 1000.0
+		}
 	}
 
 	return &SearchResult{
@@ -342,6 +368,7 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 		FullCount:    fullCount,
 		PartialCount: partialCount,
 		ParsedQuery:  parsedAST,
+		PlanTrace:    planTrace,
 		Hits:         pageHits,
 	}, nil
 }

@@ -494,12 +494,38 @@ const (
 	NotModeExclude = "exclude"
 )
 
+// ClientHints carries optional client-computed intermediate stages for hybrid search.
+// Untrusted hints are strictly request-scoped and never persisted into shared caches.
+type ClientHints struct {
+	Spans       *ClientSpans         `json:"spans,omitempty"`
+	AST         *QueryAST            `json:"ast,omitempty"`
+	VectorSpace string               `json:"vector_space,omitempty"`
+	Vectors     map[string][]float32 `json:"vectors,omitempty"`
+}
+
+// ClientSpans carries client-extracted polarity spans (stage 1 output, skipping server GLiNER).
+type ClientSpans struct {
+	Model     string      `json:"model,omitempty"`
+	Threshold float64     `json:"threshold,omitempty"`
+	Items     []QuerySpan `json:"items"`
+}
+
+// PlanTrace reports which query planning stages ran on the client, cache, or server.
+type PlanTrace struct {
+	GLiNER     string  `json:"gliner"`     // client | server | cache | skipped | disabled
+	Embeddings string  `json:"embeddings"` // client | server | cache | mixed | skipped | disabled
+	PlanMs     float64 `json:"plan_ms"`
+	IndexMs    float64 `json:"index_ms"`
+}
+
 // SearchQuery supports natural-language queries (parsed via GLiNER2.5 + batch embeddings),
-// nested boolean conditions (3-valued logic), typed filters,
-// vector similarity, content hash lookup, document/source scoping, and temporal as_of queries.
+// optional client-computed hybrid hints, nested boolean conditions (3-valued logic),
+// typed filters, vector similarity, content hash lookup, document/source scoping,
+// and temporal as_of queries.
 type SearchQuery struct {
-	Query              string     `json:"query,omitempty"`
-	Condition          *Condition `json:"condition,omitempty"`
+	Query              string       `json:"query,omitempty"`
+	ClientHints        *ClientHints `json:"client_hints,omitempty"`
+	Condition          *Condition   `json:"condition,omitempty"`
 	Source             string     `json:"source,omitempty"`
 	Sources            []string   `json:"sources,omitempty"`
 	DocumentIDs        []string   `json:"document_ids,omitempty"`
@@ -579,5 +605,6 @@ type SearchResult struct {
 	FullCount    int         `json:"full_count"`
 	PartialCount int         `json:"partial_count"`
 	ParsedQuery  *QueryAST   `json:"parsed_query,omitempty"`
+	PlanTrace    *PlanTrace  `json:"plan_trace,omitempty"`
 	Hits         []SearchHit `json:"hits"`
 }

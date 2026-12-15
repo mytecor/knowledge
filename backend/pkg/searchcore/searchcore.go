@@ -1,0 +1,171 @@
+// Package searchcore exposes the embeddable and remote-capable search engine
+// of knowledge with zero domain coupling. Downstream Go services can either
+// embed Engine in-process against a PostgreSQL/pgvector pool or point
+// HTTPClient at a standalone `knowledge -role=search` process via the same
+// Backend interface.
+package searchcore
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"knowledge/backend/internal/httpapi"
+	"knowledge/backend/internal/knowledge"
+	"knowledge/backend/internal/llmclient"
+)
+
+// Public type aliases re-exported from internal/knowledge so downstream modules
+// depend only on pkg/searchcore without importing internal packages.
+type (
+	SearchQuery     = knowledge.SearchQuery
+	SearchResult    = knowledge.SearchResult
+	SearchHit       = knowledge.SearchHit
+	MatchedEvidence = knowledge.MatchedEvidence
+	Condition       = knowledge.Condition
+	VectorPredicate = knowledge.VectorPredicate
+	QueryAST        = knowledge.QueryAST
+	QuerySpan       = knowledge.QuerySpan
+	ClientHints     = knowledge.ClientHints
+	ClientSpans     = knowledge.ClientSpans
+	PlanTrace       = knowledge.PlanTrace
+	MatchState      = knowledge.MatchState
+	Polarity        = knowledge.Polarity
+	GLiNERExtractor = knowledge.GLiNERExtractor
+	FactEmbedder    = knowledge.FactEmbedder
+)
+
+const (
+	NotModeKleene  = knowledge.NotModeKleene
+	NotModeExclude = knowledge.NotModeExclude
+
+	QueryOpFact = knowledge.QueryOpFact
+	QueryOpAnd  = knowledge.QueryOpAnd
+	QueryOpOr   = knowledge.QueryOpOr
+	QueryOpNot  = knowledge.QueryOpNot
+
+	MatchMatched    = knowledge.MatchMatched
+	MatchNotMatched = knowledge.MatchNotMatched
+	MatchUnknown    = knowledge.MatchUnknown
+)
+
+// Backend is the unified interface implemented by both Embedded (in-process)
+// and HTTPClient (remote search node) backends.
+type Backend interface {
+	Search(ctx context.Context, q SearchQuery) (*SearchResult, error)
+	Ping(ctx context.Context) error
+}
+
+// ValidateClientHints validates untrusted client-supplied spans, ASTs, and vectors.
+func ValidateClientHints(hints *ClientHints, query string, expectedDims int, expectedSpace string) error {
+	return knowledge.ValidateClientHints(hints, query, expectedDims, expectedSpace)
+}
+
+// Options configures an embedded searchcore Engine.
+type Options struct {
+	EmbeddingModel   string
+	EmbeddingDims    int32
+	VectorSpace      string
+	GLiNERBaseURL    string
+	GLiNERAPIKey     string
+	GLiNERModel      string
+	GLiNERThreshold  float64
+	EmbedderBaseURL  string
+	EmbedderAPIKey   string
+	InteractiveDelay time.Duration
+	// Optional custom provider overrides (primarily for testing or custom transports).
+	GLiNER   GLiNERExtractor
+	Embedder FactEmbedder
+}
+
+// Engine is an in-process Backend backed by PostgreSQL/pgvector.
+type Engine struct {
+	svc *knowledge.Service
+}
+
+// NewEngine constructs an embedded search engine over an existing pgxpool.Pool.
+// Both GLiNER and Embedder are optional; when omitted, the engine still serves
+// structured vector Conditions, cached queries, and client-supplied hints.
+func NewEngine(pool *pgxpool.Pool, opts Options) *Engine {
+	svc := knowledge.NewService(pool)
+
+	model := strings.TrimSpace(opts.EmbeddingModel)
+	dims := opts.EmbeddingDims
+	if dims <= 0 {
+		dims = llmclient.DefaultEmbeddingDims
+	}
+	if model != "" {
+		svc.SetEmbeddingConfig(model, dims)
+	}
+	if space := strings.TrimSpace(opts.VectorSpace); space != "" {
+		svc.SetVectorSpace(space)
+	}
+
+	timeout := opts.InteractiveDelay
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+
+	var parser knowledge.QueryParser
+	gliner := opts.GLiNER
+	if gliner == nil && strings.TrimSpace(opts.GLiNERBaseURL) != "" {
+		gModel := strings.TrimSpace(opts.GLiNERModel)
+		if gModel == "" {
+			gModel = llmclient.DefaultGLiNERModel
+		}
+		gliner = llmclient.NewClient(llmclient.Config{
+			BaseURL:    strings.TrimSpace(opts.GLiNERBaseURL),
+			APIKey:     opts.GLiNERAPIKey,
+			Model:      gModel,
+			HTTPClient: &http.Client{Timeout: timeout},
+		})
+	}
+	if gliner != nil {
+		threshold := opts.GLiNERThreshold
+		if threshold <= 0 {
+			threshold = 0.25
+		}
+		parser = knowledge.NewGLiNERQueryParser(gliner, threshold)
+	}
+
+	embedder := opts.Embedder
+	if embedder == nil && strings.TrimSpace(opts.EmbedderBaseURL) != "" && model != "" {
+		embedder = llmclient.NewClient(llmclient.Config{
+			BaseURL:    strings.TrimSpace(opts.EmbedderBaseURL),
+			APIKey:     opts.EmbedderAPIKey,
+			Model:      model,
+			HTTPClient: &http.Client{Timeout: timeout},
+		})
+	}
+
+	if gp, ok := parser.(*knowledge.GLiNERQueryParser); ok && embedder != nil && model != "" {
+		gp.SetOperatorClassifier(knowledge.NewSemanticOperatorClassifier(embedder, model, int(dims)))
+	}
+	if parser != nil || embedder != nil {
+		svc.SetSearchPipeline(parser, embedder)
+	}
+
+	return &Engine{svc: svc}
+}
+
+// Search executes a structured, natural-language, or hybrid client-assisted query.
+func (e *Engine) Search(ctx context.Context, q SearchQuery) (*SearchResult, error) {
+	return e.svc.Search(ctx, q)
+}
+
+// Ping verifies database connectivity.
+func (e *Engine) Ping(ctx context.Context) error {
+	return e.svc.Ping(ctx)
+}
+
+// HTTPHandler returns a read-only HTTP handler exposing /v1/search, /v1/search/parse,
+// and /healthz (optionally protected by Bearer APIKeys).
+func (e *Engine) HTTPHandler(apiKeys ...string) http.Handler {
+	return httpapi.NewServerWithOptions(e.svc, httpapi.ServerOptions{
+		APIKeys:    apiKeys,
+		SearchOnly: true,
+	})
+}

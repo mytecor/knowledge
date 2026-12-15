@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -25,6 +26,9 @@ type ServerOptions struct {
 	Metrics *metrics.Metrics
 	// WorkerOnly exposes only GET /healthz and GET /metrics (for worker-only containers).
 	WorkerOnly bool
+	// SearchOnly exposes only read-only search routes (/v1/search, /v1/search/parse),
+	// plus /healthz and /metrics (for dedicated search nodes).
+	SearchOnly bool
 }
 
 // Server exposes the knowledge HTTP/JSON API.
@@ -54,7 +58,7 @@ func NewServerWithOptions(svc *knowledge.Service, opts ServerOptions) *Server {
 		apiKeys: keys,
 		metrics: opts.Metrics,
 	}
-	s.routes(opts.WorkerOnly)
+	s.routes(opts.WorkerOnly, opts.SearchOnly)
 	return s
 }
 
@@ -155,12 +159,19 @@ func (s *Server) authorized(r *http.Request) bool {
 	return false
 }
 
-func (s *Server) routes(workerOnly bool) {
+func (s *Server) routes(workerOnly, searchOnly bool) {
 	s.mux.HandleFunc("GET /healthz", s.handleHealth)
 	if s.metrics != nil {
 		s.mux.Handle("GET /metrics", s.metrics.Handler())
 	}
 	if workerOnly {
+		return
+	}
+
+	// Search (natural-language GLiNER + batch embeddings, hybrid client_hints, exact, vector, temporal, 3VL)
+	s.mux.HandleFunc("POST /v1/search", s.handleSearch)
+	s.mux.HandleFunc("POST /v1/search/parse", s.handleParseQuery)
+	if searchOnly {
 		return
 	}
 
@@ -184,10 +195,6 @@ func (s *Server) routes(workerOnly bool) {
 
 	// Embeddings
 	s.mux.HandleFunc("POST /v1/embeddings", s.handleUpsertEmbedding)
-
-	// Search (natural-language GLiNER + batch embeddings, exact, vector, temporal, 3VL)
-	s.mux.HandleFunc("POST /v1/search", s.handleSearch)
-	s.mux.HandleFunc("POST /v1/search/parse", s.handleParseQuery)
 
 	// Stateless HTTP cursor Event Stream for downstream datasets
 	s.mux.HandleFunc("GET /v1/events", s.handleListEvents)
@@ -431,6 +438,7 @@ func (s *Server) handleUpsertEmbedding(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	var q knowledge.SearchQuery
 	if err := decodeJSON(r, &q); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -440,6 +448,13 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeServiceError(w, err)
 		return
+	}
+	totalMs := float64(time.Since(started).Microseconds()) / 1000.0
+	if res.PlanTrace != nil {
+		w.Header().Set("Server-Timing", fmt.Sprintf("plan;dur=%.2f, index;dur=%.2f, total;dur=%.2f",
+			res.PlanTrace.PlanMs, res.PlanTrace.IndexMs, totalMs))
+	} else {
+		w.Header().Set("Server-Timing", fmt.Sprintf("total;dur=%.2f", totalMs))
 	}
 	writeJSON(w, http.StatusOK, res)
 }
