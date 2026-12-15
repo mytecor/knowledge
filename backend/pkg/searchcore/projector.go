@@ -26,7 +26,22 @@ type CursorStore interface {
 	SetCursor(ctx context.Context, seq int64) error
 }
 
-// PostgresCursorStore stores a Projector cursor in a lightweight table in the replica DB.
+// BootstrapCheckpoint tracks resumable progress through initial GET /v1/documents pagination.
+type BootstrapCheckpoint struct {
+	AfterID   string
+	Watermark int64
+}
+
+// BootstrapCheckpointStore is an optional extension to CursorStore that allows
+// initial bootstrap to resume from the last committed page after transient errors.
+type BootstrapCheckpointStore interface {
+	GetBootstrapCheckpoint(ctx context.Context) (BootstrapCheckpoint, error)
+	SetBootstrapCheckpoint(ctx context.Context, cp BootstrapCheckpoint) error
+	ClearBootstrapCheckpoint(ctx context.Context) error
+}
+
+// PostgresCursorStore stores a Projector cursor and resumable bootstrap checkpoint
+// in a lightweight table in the replica DB.
 type PostgresCursorStore struct {
 	pool         *pgxpool.Pool
 	consumerName string
@@ -45,8 +60,14 @@ func (s *PostgresCursorStore) ensureTable(ctx context.Context) error {
 		CREATE TABLE IF NOT EXISTS searchcore_sync_state (
 			consumer_name TEXT PRIMARY KEY,
 			last_event_seq BIGINT NOT NULL DEFAULT 0,
+			bootstrap_after_id TEXT NOT NULL DEFAULT '',
+			bootstrap_watermark BIGINT NOT NULL DEFAULT 0,
 			updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-		)
+		);
+		ALTER TABLE searchcore_sync_state
+			ADD COLUMN IF NOT EXISTS bootstrap_after_id TEXT NOT NULL DEFAULT '';
+		ALTER TABLE searchcore_sync_state
+			ADD COLUMN IF NOT EXISTS bootstrap_watermark BIGINT NOT NULL DEFAULT 0;
 	`)
 	return err
 }
@@ -76,6 +97,52 @@ func (s *PostgresCursorStore) SetCursor(ctx context.Context, seq int64) error {
 		SET last_event_seq = GREATEST(searchcore_sync_state.last_event_seq, EXCLUDED.last_event_seq),
 		    updated_at = now()
 	`, s.consumerName, seq)
+	return err
+}
+
+func (s *PostgresCursorStore) GetBootstrapCheckpoint(ctx context.Context) (BootstrapCheckpoint, error) {
+	if err := s.ensureTable(ctx); err != nil {
+		return BootstrapCheckpoint{}, err
+	}
+	var cp BootstrapCheckpoint
+	err := s.pool.QueryRow(ctx, `
+		SELECT bootstrap_after_id, bootstrap_watermark
+		FROM searchcore_sync_state
+		WHERE consumer_name = $1
+	`, s.consumerName).Scan(&cp.AfterID, &cp.Watermark)
+	if err == pgx.ErrNoRows {
+		return BootstrapCheckpoint{}, nil
+	}
+	return cp, err
+}
+
+func (s *PostgresCursorStore) SetBootstrapCheckpoint(ctx context.Context, cp BootstrapCheckpoint) error {
+	if err := s.ensureTable(ctx); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO searchcore_sync_state (consumer_name, last_event_seq, bootstrap_after_id, bootstrap_watermark, updated_at)
+		VALUES ($1, 0, $2, $3, now())
+		ON CONFLICT (consumer_name) DO UPDATE
+		SET bootstrap_after_id = EXCLUDED.bootstrap_after_id,
+		    bootstrap_watermark = CASE
+		        WHEN searchcore_sync_state.bootstrap_watermark > 0 THEN searchcore_sync_state.bootstrap_watermark
+		        ELSE EXCLUDED.bootstrap_watermark
+		    END,
+		    updated_at = now()
+	`, s.consumerName, cp.AfterID, cp.Watermark)
+	return err
+}
+
+func (s *PostgresCursorStore) ClearBootstrapCheckpoint(ctx context.Context) error {
+	if err := s.ensureTable(ctx); err != nil {
+		return err
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE searchcore_sync_state
+		SET bootstrap_after_id = '', bootstrap_watermark = 0, updated_at = now()
+		WHERE consumer_name = $1
+	`, s.consumerName)
 	return err
 }
 
@@ -116,10 +183,10 @@ type Projector struct {
 func NewProjector(pool *pgxpool.Pool, cfg ProjectorConfig) *Projector {
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 45 * time.Second}
+		client = &http.Client{Timeout: 120 * time.Second}
 	}
 	if cfg.BatchSize <= 0 || cfg.BatchSize > 200 {
-		cfg.BatchSize = 100
+		cfg.BatchSize = 50
 	}
 	cursor := cfg.CursorStore
 	if cursor == nil {
@@ -232,6 +299,17 @@ func (p *Projector) bootstrap(ctx context.Context, stats *SyncStats) error {
 	stats.Bootstrapped = true
 	var watermark int64
 	afterID := ""
+
+	cpStore, hasCheckpoints := p.cursor.(BootstrapCheckpointStore)
+	if hasCheckpoints {
+		cp, err := cpStore.GetBootstrapCheckpoint(ctx)
+		if err != nil {
+			return fmt.Errorf("read bootstrap checkpoint: %w", err)
+		}
+		afterID = cp.AfterID
+		watermark = cp.Watermark
+	}
+
 	for {
 		page, err := p.fetchDocumentPage(ctx, afterID, p.cfg.BatchSize)
 		if err != nil {
@@ -256,12 +334,25 @@ func (p *Projector) bootstrap(ctx context.Context, stats *SyncStats) error {
 			break
 		}
 		afterID = page.NextCursor
+		if hasCheckpoints {
+			if err := cpStore.SetBootstrapCheckpoint(ctx, BootstrapCheckpoint{
+				AfterID:   afterID,
+				Watermark: watermark,
+			}); err != nil {
+				return fmt.Errorf("persist bootstrap checkpoint: %w", err)
+			}
+		}
 	}
 	if watermark > 0 {
 		if err := p.cursor.SetCursor(ctx, watermark); err != nil {
 			return fmt.Errorf("persist bootstrap cursor: %w", err)
 		}
 		stats.CursorAfter = watermark
+	}
+	if hasCheckpoints {
+		if err := cpStore.ClearBootstrapCheckpoint(ctx); err != nil {
+			return fmt.Errorf("clear bootstrap checkpoint: %w", err)
+		}
 	}
 	return nil
 }
@@ -302,8 +393,9 @@ func (p *Projector) syncDocumentIDs(ctx context.Context, docIDs []string) (int, 
 	return synced, nil
 }
 
-// ApplyBatch persists a BatchGetDocumentsResult into the local replica PostgreSQL
-// database so searchcore.Engine can query it directly with full HNSW and 3VL parity.
+// applyBatch persists a BatchGetDocumentsResult into the local replica PostgreSQL
+// database using pipelined pgx.Batch calls and ON CONFLICT DO NOTHING for immutable
+// fact_embedding_cache entries so HNSW is never re-updated for existing vectors.
 func (p *Projector) applyBatch(ctx context.Context, batch *BatchGetDocumentsResult) error {
 	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -311,10 +403,22 @@ func (p *Projector) applyBatch(ctx context.Context, batch *BatchGetDocumentsResu
 	}
 	defer tx.Rollback(ctx)
 
-	// 1. Upsert deduplicated fact vectors referenced by batch facts into fact_embedding_cache.
-	// Looking up vectors through each FactEmbeddingRef avoids delimiter parsing when model names
-	// (e.g. "embeddinggemma:300m") or text_hash values (e.g. "vec:<sha256>") contain colons.
-	upsertedCache := make(map[string]struct{}, len(batch.EmbeddingVectors))
+	// 1. Insert unseen deduplicated fact vectors into fact_embedding_cache in one batch.
+	// Pre-checking existing text_hash keys skips vector formatting and HNSW work for
+	// already-cached vectors, and ON CONFLICT DO NOTHING keeps concurrent writers safe.
+	type vecEntry struct {
+		model    string
+		dims     int32
+		textHash string
+		vec      []float32
+	}
+	type modelDimsKey struct {
+		model string
+		dims  int32
+	}
+	candidates := make([]vecEntry, 0, len(batch.EmbeddingVectors))
+	hashesByGroup := make(map[modelDimsKey][]string)
+	seenCache := make(map[string]struct{}, len(batch.EmbeddingVectors))
 	for _, snap := range batch.Documents {
 		if snap.DeletedAt != nil {
 			continue
@@ -328,55 +432,125 @@ func (p *Projector) applyBatch(ctx context.Context, batch *BatchGetDocumentsResu
 					continue
 				}
 				key := EmbeddingVectorKey(ref.Model, ref.Dims, ref.TextHash)
-				if _, done := upsertedCache[key]; done {
+				if _, done := seenCache[key]; done {
 					continue
 				}
 				vec, ok := batch.EmbeddingVectors[key]
 				if !ok || len(vec) != int(ref.Dims) {
 					continue
 				}
-				if _, err := tx.Exec(ctx, `
-					INSERT INTO fact_embedding_cache (model, dims, text_hash, embedding)
-					VALUES ($1, $2, $3, $4::text::halfvec)
-					ON CONFLICT (model, dims, text_hash) DO UPDATE
-					SET embedding = EXCLUDED.embedding, created_at = now()
-				`, ref.Model, ref.Dims, ref.TextHash, knowledge.FormatVector(vec)); err != nil {
-					return fmt.Errorf("upsert replica fact_embedding_cache: %w", err)
-				}
-				upsertedCache[key] = struct{}{}
+				seenCache[key] = struct{}{}
+				candidates = append(candidates, vecEntry{
+					model:    ref.Model,
+					dims:     ref.Dims,
+					textHash: ref.TextHash,
+					vec:      vec,
+				})
+				gk := modelDimsKey{model: ref.Model, dims: ref.Dims}
+				hashesByGroup[gk] = append(hashesByGroup[gk], ref.TextHash)
 			}
 		}
 	}
 
-	// 2. Upsert each document's active state, active facts, and embedding links.
+	existingCache := make(map[string]struct{})
+	for gk, hashes := range hashesByGroup {
+		rows, err := tx.Query(ctx, `
+			SELECT text_hash
+			FROM fact_embedding_cache
+			WHERE model = $1 AND dims = $2 AND text_hash = ANY($3::text[])
+		`, gk.model, gk.dims, hashes)
+		if err != nil {
+			return fmt.Errorf("check existing replica fact_embedding_cache: %w", err)
+		}
+		for rows.Next() {
+			var th string
+			if err := rows.Scan(&th); err != nil {
+				rows.Close()
+				return fmt.Errorf("scan existing replica text_hash: %w", err)
+			}
+			existingCache[EmbeddingVectorKey(gk.model, gk.dims, th)] = struct{}{}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("iterate existing replica text_hash: %w", err)
+		}
+		rows.Close()
+	}
+
+	cacheBatch := &pgx.Batch{}
+	for _, c := range candidates {
+		if _, exists := existingCache[EmbeddingVectorKey(c.model, c.dims, c.textHash)]; exists {
+			continue
+		}
+		cacheBatch.Queue(`
+			INSERT INTO fact_embedding_cache (model, dims, text_hash, embedding)
+			VALUES ($1, $2, $3, $4::text::halfvec)
+			ON CONFLICT (model, dims, text_hash) DO NOTHING
+		`, c.model, c.dims, c.textHash, knowledge.FormatVector(c.vec))
+	}
+	if cacheBatch.Len() > 0 {
+		br := tx.SendBatch(ctx, cacheBatch)
+		for i := 0; i < cacheBatch.Len(); i++ {
+			if _, err := br.Exec(); err != nil {
+				_ = br.Close()
+				return fmt.Errorf("upsert replica fact_embedding_cache: %w", err)
+			}
+		}
+		if err := br.Close(); err != nil {
+			return fmt.Errorf("close replica fact_embedding_cache batch: %w", err)
+		}
+	}
+
+	// 2. Upsert all documents in one batch and clear their prior facts in a single DELETE.
+	docBatch := &pgx.Batch{}
+	docIDs := make([]string, 0, len(batch.Documents))
 	for _, snap := range batch.Documents {
-		if _, err := tx.Exec(ctx, `
+		docIDs = append(docIDs, snap.DocumentID)
+		docBatch.Queue(`
 			INSERT INTO documents (id, source, deleted_at, updated_at)
 			VALUES ($1, $2, $3, now())
 			ON CONFLICT (id) DO UPDATE
 			SET source = EXCLUDED.source,
 			    deleted_at = EXCLUDED.deleted_at,
 			    updated_at = now()
-		`, snap.DocumentID, snap.Source, snap.DeletedAt); err != nil {
-			return fmt.Errorf("upsert replica document %s: %w", snap.DocumentID, err)
+		`, snap.DocumentID, snap.Source, snap.DeletedAt)
+	}
+	if docBatch.Len() > 0 {
+		br := tx.SendBatch(ctx, docBatch)
+		for i := 0; i < docBatch.Len(); i++ {
+			if _, err := br.Exec(); err != nil {
+				_ = br.Close()
+				return fmt.Errorf("upsert replica documents: %w", err)
+			}
 		}
-
-		// Replace active facts for this document (cascades embeddings & evidences).
-		if _, err := tx.Exec(ctx, `DELETE FROM document_facts WHERE document_id = $1`, snap.DocumentID); err != nil {
-			return fmt.Errorf("clear replica facts for %s: %w", snap.DocumentID, err)
+		if err := br.Close(); err != nil {
+			return fmt.Errorf("close replica documents batch: %w", err)
 		}
+	}
 
+	if len(docIDs) > 0 {
+		if _, err := tx.Exec(ctx, `DELETE FROM document_facts WHERE document_id = ANY($1::text[])`, docIDs); err != nil {
+			return fmt.Errorf("clear replica facts for batch: %w", err)
+		}
+	}
+
+	// 3. Insert all active facts in one pipelined batch, collecting generated local IDs.
+	type queuedFact struct {
+		docID string
+		refs  []FactEmbeddingRef
+	}
+	factBatch := &pgx.Batch{}
+	var queuedFacts []queuedFact
+	for _, snap := range batch.Documents {
 		if snap.DeletedAt != nil {
 			continue
 		}
-
 		for _, f := range snap.Facts {
 			if f.ValidTo != nil {
 				continue
 			}
 			fp := replicaFactFingerprint(f)
-			var localFactID int64
-			if err := tx.QueryRow(ctx, `
+			factBatch.Queue(`
 				INSERT INTO document_facts (
 					document_id, fact_key, fact_type, polarity, value_fingerprint,
 					value_text, value_num, value_bool, value_unit, value_json,
@@ -399,23 +573,48 @@ func (p *Projector) applyBatch(ctx context.Context, batch *BatchGetDocumentsResu
 				nullableJSONBytes(f.ValueJSON),
 				f.Confidence,
 				f.ValidFrom,
-			).Scan(&localFactID); err != nil {
-				return fmt.Errorf("insert replica fact %s/%s: %w", snap.DocumentID, f.FactKey, err)
-			}
+			)
+			queuedFacts = append(queuedFacts, queuedFact{docID: snap.DocumentID, refs: f.Embeddings})
+		}
+	}
 
-			for _, ref := range f.Embeddings {
+	embBatch := &pgx.Batch{}
+	if factBatch.Len() > 0 {
+		br := tx.SendBatch(ctx, factBatch)
+		for _, qf := range queuedFacts {
+			var localFactID int64
+			if err := br.QueryRow().Scan(&localFactID); err != nil {
+				_ = br.Close()
+				return fmt.Errorf("insert replica fact for %s: %w", qf.docID, err)
+			}
+			for _, ref := range qf.refs {
 				if ref.Model == "" || ref.Dims <= 0 || ref.TextHash == "" {
 					continue
 				}
-				if _, err := tx.Exec(ctx, `
+				embBatch.Queue(`
 					INSERT INTO embeddings (target_kind, document_id, document_fact_id, model, dims, text_hash, embedding)
 					VALUES ('fact', $1, $2, $3, $4, $5, NULL)
 					ON CONFLICT (document_fact_id, model) WHERE document_fact_id IS NOT NULL DO UPDATE
 					SET dims = EXCLUDED.dims, text_hash = EXCLUDED.text_hash, embedding = NULL
-				`, snap.DocumentID, localFactID, ref.Model, ref.Dims, ref.TextHash); err != nil {
-					return fmt.Errorf("insert replica embedding link %s/%d: %w", snap.DocumentID, localFactID, err)
-				}
+				`, qf.docID, localFactID, ref.Model, ref.Dims, ref.TextHash)
 			}
+		}
+		if err := br.Close(); err != nil {
+			return fmt.Errorf("close replica facts batch: %w", err)
+		}
+	}
+
+	// 4. Insert all fact->embedding links in one pipelined batch.
+	if embBatch.Len() > 0 {
+		br := tx.SendBatch(ctx, embBatch)
+		for i := 0; i < embBatch.Len(); i++ {
+			if _, err := br.Exec(); err != nil {
+				_ = br.Close()
+				return fmt.Errorf("insert replica embedding links: %w", err)
+			}
+		}
+		if err := br.Close(); err != nil {
+			return fmt.Errorf("close replica embedding links batch: %w", err)
 		}
 	}
 
@@ -450,7 +649,7 @@ func (p *Projector) doJSON(ctx context.Context, method, fullURL string, reqBody 
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return fmt.Errorf("upstream %s %s HTTP %d: %s", method, fullURL, resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(dst)
+	return json.NewDecoder(io.LimitReader(resp.Body, 128<<20)).Decode(dst)
 }
 
 func (p *Projector) fetchDocumentPage(ctx context.Context, afterID string, limit int) (*DocumentListResult, error) {

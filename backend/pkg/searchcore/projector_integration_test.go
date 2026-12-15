@@ -224,4 +224,32 @@ func TestProjector_EndToEndTwoDBReplicationPercolatorAndReplicaSearch(t *testing
 	if res2.Total != 1 || res2.Hits[0].DocumentID != "doc-3" {
 		t.Fatalf("expected replica search to return [doc-3] after delete+ingest, got %+v", res2.Hits)
 	}
+
+	// 5. Verify resumable bootstrap checkpoint resumes after a simulated mid-bootstrap failure.
+	cursorStore := searchcore.NewPostgresCursorStore(replicaPool, "resume-check")
+	if err := cursorStore.SetBootstrapCheckpoint(ctx, searchcore.BootstrapCheckpoint{
+		AfterID:   "doc-1",
+		Watermark: stats2.CursorAfter,
+	}); err != nil {
+		t.Fatalf("SetBootstrapCheckpoint: %v", err)
+	}
+	resumedProjector := searchcore.NewProjector(replicaPool, searchcore.ProjectorConfig{
+		UpstreamURL:    upstreamHTTP.URL,
+		ReadOnlyAPIKey: "replica-ro-key",
+		HTTPClient:     upstreamHTTP.Client(),
+		BatchSize:      1,
+		CursorStore:    cursorStore,
+	})
+	resumeStats, err := resumedProjector.SyncOnce(ctx)
+	if err != nil {
+		t.Fatalf("resumed SyncOnce: %v", err)
+	}
+	// Upstream active docs after doc-1 deletion are doc-2 and doc-3; starting after doc-1 syncs both and clears checkpoint.
+	if !resumeStats.Bootstrapped || resumeStats.DocsSynced != 2 || resumeStats.CursorAfter != stats2.CursorAfter {
+		t.Fatalf("unexpected resumed bootstrap stats: %+v", resumeStats)
+	}
+	cpAfter, err := cursorStore.GetBootstrapCheckpoint(ctx)
+	if err != nil || cpAfter.AfterID != "" || cpAfter.Watermark != 0 {
+		t.Fatalf("expected cleared bootstrap checkpoint after completion, got %+v err=%v", cpAfter, err)
+	}
 }
