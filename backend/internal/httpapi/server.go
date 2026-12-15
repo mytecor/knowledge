@@ -549,6 +549,8 @@ func (s *Server) handleListEvents(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, err)
 		return
 	}
+	// Older servers reject unknown JSON fields in batch requests.
+	page.SupportsKnownEmbeddingKeys = true
 	writeJSON(w, http.StatusOK, page)
 }
 

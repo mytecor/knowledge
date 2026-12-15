@@ -198,13 +198,14 @@ SELECT e.document_fact_id,
        e.model,
        e.dims,
        e.text_hash,
-       c.embedding::text AS embedding_text
+       CASE WHEN (e.model || ':' || e.dims::text || ':' || e.text_hash) IN (SELECT unnest(sqlc.arg(known_keys)::text[]))
+            THEN '' ELSE c.embedding::text END AS embedding_text
 FROM embeddings e
 JOIN fact_embedding_cache c
   ON c.model = e.model
  AND c.dims = e.dims
  AND c.text_hash = e.text_hash
 WHERE e.target_kind = 'fact'
-  AND e.document_fact_id = ANY($1::bigint[])
+  AND e.document_fact_id = ANY(sqlc.arg(fact_ids)::bigint[])
   AND e.text_hash IS NOT NULL
 ORDER BY e.document_fact_id ASC, e.model ASC;

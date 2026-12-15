@@ -299,15 +299,17 @@ type SuppressFactResult struct {
 
 // BatchGetDocumentsRequest retrieves multiple document snapshots in one call.
 type BatchGetDocumentsRequest struct {
-	DocumentIDs       []string   `json:"document_ids"`
-	AsOf              *time.Time `json:"as_of,omitempty"`
-	IncludeHistory    bool       `json:"include_history,omitempty"`
-	IncludeContents   *bool      `json:"include_contents,omitempty"`
-	IncludeFacts      *bool      `json:"include_facts,omitempty"`
-	IncludeEvidences  *bool      `json:"include_evidences,omitempty"`
-	IncludeEmbeddings bool       `json:"include_embeddings,omitempty"`
-	IncludeProcessing bool       `json:"include_processing,omitempty"`
-	FactKeys          []string   `json:"fact_keys,omitempty"`
+	// Keep all embedding refs but omit vector payloads already held by the replica.
+	KnownEmbeddingKeys []string   `json:"known_embedding_keys,omitempty"`
+	DocumentIDs        []string   `json:"document_ids"`
+	AsOf               *time.Time `json:"as_of,omitempty"`
+	IncludeHistory     bool       `json:"include_history,omitempty"`
+	IncludeContents    *bool      `json:"include_contents,omitempty"`
+	IncludeFacts       *bool      `json:"include_facts,omitempty"`
+	IncludeEvidences   *bool      `json:"include_evidences,omitempty"`
+	IncludeEmbeddings  bool       `json:"include_embeddings,omitempty"`
+	IncludeProcessing  bool       `json:"include_processing,omitempty"`
+	FactKeys           []string   `json:"fact_keys,omitempty"`
 }
 
 // BatchGetDocumentsResult returns requested document snapshots in input order.
@@ -365,8 +367,9 @@ type EventView struct {
 
 // EventPage is returned by GET /v1/events.
 type EventPage struct {
-	Events     []EventView `json:"events"`
-	NextCursor int64       `json:"next_cursor"`
+	SupportsKnownEmbeddingKeys bool        `json:"supports_known_embedding_keys,omitempty"`
+	Events                     []EventView `json:"events"`
+	NextCursor                 int64       `json:"next_cursor"`
 }
 
 // JobView represents a single record in extraction_jobs for ops monitoring.

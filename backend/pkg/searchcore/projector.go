@@ -12,11 +12,13 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"knowledge/backend/internal/db"
 	"knowledge/backend/internal/knowledge"
 )
 
@@ -45,6 +47,8 @@ type BootstrapCheckpointStore interface {
 type PostgresCursorStore struct {
 	pool         *pgxpool.Pool
 	consumerName string
+	initMu       sync.Mutex
+	initialized  bool
 }
 
 // NewPostgresCursorStore creates a Postgres-backed CursorStore for consumerName.
@@ -56,6 +60,12 @@ func NewPostgresCursorStore(pool *pgxpool.Pool, consumerName string) *PostgresCu
 }
 
 func (s *PostgresCursorStore) ensureTable(ctx context.Context) error {
+	s.initMu.Lock()
+	defer s.initMu.Unlock()
+	if s.initialized {
+		return nil
+	}
+	// A failed initialization must remain retryable after transient DB errors.
 	_, err := s.pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS searchcore_sync_state (
 			consumer_name TEXT PRIMARY KEY,
@@ -69,6 +79,7 @@ func (s *PostgresCursorStore) ensureTable(ctx context.Context) error {
 		ALTER TABLE searchcore_sync_state
 			ADD COLUMN IF NOT EXISTS bootstrap_watermark BIGINT NOT NULL DEFAULT 0;
 	`)
+	s.initialized = err == nil
 	return err
 }
 
@@ -149,13 +160,16 @@ func (s *PostgresCursorStore) ClearBootstrapCheckpoint(ctx context.Context) erro
 // ProjectorConfig configures unidirectional pull replication from an upstream
 // knowledge HTTP API into a local read-only searchcore PostgreSQL/pgvector DB.
 type ProjectorConfig struct {
-	UpstreamURL      string
-	ReadOnlyAPIKey   string
-	HTTPClient       *http.Client
-	Sources          []string
-	BatchSize        int
-	IncludeContents  bool
-	CursorStore      CursorStore
+	UpstreamURL     string
+	ReadOnlyAPIKey  string
+	HTTPClient      *http.Client
+	Sources         []string
+	BatchSize       int
+	IncludeContents bool
+	CursorStore     CursorStore
+	// ShouldNotify can disable subscription processing for a committed batch.
+	// A nil predicate keeps OnDocumentSynced enabled.
+	ShouldNotify     func() bool
 	OnDocumentSynced func(ctx context.Context, snap DocumentSnapshot, vectors map[string][]float32) error
 }
 
@@ -282,7 +296,7 @@ func (p *Projector) SyncOnce(ctx context.Context) (SyncStats, error) {
 	}
 
 	if len(docIDs) > 0 {
-		synced, err := p.syncDocumentIDs(ctx, docIDs)
+		synced, err := p.syncDocumentIDs(ctx, docIDs, page.SupportsKnownEmbeddingKeys)
 		if err != nil {
 			return stats, err
 		}
@@ -325,7 +339,7 @@ func (p *Projector) bootstrap(ctx context.Context, stats *SyncStats) error {
 		for _, d := range page.Documents {
 			ids = append(ids, d.DocumentID)
 		}
-		synced, err := p.syncDocumentIDs(ctx, ids)
+		synced, err := p.syncDocumentIDs(ctx, ids, false)
 		if err != nil {
 			return err
 		}
@@ -357,12 +371,12 @@ func (p *Projector) bootstrap(ctx context.Context, stats *SyncStats) error {
 	return nil
 }
 
-func (p *Projector) syncDocumentIDs(ctx context.Context, docIDs []string) (int, error) {
+func (p *Projector) syncDocumentIDs(ctx context.Context, docIDs []string, sendKnownKeys bool) (int, error) {
 	synced := 0
 	for start := 0; start < len(docIDs); start += p.cfg.BatchSize {
 		end := min(start+p.cfg.BatchSize, len(docIDs))
 		chunk := docIDs[start:end]
-		batch, err := p.fetchDocumentsBatch(ctx, chunk)
+		batch, err := p.fetchDocumentsBatch(ctx, chunk, sendKnownKeys)
 		if err != nil {
 			return synced, err
 		}
@@ -381,12 +395,19 @@ func (p *Projector) syncDocumentIDs(ctx context.Context, docIDs []string) (int, 
 		if err := p.applyBatch(ctx, batch); err != nil {
 			return synced, err
 		}
+		if p.cfg.OnDocumentSynced == nil || (p.cfg.ShouldNotify != nil && !p.cfg.ShouldNotify()) {
+			synced += len(batch.Documents)
+			continue
+		}
+		if sendKnownKeys {
+			if err := p.restoreCallbackVectors(ctx, batch); err != nil {
+				return synced, err
+			}
+		}
 		for _, snap := range batch.Documents {
 			synced++
-			if p.cfg.OnDocumentSynced != nil {
-				if err := p.cfg.OnDocumentSynced(ctx, snap, batch.EmbeddingVectors); err != nil {
-					return synced, err
-				}
+			if err := p.cfg.OnDocumentSynced(ctx, snap, batch.EmbeddingVectors); err != nil {
+				return synced, err
 			}
 		}
 	}
@@ -428,17 +449,14 @@ func (p *Projector) applyBatch(ctx context.Context, batch *BatchGetDocumentsResu
 				continue
 			}
 			for _, ref := range f.Embeddings {
-				if ref.Model == "" || ref.Dims <= 0 || ref.TextHash == "" {
+				if !validRef(ref) {
 					continue
 				}
 				key := EmbeddingVectorKey(ref.Model, ref.Dims, ref.TextHash)
 				if _, done := seenCache[key]; done {
 					continue
 				}
-				vec, ok := batch.EmbeddingVectors[key]
-				if !ok || len(vec) != int(ref.Dims) {
-					continue
-				}
+				vec := batch.EmbeddingVectors[key]
 				seenCache[key] = struct{}{}
 				candidates = append(candidates, vecEntry{
 					model:    ref.Model,
@@ -454,33 +472,24 @@ func (p *Projector) applyBatch(ctx context.Context, batch *BatchGetDocumentsResu
 
 	existingCache := make(map[string]struct{})
 	for gk, hashes := range hashesByGroup {
-		rows, err := tx.Query(ctx, `
-			SELECT text_hash
-			FROM fact_embedding_cache
-			WHERE model = $1 AND dims = $2 AND text_hash = ANY($3::text[])
-		`, gk.model, gk.dims, hashes)
+		hits, err := db.New(tx).GetFactEmbeddingCacheHits(ctx, db.GetFactEmbeddingCacheHitsParams{
+			Model: gk.model, Dims: gk.dims, Column3: hashes,
+		})
 		if err != nil {
-			return fmt.Errorf("check existing replica fact_embedding_cache: %w", err)
+			return fmt.Errorf("check replica fact cache: %w", err)
 		}
-		for rows.Next() {
-			var th string
-			if err := rows.Scan(&th); err != nil {
-				rows.Close()
-				return fmt.Errorf("scan existing replica text_hash: %w", err)
-			}
+		for _, th := range hits {
 			existingCache[EmbeddingVectorKey(gk.model, gk.dims, th)] = struct{}{}
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return fmt.Errorf("iterate existing replica text_hash: %w", err)
-		}
-		rows.Close()
 	}
 
 	cacheBatch := &pgx.Batch{}
 	for _, c := range candidates {
 		if _, exists := existingCache[EmbeddingVectorKey(c.model, c.dims, c.textHash)]; exists {
 			continue
+		}
+		if len(c.vec) != int(c.dims) {
+			return fmt.Errorf("missing or invalid replica vector for %s (%d dimensions)", c.model, c.dims)
 		}
 		cacheBatch.Queue(`
 			INSERT INTO fact_embedding_cache (model, dims, text_hash, embedding)
@@ -501,7 +510,7 @@ func (p *Projector) applyBatch(ctx context.Context, batch *BatchGetDocumentsResu
 		}
 	}
 
-	// 2. Upsert all documents in one batch and clear their prior facts in a single DELETE.
+	// 2. Upsert all documents in one batch before reconciling their facts and links.
 	docBatch := &pgx.Batch{}
 	docIDs := make([]string, 0, len(batch.Documents))
 	for _, snap := range batch.Documents {
@@ -528,96 +537,9 @@ func (p *Projector) applyBatch(ctx context.Context, batch *BatchGetDocumentsResu
 		}
 	}
 
-	if len(docIDs) > 0 {
-		if _, err := tx.Exec(ctx, `DELETE FROM document_facts WHERE document_id = ANY($1::text[])`, docIDs); err != nil {
-			return fmt.Errorf("clear replica facts for batch: %w", err)
-		}
+	if err := reconcileFacts(ctx, db.New(tx), docIDs, batch.Documents); err != nil {
+		return fmt.Errorf("reconcile replica facts: %w", err)
 	}
-
-	// 3. Insert all active facts in one pipelined batch, collecting generated local IDs.
-	type queuedFact struct {
-		docID string
-		refs  []FactEmbeddingRef
-	}
-	factBatch := &pgx.Batch{}
-	var queuedFacts []queuedFact
-	for _, snap := range batch.Documents {
-		if snap.DeletedAt != nil {
-			continue
-		}
-		for _, f := range snap.Facts {
-			if f.ValidTo != nil {
-				continue
-			}
-			fp := replicaFactFingerprint(f)
-			factBatch.Queue(`
-				INSERT INTO document_facts (
-					document_id, fact_key, fact_type, polarity, value_fingerprint,
-					value_text, value_num, value_bool, value_unit, value_json,
-					confidence, valid_from
-				)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-				ON CONFLICT (document_id, fact_key, value_fingerprint) WHERE valid_to IS NULL DO UPDATE
-				SET confidence = EXCLUDED.confidence
-				RETURNING id
-			`,
-				snap.DocumentID,
-				f.FactKey,
-				string(f.FactType),
-				string(f.Polarity),
-				fp,
-				f.ValueText,
-				f.ValueNum,
-				f.ValueBool,
-				f.ValueUnit,
-				nullableJSONBytes(f.ValueJSON),
-				f.Confidence,
-				f.ValidFrom,
-			)
-			queuedFacts = append(queuedFacts, queuedFact{docID: snap.DocumentID, refs: f.Embeddings})
-		}
-	}
-
-	embBatch := &pgx.Batch{}
-	if factBatch.Len() > 0 {
-		br := tx.SendBatch(ctx, factBatch)
-		for _, qf := range queuedFacts {
-			var localFactID int64
-			if err := br.QueryRow().Scan(&localFactID); err != nil {
-				_ = br.Close()
-				return fmt.Errorf("insert replica fact for %s: %w", qf.docID, err)
-			}
-			for _, ref := range qf.refs {
-				if ref.Model == "" || ref.Dims <= 0 || ref.TextHash == "" {
-					continue
-				}
-				embBatch.Queue(`
-					INSERT INTO embeddings (target_kind, document_id, document_fact_id, model, dims, text_hash, embedding)
-					VALUES ('fact', $1, $2, $3, $4, $5, NULL)
-					ON CONFLICT (document_fact_id, model) WHERE document_fact_id IS NOT NULL DO UPDATE
-					SET dims = EXCLUDED.dims, text_hash = EXCLUDED.text_hash, embedding = NULL
-				`, qf.docID, localFactID, ref.Model, ref.Dims, ref.TextHash)
-			}
-		}
-		if err := br.Close(); err != nil {
-			return fmt.Errorf("close replica facts batch: %w", err)
-		}
-	}
-
-	// 4. Insert all fact->embedding links in one pipelined batch.
-	if embBatch.Len() > 0 {
-		br := tx.SendBatch(ctx, embBatch)
-		for i := 0; i < embBatch.Len(); i++ {
-			if _, err := br.Exec(); err != nil {
-				_ = br.Close()
-				return fmt.Errorf("insert replica embedding links: %w", err)
-			}
-		}
-		if err := br.Close(); err != nil {
-			return fmt.Errorf("close replica embedding links batch: %w", err)
-		}
-	}
-
 	return tx.Commit(ctx)
 }
 
@@ -681,7 +603,7 @@ func (p *Projector) fetchEvents(ctx context.Context, after int64, limit int) (*E
 	return &out, nil
 }
 
-func (p *Projector) fetchDocumentsBatch(ctx context.Context, ids []string) (*BatchGetDocumentsResult, error) {
+func (p *Projector) fetchDocumentsBatch(ctx context.Context, ids []string, sendKnownKeys bool) (*BatchGetDocumentsResult, error) {
 	includeContents := p.cfg.IncludeContents
 	includeFacts := true
 	includeEvidences := false
@@ -692,11 +614,76 @@ func (p *Projector) fetchDocumentsBatch(ctx context.Context, ids []string) (*Bat
 		IncludeEvidences:  &includeEvidences,
 		IncludeEmbeddings: true,
 	}
+	// Initial bootstrap and older upstreams keep the original single-request path.
+	// Advertise only vectors actually present for these documents, never the full cache.
+	if sendKnownKeys {
+		cached, err := db.New(p.pool).ListReplicaCachedVectors(ctx, db.ListReplicaCachedVectorsParams{
+			DocumentIds: ids,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("read replica vector keys: %w", err)
+		}
+		for _, v := range cached {
+			req.KnownEmbeddingKeys = append(req.KnownEmbeddingKeys, EmbeddingVectorKey(v.Model, v.Dims, v.TextHash))
+		}
+		// Leave room for IDs under the API's 4 MiB request limit.
+		if payload, _ := json.Marshal(req); len(payload) > 3<<20 {
+			req.KnownEmbeddingKeys = nil
+		}
+	}
 	var out BatchGetDocumentsResult
 	if err := p.doJSON(ctx, http.MethodPost, p.base+"/v1/documents/batch", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
+}
+
+// When there are subscribers, resolve only documents with omitted vectors.
+// Read after reconciliation so removed facts never leak into the callback.
+func (p *Projector) restoreCallbackVectors(ctx context.Context, batch *BatchGetDocumentsResult) error {
+	var ids []string
+docs:
+	for _, doc := range batch.Documents {
+		if doc.DeletedAt != nil {
+			continue
+		}
+		for _, fact := range doc.Facts {
+			if fact.ValidTo != nil {
+				continue
+			}
+			for _, ref := range fact.Embeddings {
+				if !validRef(ref) {
+					continue
+				}
+				if _, ok := batch.EmbeddingVectors[EmbeddingVectorKey(ref.Model, ref.Dims, ref.TextHash)]; !ok {
+					ids = append(ids, doc.DocumentID)
+					continue docs
+				}
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	cached, err := db.New(p.pool).ListReplicaCachedVectors(ctx, db.ListReplicaCachedVectorsParams{DocumentIds: ids, WithVectors: true})
+	if err != nil {
+		return fmt.Errorf("read subscription vectors: %w", err)
+	}
+	if batch.EmbeddingVectors == nil {
+		batch.EmbeddingVectors = make(map[string][]float32)
+	}
+	for _, v := range cached {
+		key := EmbeddingVectorKey(v.Model, v.Dims, v.TextHash)
+		if _, exists := batch.EmbeddingVectors[key]; exists {
+			continue
+		}
+		vec, err := knowledge.ParseVector(v.EmbeddingText)
+		if err != nil || len(vec) != int(v.Dims) {
+			return fmt.Errorf("invalid cached vector for %s (%d dimensions)", v.Model, v.Dims)
+		}
+		batch.EmbeddingVectors[key] = vec
+	}
+	return nil
 }
 
 func replicaFactFingerprint(f FactView) string {
@@ -719,11 +706,4 @@ func replicaFactFingerprint(f FactView) string {
 		h.Write(f.ValueJSON)
 	}
 	return hex.EncodeToString(h.Sum(nil))
-}
-
-func nullableJSONBytes(raw json.RawMessage) any {
-	if len(raw) == 0 {
-		return nil
-	}
-	return []byte(raw)
 }

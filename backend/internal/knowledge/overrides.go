@@ -579,7 +579,9 @@ func (s *Service) BatchGetDocuments(ctx context.Context, req BatchGetDocumentsRe
 		}
 
 		if req.IncludeEmbeddings && len(allFactIDs) > 0 {
-			embRows, err := q.ListFactEmbeddingsByFactIDs(ctx, allFactIDs)
+			embRows, err := q.ListFactEmbeddingsByFactIDs(ctx, db.ListFactEmbeddingsByFactIDsParams{
+				FactIds: allFactIDs, KnownKeys: req.KnownEmbeddingKeys,
+			})
 			if err != nil {
 				return nil, fmt.Errorf("list batch fact embeddings: %w", err)
 			}
@@ -591,7 +593,7 @@ func (s *Service) BatchGetDocuments(ctx context.Context, req BatchGetDocumentsRe
 				}
 				fid := er.DocumentFactID.Int64
 				key := EmbeddingVectorKey(er.Model, er.Dims, er.TextHash.String)
-				if _, seen := exportedVecs[key]; !seen {
+				if _, seen := exportedVecs[key]; !seen && er.EmbeddingText != "" {
 					vec, parseErr := ParseVector(er.EmbeddingText)
 					if parseErr != nil || len(vec) != int(er.Dims) {
 						continue

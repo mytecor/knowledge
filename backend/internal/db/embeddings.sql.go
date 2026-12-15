@@ -91,17 +91,23 @@ SELECT e.document_fact_id,
        e.model,
        e.dims,
        e.text_hash,
-       c.embedding::text AS embedding_text
+       CASE WHEN (e.model || ':' || e.dims::text || ':' || e.text_hash) IN (SELECT unnest($1::text[]))
+            THEN '' ELSE c.embedding::text END AS embedding_text
 FROM embeddings e
 JOIN fact_embedding_cache c
   ON c.model = e.model
  AND c.dims = e.dims
  AND c.text_hash = e.text_hash
 WHERE e.target_kind = 'fact'
-  AND e.document_fact_id = ANY($1::bigint[])
+  AND e.document_fact_id = ANY($2::bigint[])
   AND e.text_hash IS NOT NULL
 ORDER BY e.document_fact_id ASC, e.model ASC
 `
+
+type ListFactEmbeddingsByFactIDsParams struct {
+	KnownKeys []string `json:"known_keys"`
+	FactIds   []int64  `json:"fact_ids"`
+}
 
 type ListFactEmbeddingsByFactIDsRow struct {
 	DocumentFactID pgtype.Int8 `json:"document_fact_id"`
@@ -111,8 +117,8 @@ type ListFactEmbeddingsByFactIDsRow struct {
 	EmbeddingText  string      `json:"embedding_text"`
 }
 
-func (q *Queries) ListFactEmbeddingsByFactIDs(ctx context.Context, dollar_1 []int64) ([]ListFactEmbeddingsByFactIDsRow, error) {
-	rows, err := q.db.Query(ctx, listFactEmbeddingsByFactIDs, dollar_1)
+func (q *Queries) ListFactEmbeddingsByFactIDs(ctx context.Context, arg ListFactEmbeddingsByFactIDsParams) ([]ListFactEmbeddingsByFactIDsRow, error) {
+	rows, err := q.db.Query(ctx, listFactEmbeddingsByFactIDs, arg.KnownKeys, arg.FactIds)
 	if err != nil {
 		return nil, err
 	}
