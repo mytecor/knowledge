@@ -16,27 +16,52 @@ import (
 	"knowledge/backend/internal/httpapi"
 	"knowledge/backend/internal/knowledge"
 	"knowledge/backend/internal/llmclient"
+	"knowledge/backend/internal/migrate"
 )
 
 // Public type aliases re-exported from internal/knowledge so downstream modules
 // depend only on pkg/searchcore without importing internal packages.
 type (
-	SearchQuery     = knowledge.SearchQuery
-	SearchResult    = knowledge.SearchResult
-	SearchHit       = knowledge.SearchHit
-	MatchedEvidence = knowledge.MatchedEvidence
-	Condition       = knowledge.Condition
-	VectorPredicate = knowledge.VectorPredicate
-	QueryAST        = knowledge.QueryAST
-	QuerySpan       = knowledge.QuerySpan
-	ClientHints     = knowledge.ClientHints
-	ClientSpans     = knowledge.ClientSpans
-	PlanTrace       = knowledge.PlanTrace
-	MatchState      = knowledge.MatchState
-	Polarity        = knowledge.Polarity
-	GLiNERExtractor = knowledge.GLiNERExtractor
-	FactEmbedder    = knowledge.FactEmbedder
+	SearchQuery              = knowledge.SearchQuery
+	SearchResult             = knowledge.SearchResult
+	SearchHit                = knowledge.SearchHit
+	MatchedEvidence          = knowledge.MatchedEvidence
+	Condition                = knowledge.Condition
+	VectorPredicate          = knowledge.VectorPredicate
+	QueryAST                 = knowledge.QueryAST
+	QuerySpan                = knowledge.QuerySpan
+	ClientHints              = knowledge.ClientHints
+	ClientSpans              = knowledge.ClientSpans
+	PlanTrace                = knowledge.PlanTrace
+	MatchState               = knowledge.MatchState
+	Polarity                 = knowledge.Polarity
+	GLiNERExtractor          = knowledge.GLiNERExtractor
+	FactEmbedder             = knowledge.FactEmbedder
+	DocumentSnapshot         = knowledge.DocumentSnapshot
+	DocumentSummary          = knowledge.DocumentSummary
+	DocumentListResult       = knowledge.DocumentListResult
+	BatchGetDocumentsRequest = knowledge.BatchGetDocumentsRequest
+	BatchGetDocumentsResult  = knowledge.BatchGetDocumentsResult
+	FactView                 = knowledge.FactView
+	FactEvidenceView         = knowledge.FactEvidenceView
+	FactEmbeddingRef         = knowledge.FactEmbeddingRef
+	ContentView              = knowledge.ContentView
+	ContentKind              = knowledge.ContentKind
+	EventPage                = knowledge.EventPage
+	EventView                = knowledge.EventView
 )
+
+// EmbeddingVectorKey builds the canonical key used in BatchGetDocumentsResult.EmbeddingVectors.
+func EmbeddingVectorKey(model string, dims int32, textHash string) string {
+	return knowledge.EmbeddingVectorKey(model, dims, textHash)
+}
+
+// MigrateUp applies embedded PostgreSQL/pgvector schema migrations for a replica database
+// and returns the number of newly applied migrations.
+func MigrateUp(ctx context.Context, dbURL string) (int, error) {
+	results, err := migrate.Up(ctx, dbURL)
+	return len(results), err
+}
 
 const (
 	NotModeKleene  = knowledge.NotModeKleene

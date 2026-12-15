@@ -86,6 +86,57 @@ func (q *Queries) GetQueryParserCache(ctx context.Context, cacheKey string) ([]b
 	return ast_json, err
 }
 
+const listFactEmbeddingsByFactIDs = `-- name: ListFactEmbeddingsByFactIDs :many
+SELECT e.document_fact_id,
+       e.model,
+       e.dims,
+       e.text_hash,
+       c.embedding::text AS embedding_text
+FROM embeddings e
+JOIN fact_embedding_cache c
+  ON c.model = e.model
+ AND c.dims = e.dims
+ AND c.text_hash = e.text_hash
+WHERE e.target_kind = 'fact'
+  AND e.document_fact_id = ANY($1::bigint[])
+  AND e.text_hash IS NOT NULL
+ORDER BY e.document_fact_id ASC, e.model ASC
+`
+
+type ListFactEmbeddingsByFactIDsRow struct {
+	DocumentFactID pgtype.Int8 `json:"document_fact_id"`
+	Model          string      `json:"model"`
+	Dims           int32       `json:"dims"`
+	TextHash       pgtype.Text `json:"text_hash"`
+	EmbeddingText  string      `json:"embedding_text"`
+}
+
+func (q *Queries) ListFactEmbeddingsByFactIDs(ctx context.Context, dollar_1 []int64) ([]ListFactEmbeddingsByFactIDsRow, error) {
+	rows, err := q.db.Query(ctx, listFactEmbeddingsByFactIDs, dollar_1)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListFactEmbeddingsByFactIDsRow{}
+	for rows.Next() {
+		var i ListFactEmbeddingsByFactIDsRow
+		if err := rows.Scan(
+			&i.DocumentFactID,
+			&i.Model,
+			&i.Dims,
+			&i.TextHash,
+			&i.EmbeddingText,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const searchFactEmbeddings = `-- name: SearchFactEmbeddings :many
 WITH matched_texts AS MATERIALIZED (
     SELECT c.text_hash,

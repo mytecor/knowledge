@@ -192,3 +192,19 @@ VALUES ($1, $2, $3, $4::text::halfvec)
 ON CONFLICT (model, dims, text_hash) DO UPDATE
 SET embedding = EXCLUDED.embedding,
     created_at = now();
+
+-- name: ListFactEmbeddingsByFactIDs :many
+SELECT e.document_fact_id,
+       e.model,
+       e.dims,
+       e.text_hash,
+       c.embedding::text AS embedding_text
+FROM embeddings e
+JOIN fact_embedding_cache c
+  ON c.model = e.model
+ AND c.dims = e.dims
+ AND c.text_hash = e.text_hash
+WHERE e.target_kind = 'fact'
+  AND e.document_fact_id = ANY($1::bigint[])
+  AND e.text_hash IS NOT NULL
+ORDER BY e.document_fact_id ASC, e.model ASC;

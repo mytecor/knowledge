@@ -509,6 +509,7 @@ func (s *Service) BatchGetDocuments(ctx context.Context, req BatchGetDocumentsRe
 	}
 
 	factsByDoc := make(map[string][]FactView)
+	var exportedVecs map[string][]float32
 	if includeFacts && len(foundIDs) > 0 {
 		var allFactIDs []int64
 		switch {
@@ -576,6 +577,42 @@ func (s *Service) BatchGetDocuments(ctx context.Context, req BatchGetDocumentsRe
 				factsByDoc[docID] = fvs
 			}
 		}
+
+		if req.IncludeEmbeddings && len(allFactIDs) > 0 {
+			embRows, err := q.ListFactEmbeddingsByFactIDs(ctx, allFactIDs)
+			if err != nil {
+				return nil, fmt.Errorf("list batch fact embeddings: %w", err)
+			}
+			refsByFact := make(map[int64][]FactEmbeddingRef, len(embRows))
+			exportedVecs = make(map[string][]float32)
+			for _, er := range embRows {
+				if !er.DocumentFactID.Valid || !er.TextHash.Valid || er.TextHash.String == "" {
+					continue
+				}
+				fid := er.DocumentFactID.Int64
+				key := EmbeddingVectorKey(er.Model, er.Dims, er.TextHash.String)
+				if _, seen := exportedVecs[key]; !seen {
+					vec, parseErr := ParseVector(er.EmbeddingText)
+					if parseErr != nil || len(vec) != int(er.Dims) {
+						continue
+					}
+					exportedVecs[key] = vec
+				}
+				refsByFact[fid] = append(refsByFact[fid], FactEmbeddingRef{
+					Model:    er.Model,
+					Dims:     er.Dims,
+					TextHash: er.TextHash.String,
+				})
+			}
+			for docID, fvs := range factsByDoc {
+				for i := range fvs {
+					if refs := refsByFact[fvs[i].ID]; len(refs) > 0 {
+						fvs[i].Embeddings = refs
+					}
+				}
+				factsByDoc[docID] = fvs
+			}
+		}
 	}
 
 	supByDoc := make(map[string][]FactSuppressionView)
@@ -610,8 +647,9 @@ func (s *Service) BatchGetDocuments(ctx context.Context, req BatchGetDocumentsRe
 	}
 
 	res := &BatchGetDocumentsResult{
-		Documents:  make([]DocumentSnapshot, 0, len(foundIDs)),
-		MissingIDs: make([]string, 0),
+		Documents:        make([]DocumentSnapshot, 0, len(foundIDs)),
+		MissingIDs:       make([]string, 0),
+		EmbeddingVectors: exportedVecs,
 	}
 	for _, id := range orderedIDs {
 		doc, ok := docsByID[id]

@@ -2,6 +2,7 @@ package knowledge
 
 import (
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -166,6 +167,19 @@ type FactEvidenceView struct {
 	RevokedReason  *string    `json:"revoked_reason,omitempty"`
 }
 
+// FactEmbeddingRef links a FactView to a deduplicated vector entry in
+// BatchGetDocumentsResult.EmbeddingVectors (keyed by EmbeddingVectorKey).
+type FactEmbeddingRef struct {
+	Model    string `json:"model"`
+	Dims     int32  `json:"dims"`
+	TextHash string `json:"text_hash"`
+}
+
+// EmbeddingVectorKey returns the canonical map key for a deduplicated fact vector.
+func EmbeddingVectorKey(model string, dims int32, textHash string) string {
+	return fmt.Sprintf("%s:%d:%s", model, dims, textHash)
+}
+
 // FactView represents a document fact with temporal validity and evidences.
 type FactView struct {
 	ID                int64              `json:"id"`
@@ -183,6 +197,7 @@ type FactView struct {
 	ValidTo           *time.Time         `json:"valid_to,omitempty"`
 	InvalidatedReason *string            `json:"invalidated_reason,omitempty"`
 	Evidences         []FactEvidenceView `json:"evidences,omitempty"`
+	Embeddings        []FactEmbeddingRef `json:"embeddings,omitempty"`
 }
 
 // ContentView represents a content unit attached to a revision.
@@ -290,14 +305,16 @@ type BatchGetDocumentsRequest struct {
 	IncludeContents   *bool      `json:"include_contents,omitempty"`
 	IncludeFacts      *bool      `json:"include_facts,omitempty"`
 	IncludeEvidences  *bool      `json:"include_evidences,omitempty"`
+	IncludeEmbeddings bool       `json:"include_embeddings,omitempty"`
 	IncludeProcessing bool       `json:"include_processing,omitempty"`
 	FactKeys          []string   `json:"fact_keys,omitempty"`
 }
 
 // BatchGetDocumentsResult returns requested document snapshots in input order.
 type BatchGetDocumentsResult struct {
-	Documents  []DocumentSnapshot `json:"documents"`
-	MissingIDs []string           `json:"missing_ids"`
+	Documents        []DocumentSnapshot   `json:"documents"`
+	MissingIDs       []string             `json:"missing_ids"`
+	EmbeddingVectors map[string][]float32 `json:"embedding_vectors,omitempty"`
 }
 
 // ListDocumentsFilter controls cursor pagination over documents.

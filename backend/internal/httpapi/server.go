@@ -20,8 +20,11 @@ import (
 
 // ServerOptions configures optional authentication, metrics, and role scoping for Server.
 type ServerOptions struct {
-	// APIKeys enables Bearer token authentication when non-empty. GET /healthz always remains open.
+	// APIKeys enables full-access Bearer token authentication when non-empty. GET /healthz always remains open.
 	APIKeys []string
+	// ReadOnlyAPIKeys grants Bearer token access exclusively to read-only routes
+	// (events, document reads/batch, search, profiles, metrics). Write routes return 403.
+	ReadOnlyAPIKeys []string
 	// Metrics registers GET /metrics and records per-route HTTP request counts and latencies.
 	Metrics *metrics.Metrics
 	// WorkerOnly exposes only GET /healthz and GET /metrics (for worker-only containers).
@@ -33,10 +36,11 @@ type ServerOptions struct {
 
 // Server exposes the knowledge HTTP/JSON API.
 type Server struct {
-	svc     *knowledge.Service
-	mux     *http.ServeMux
-	apiKeys []string
-	metrics *metrics.Metrics
+	svc             *knowledge.Service
+	mux             *http.ServeMux
+	apiKeys         []string
+	readOnlyAPIKeys []string
+	metrics         *metrics.Metrics
 }
 
 // NewServer constructs an HTTP API handler for the knowledge service with default options.
@@ -52,11 +56,18 @@ func NewServerWithOptions(svc *knowledge.Service, opts ServerOptions) *Server {
 			keys = append(keys, k)
 		}
 	}
+	roKeys := make([]string, 0, len(opts.ReadOnlyAPIKeys))
+	for _, raw := range opts.ReadOnlyAPIKeys {
+		if k := strings.TrimSpace(raw); k != "" {
+			roKeys = append(roKeys, k)
+		}
+	}
 	s := &Server{
-		svc:     svc,
-		mux:     http.NewServeMux(),
-		apiKeys: keys,
-		metrics: opts.Metrics,
+		svc:             svc,
+		mux:             http.NewServeMux(),
+		apiKeys:         keys,
+		readOnlyAPIKeys: roKeys,
+		metrics:         opts.Metrics,
 	}
 	s.routes(opts.WorkerOnly, opts.SearchOnly)
 	return s
@@ -114,11 +125,17 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 
-	if len(s.apiKeys) > 0 && !(r.Method == http.MethodGet && r.URL.Path == "/healthz") {
-		if !s.authorized(r) {
+	if (len(s.apiKeys) > 0 || len(s.readOnlyAPIKeys) > 0) && !(r.Method == http.MethodGet && r.URL.Path == "/healthz") {
+		level := s.authLevel(r)
+		if level == authNone {
 			rec.Header().Set("WWW-Authenticate", "Bearer")
 			writeError(rec, http.StatusUnauthorized, "unauthorized")
 			s.metrics.ObserveHTTPRequest(r.Method, "unauthorized", rec.status, time.Since(started))
+			return
+		}
+		if level == authReadOnly && !isReadOnlyRoute(r) {
+			writeError(rec, http.StatusForbidden, "read-only token cannot access write endpoint")
+			s.metrics.ObserveHTTPRequest(r.Method, "forbidden", rec.status, time.Since(started))
 			return
 		}
 	}
@@ -142,17 +159,43 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.metrics.ObserveHTTPRequest(r.Method, r.Pattern, rec.status, time.Since(started))
 }
 
-func (s *Server) authorized(r *http.Request) bool {
+type authScope int
+
+const (
+	authNone authScope = iota
+	authReadOnly
+	authFull
+)
+
+func (s *Server) authLevel(r *http.Request) authScope {
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
 	if len(auth) < len("Bearer ") || !strings.EqualFold(auth[:len("Bearer ")], "Bearer ") {
-		return false
+		return authNone
 	}
 	token := strings.TrimSpace(auth[len("Bearer "):])
 	if token == "" {
-		return false
+		return authNone
 	}
 	for _, key := range s.apiKeys {
 		if subtle.ConstantTimeCompare([]byte(token), []byte(key)) == 1 {
+			return authFull
+		}
+	}
+	for _, key := range s.readOnlyAPIKeys {
+		if subtle.ConstantTimeCompare([]byte(token), []byte(key)) == 1 {
+			return authReadOnly
+		}
+	}
+	return authNone
+}
+
+func isReadOnlyRoute(r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return true
+	}
+	if r.Method == http.MethodPost {
+		switch r.URL.Path {
+		case "/v1/search", "/v1/search/parse", "/v1/documents/batch":
 			return true
 		}
 	}

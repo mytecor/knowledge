@@ -305,16 +305,18 @@ func main() {
 	}
 
 	apiKeys := apiKeysFromEnv()
+	readOnlyAPIKeys := readOnlyAPIKeysFromEnv()
 	var srv *http.Server
 	httpErrCh := make(chan error, 1)
 
 	serveHTTP := enableAPI || !strings.EqualFold(httpAddr, "disabled")
 	if serveHTTP {
 		handler := httpapi.NewServerWithOptions(svc, httpapi.ServerOptions{
-			APIKeys:    apiKeys,
-			Metrics:    promMetrics,
-			WorkerOnly: !enableAPI,
-			SearchOnly: searchOnly,
+			APIKeys:         apiKeys,
+			ReadOnlyAPIKeys: readOnlyAPIKeys,
+			Metrics:         promMetrics,
+			WorkerOnly:      !enableAPI,
+			SearchOnly:      searchOnly,
 		})
 		srv = &http.Server{
 			Addr:              httpAddr,
@@ -439,6 +441,14 @@ func httpAddrFromEnv() string {
 }
 
 func apiKeysFromEnv() []string {
+	return splitKeysEnv("API_KEY", "API_KEYS")
+}
+
+func readOnlyAPIKeysFromEnv() []string {
+	return splitKeysEnv("READONLY_API_KEY", "READONLY_API_KEYS")
+}
+
+func splitKeysEnv(names ...string) []string {
 	var out []string
 	seen := make(map[string]struct{})
 	add := func(raw string) {
@@ -454,8 +464,9 @@ func apiKeysFromEnv() []string {
 			out = append(out, k)
 		}
 	}
-	add(os.Getenv("API_KEY"))
-	add(os.Getenv("API_KEYS"))
+	for _, name := range names {
+		add(os.Getenv(name))
+	}
 	return out
 }
 
