@@ -273,3 +273,65 @@ sequenceDiagram
 | `EMBEDDING_POLL_INTERVAL` | `2s` | Polling interval when no `embed_fact` jobs are pending |
 | `SEARCH_GLINER_MODEL` | `fastino/gliner2.5-multi-v1` | GLiNER model name for realtime query parsing (`POST /v1/search`, `POST /v1/search/parse`) |
 | `SEARCH_GLINER_THRESHOLD` | `0.35` | Span confidence threshold for GLiNER query parsing |
+
+---
+
+## 8. Target Modular Search Core & Read-Only Consumer Topologies
+
+To allow public search and subscription consumers to run on separate, low-RAM hosts while keeping the `knowledge` write core private, the search engine is designed to be extracted into a reusable Go package (`pkg/searchcore`) with an optional standalone binary (`cmd/searchd`).
+
+### 8.1. Unidirectional Data Flow Across Separate Hosts
+
+Data flows strictly in one direction from ingestion to read-only search replicas. Downstream search or fan-out consumers never write back to `knowledge`.
+
+```mermaid
+flowchart LR
+    Producers["Remote Producers & Extraction Workers"] -->|"Write API (private)"| Core["knowledge Core (private host)"]
+    Core -->|"Read-only cursor event stream (facts + halfvec embeddings)"| Consumer["Public Consumer / Read Node (embedded pkg/searchcore or standalone searchd)"]
+    Clients["Interactive & API Clients (optional client-side ML hints)"] -->|"Public API"| Consumer
+```
+
+- **Private Core (`knowledge`):** owns canonical document revisions, extraction queues, temporal history, and fact/embedding generation. Remote producers and workers push revisions, extractions, and embeddings over a private network; end users never connect to `knowledge` directly.
+- **Read-Only Search Projection (`pkg/searchcore`):** replicates only the active search slice — active documents, active facts, deduplicated `halfvec` fact embeddings, and safe provenance references — into a local PostgreSQL/`pgvector` index (or connects read-only to the primary database when co-located). Revision history, job queues, and raw ingestion payloads are not replicated.
+- **Embeddable Library or Standalone Service:** downstream Go services can import `pkg/searchcore` directly (single process, single index for both ad-hoc search and continuous-query percolation) or point a `SearchBackend` interface at a remote `cmd/searchd` instance via `SEARCHD_URL` without changing API contracts.
+
+### 8.2. Internal Module Boundaries
+
+| Module | Dependencies | Responsibility |
+| --- | --- | --- |
+| `pkg/searchcore/queryplan` | Pure Go (zero DB/HTTP deps) | `QuerySpan`, `QueryAST`, `Condition`, `BuildQueryAST`, `SemanticOperatorClassifier` (with embedded static prototype vectors), tree validator, and hybrid progressive resolver. Compiles identically to server Go and browser WASM. |
+| `pkg/searchcore/index` | `pgx` / `pgvector` | Read-only 3VL boolean evaluator, candidate narrowing, HNSW vector search, and local ephemeral query caches (`query_parser_cache`, `query_embedding_cache`). |
+| `pkg/searchcore/projector` | HTTP cursor client + `index` | Pull-based unidirectional sync from `GET /v1/events` (carrying active facts and precomputed `halfvec` embeddings) into `index`. |
+| `pkg/searchcore/percolator` | `queryplan` + `index` | Reverse-matches each newly ingested/updated document's active facts and embeddings against compiled subscription `Condition`s in memory (zero ML inference per incoming event). |
+| `cmd/searchd` | `pkg/searchcore` | Thin read-only HTTP server (`POST /v1/search`, `POST /v1/search/plan`, `GET /healthz`, `GET /metrics`) with optional ML fallback providers (`GLiNER` and `Embedder` independently toggleable). |
+
+### 8.3. Hybrid Progressive Query Execution (`client_hints`)
+
+To offload interactive ML compute to browser or edge clients without blocking users while client models warm up, `POST /v1/search` supports progressive `client_hints` alongside existing `query` and `condition` fields:
+
+```json
+{
+  "query": "balcony and air conditioner",
+  "client_hints": {
+    "spans": { "model": "gliner2.5-multi", "threshold": 0.25, "items": [] },
+    "ast": null,
+    "vector_space": "embeddinggemma-2-768",
+    "vectors": { "balcony": [0.01, "..."] }
+  }
+}
+```
+
+The planner (`queryplan.Resolve`) automatically completes only the stages the client did not finish:
+
+| Level | Client Provides | Server (`searchcore`) Executes | Behavior When Server ML Is Disabled |
+| --- | --- | --- | --- |
+| **0 (Raw NL)** | `query` only | GLiNER → AST/OpClassifier → leaf embeddings → `pgvector` | If GLiNER is disabled: single-vector `Embed(query)`; if Embedder is also disabled: lexical fallback or `503`. |
+| **1 (GLiNER-only)** | `query` + `client_hints.spans` | Skips GLiNER; runs `BuildQueryAST` → OpClassifier → leaf embeddings (reusing server cache) → `pgvector` | Requires server Embedder (or lexical fallback). |
+| **2 (Embedder-only)** | `query` + `client_hints.vectors` | Runs GLiNER (if enabled) and reuses matching client vectors, embedding only missing leaves → `pgvector` | If GLiNER is disabled: runs single-vector search directly from `client_hints.vectors[query]` (**0 server ML**). |
+| **3 (Full client)** | Pre-built vector `condition` | Validates tree shape, vector dimensions, finiteness, and unit L2 norm → `pgvector` (**0 server ML**) | Works with **0 server ML**. |
+
+### 8.4. Validation, Cache Isolation, and Observability
+
+- **Cache-poisoning protection:** untrusted client-supplied `spans`, `ast`, and `vectors` are strictly request-scoped and **never written** into shared `query_parser_cache` or `query_embedding_cache`. Only server-computed outputs populate shared caches.
+- **Strict input guards:** `queryplan` enforces max AST depth, max node/vector count, vector-space compatibility, finite floats, exact dimensionality (`768`), and unit L2 norm (`|norm - 1| < 0.02`).
+- **Stage telemetry:** search responses expose `Server-Timing` and optional execution trace metadata (`gliner: client|server|skipped`, `embeddings: client|server|cache|mixed`) so operators can track client offload ratio and per-stage latency.
