@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"knowledge/backend/internal/db"
-	"knowledge/backend/internal/knowledge"
-	"knowledge/backend/internal/llmclient"
+	"github.com/mytecor/knowledge/backend/internal/db"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/internal/llmclient"
 )
 
 type stage3FakeChatExtractor struct {

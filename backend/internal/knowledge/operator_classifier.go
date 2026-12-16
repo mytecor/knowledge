@@ -7,7 +7,7 @@ import (
 	"sync"
 	"unicode"
 
-	"knowledge/backend/internal/llmclient"
+	"github.com/mytecor/knowledge/backend/internal/llmclient"
 )
 
 // SemanticOpKind represents an operator class inferred via multilingual embeddings

@@ -15,9 +15,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"knowledge/backend/internal/httpapi"
-	"knowledge/backend/internal/knowledge"
-	"knowledge/backend/pkg/searchcore"
+	"github.com/mytecor/knowledge/backend/internal/httpapi"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/pkg/searchcore"
 )
 
 func unit768(slot int) []float32 {

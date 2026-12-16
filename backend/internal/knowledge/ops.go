@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"knowledge/backend/internal/db"
+	"github.com/mytecor/knowledge/backend/internal/db"
 )
 
 // GetJob returns a single extraction_jobs record by ID.

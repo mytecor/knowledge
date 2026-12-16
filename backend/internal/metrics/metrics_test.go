@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"knowledge/backend/internal/knowledge"
-	"knowledge/backend/internal/metrics"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/internal/metrics"
 )
 
 type fakeQueueStats struct {

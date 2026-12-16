@@ -15,8 +15,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"knowledge/backend/internal/db"
-	"knowledge/backend/internal/llmclient"
+	"github.com/mytecor/knowledge/backend/internal/db"
+	"github.com/mytecor/knowledge/backend/internal/llmclient"
 )
 
 // MaxEmbeddingWorkerBatchSize bounds the number of embed_fact jobs claimed per

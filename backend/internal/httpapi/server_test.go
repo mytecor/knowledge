@@ -11,8 +11,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"knowledge/backend/internal/httpapi"
-	"knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/internal/httpapi"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
 )
 
 func TestHTTPAPI_EndToEnd(t *testing.T) {

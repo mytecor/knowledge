@@ -6,7 +6,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
-	"knowledge/backend/internal/db"
+	"github.com/mytecor/knowledge/backend/internal/db"
 )
 
 // The upstream and replica have different sequences. Match on the replica's

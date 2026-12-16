@@ -13,8 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"knowledge/backend/internal/db"
-	"knowledge/backend/internal/llmclient"
+	"github.com/mytecor/knowledge/backend/internal/db"
+	"github.com/mytecor/knowledge/backend/internal/llmclient"
 )
 
 const (
@@ -549,4 +549,156 @@ func summarizeEmbeddingSource(usedClient, usedCache, usedServer bool) string {
 		return "cache"
 	}
 	return "server"
+}
+
+// ErrCacheMiss is returned by CompileQuery when CacheOnly is true and either
+// the query parser cache or query embedding cache does not contain the entry.
+var ErrCacheMiss = errors.New("query cache miss")
+
+// CompileQueryOptions configures natural-language compilation into a vector Condition
+// suitable for persistent Percolator subscriptions.
+type CompileQueryOptions struct {
+	Query              string
+	MinSimilarity      float64
+	NegativeSimilarity float64
+	TopK               int
+	FactKeys           []string
+	FactKeyPrefix      string
+	CacheOnly          bool
+}
+
+// CompiledQuery holds the compiled vector Condition tree and parsed AST for a natural-language query.
+type CompiledQuery struct {
+	Condition   *Condition
+	ParsedQuery *QueryAST
+	PlanTrace   *PlanTrace
+	VectorSpace string
+}
+
+// VectorSpace returns the configured embedding vector space identifier.
+func (s *Service) VectorSpace() string {
+	return strings.TrimSpace(s.vectorSpace)
+}
+
+// CompileQuery compiles a natural-language query into a vector Condition tree using the
+// exact same GLiNER + SemanticOperatorClassifier + EmbeddingGemma pipeline as Search.
+// When opts.CacheOnly is true, it only consults PostgreSQL query caches and returns
+// ErrCacheMiss without invoking external ML services.
+func (s *Service) CompileQuery(ctx context.Context, opts CompileQueryOptions) (*CompiledQuery, error) {
+	rawQuery := strings.TrimSpace(opts.Query)
+	if rawQuery == "" {
+		return nil, fmt.Errorf("%w: query is required", ErrInvalidInput)
+	}
+
+	minSim := opts.MinSimilarity
+	if minSim <= 0 {
+		minSim = defaultNLMinSimilarity
+	}
+	negSim := opts.NegativeSimilarity
+	if negSim <= 0 {
+		negSim = minSim
+	}
+	topK := opts.TopK
+	if topK <= 0 {
+		topK = defaultNLTopK
+	}
+	embModel := strings.TrimSpace(s.embeddingModel)
+	if embModel == "" {
+		embModel = "embedding"
+	}
+	dims := s.embeddingDims
+	if dims <= 0 {
+		dims = llmclient.DefaultEmbeddingDims
+	}
+
+	var (
+		ast   *QueryAST
+		vecs  map[string][]float32
+		trace *PlanTrace
+		err   error
+	)
+
+	if opts.CacheOnly {
+		trace = &PlanTrace{GLiNER: "cache", Embeddings: "cache"}
+		if s.queryParser == nil {
+			ast = &QueryAST{Op: QueryOpFact, Text: rawQuery}
+			trace.GLiNER = "disabled"
+		} else {
+			if s.queries == nil {
+				return nil, ErrCacheMiss
+			}
+			var cacheKey string
+			if gp, ok := s.queryParser.(*GLiNERQueryParser); ok {
+				cacheKey = gp.CacheKey(rawQuery)
+			} else {
+				sum := sha256.Sum256([]byte("custom|" + rawQuery))
+				cacheKey = hex.EncodeToString(sum[:])
+			}
+			rawAST, cacheErr := s.queries.GetQueryParserCache(ctx, cacheKey)
+			if cacheErr != nil || len(rawAST) == 0 {
+				return nil, ErrCacheMiss
+			}
+			var cached QueryAST
+			if unmarshalErr := json.Unmarshal(rawAST, &cached); unmarshalErr != nil || cached.Op == "" {
+				return nil, ErrCacheMiss
+			}
+			ast = &cached
+		}
+
+		leaves := ast.Leaves()
+		vecs = make(map[string][]float32, len(leaves))
+		if len(leaves) > 0 {
+			if s.pool == nil {
+				return nil, ErrCacheMiss
+			}
+			unique := make([]string, 0, len(leaves))
+			seen := make(map[string]struct{}, len(leaves))
+			for _, rawLeaf := range leaves {
+				leaf := strings.TrimSpace(rawLeaf)
+				if leaf == "" {
+					continue
+				}
+				if _, dup := seen[leaf]; dup {
+					continue
+				}
+				seen[leaf] = struct{}{}
+				unique = append(unique, leaf)
+			}
+			cachedVecs, vecErr := s.GetQueryVectors(ctx, embModel, dims, llmclient.TaskTypeRetrievalQuery, unique)
+			if vecErr != nil {
+				return nil, vecErr
+			}
+			for _, leaf := range unique {
+				v, ok := cachedVecs[leaf]
+				if !ok || len(v) != int(dims) {
+					return nil, ErrCacheMiss
+				}
+				vecs[leaf] = v
+			}
+		}
+	} else {
+		ast, vecs, trace, err = s.resolveHybridNLQuery(ctx, rawQuery, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	cond, err := ast.ToConditionWithOptions(vecs, ConditionBuildOptions{
+		Model:              embModel,
+		MinSimilarity:      minSim,
+		NegativeSimilarity: negSim,
+		TopK:               topK,
+		FactKeys:           normalizeSelectorList(opts.FactKeys),
+		FactKeyPrefix:      strings.TrimSpace(opts.FactKeyPrefix),
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return &CompiledQuery{
+		Condition:   cond,
+		ParsedQuery: ast,
+		PlanTrace:   trace,
+		VectorSpace: s.VectorSpace(),
+	}, nil
 }

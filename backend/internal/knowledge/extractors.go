@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"strings"
 
-	"knowledge/backend/internal/db"
-	"knowledge/backend/internal/llmclient"
+	"github.com/mytecor/knowledge/backend/internal/db"
+	"github.com/mytecor/knowledge/backend/internal/llmclient"
 )
 
 const (

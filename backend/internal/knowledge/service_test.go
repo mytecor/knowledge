@@ -10,8 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"knowledge/backend/internal/knowledge"
-	"knowledge/backend/internal/llmclient"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/internal/llmclient"
 )
 
 func openTestService(t *testing.T) (*knowledge.Service, *pgxpool.Pool) {

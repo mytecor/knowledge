@@ -6,7 +6,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"knowledge/backend/internal/httpapi"
+	"github.com/mytecor/knowledge/backend/internal/httpapi"
 )
 
 func TestServer_ReadOnlyAPIKeys(t *testing.T) {

@@ -11,9 +11,9 @@ import (
 
 	"github.com/jackc/pgx/v5/pgtype"
 
-	"knowledge/backend/internal/db"
-	"knowledge/backend/internal/knowledge"
-	"knowledge/backend/internal/llmclient"
+	"github.com/mytecor/knowledge/backend/internal/db"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/internal/llmclient"
 )
 
 func TestParseProfileConfig_ExtractorValidationAndDefault(t *testing.T) {

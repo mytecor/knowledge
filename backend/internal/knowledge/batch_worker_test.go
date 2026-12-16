@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"knowledge/backend/internal/knowledge"
-	"knowledge/backend/internal/llmclient"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/internal/llmclient"
 )
 
 func TestBatchWorker_504RecoveryPartialFailureAndStaleProtection(t *testing.T) {

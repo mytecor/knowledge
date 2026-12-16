@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
 )
 
 func int64Ptr(v int64) *int64 { return &v }

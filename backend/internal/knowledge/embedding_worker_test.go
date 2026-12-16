@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"knowledge/backend/internal/knowledge"
-	"knowledge/backend/internal/llmclient"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/internal/llmclient"
 )
 
 type fakeFactEmbedder struct {

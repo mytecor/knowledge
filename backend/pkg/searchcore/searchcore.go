@@ -13,10 +13,10 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"knowledge/backend/internal/httpapi"
-	"knowledge/backend/internal/knowledge"
-	"knowledge/backend/internal/llmclient"
-	"knowledge/backend/internal/migrate"
+	"github.com/mytecor/knowledge/backend/internal/httpapi"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/internal/llmclient"
+	"github.com/mytecor/knowledge/backend/internal/migrate"
 )
 
 // Public type aliases re-exported from internal/knowledge so downstream modules
@@ -49,7 +49,12 @@ type (
 	ContentKind              = knowledge.ContentKind
 	EventPage                = knowledge.EventPage
 	EventView                = knowledge.EventView
+	CompileQueryOptions      = knowledge.CompileQueryOptions
+	CompiledQuery            = knowledge.CompiledQuery
 )
+
+// ErrCacheMiss is returned by CompileQuery when CacheOnly is true and the query is not cached.
+var ErrCacheMiss = knowledge.ErrCacheMiss
 
 // EmbeddingVectorKey builds the canonical key used in BatchGetDocumentsResult.EmbeddingVectors.
 func EmbeddingVectorKey(model string, dims int32, textHash string) string {
@@ -179,6 +184,17 @@ func NewEngine(pool *pgxpool.Pool, opts Options) *Engine {
 // Search executes a structured, natural-language, or hybrid client-assisted query.
 func (e *Engine) Search(ctx context.Context, q SearchQuery) (*SearchResult, error) {
 	return e.svc.Search(ctx, q)
+}
+
+// CompileQuery compiles a natural-language query into a vector Condition tree
+// using the exact same GLiNER + EmbeddingGemma pipeline as Search.
+func (e *Engine) CompileQuery(ctx context.Context, opts CompileQueryOptions) (*CompiledQuery, error) {
+	return e.svc.CompileQuery(ctx, opts)
+}
+
+// VectorSpace returns the configured embedding vector space identifier.
+func (e *Engine) VectorSpace() string {
+	return e.svc.VectorSpace()
 }
 
 // Ping verifies database connectivity.

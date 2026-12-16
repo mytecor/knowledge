@@ -10,7 +10,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
-	"knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
 )
 
 // QueueStatsProvider supplies live queue counts from PostgreSQL during Prometheus scrapes.

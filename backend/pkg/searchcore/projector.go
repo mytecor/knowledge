@@ -18,8 +18,8 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"knowledge/backend/internal/db"
-	"knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/internal/db"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
 )
 
 // CursorStore persists the monotonic upstream event sequence for a Projector.

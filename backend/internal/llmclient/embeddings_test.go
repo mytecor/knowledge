@@ -8,7 +8,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"knowledge/backend/internal/llmclient"
+	"github.com/mytecor/knowledge/backend/internal/llmclient"
 )
 
 func TestCreateEmbeddings_SuccessAndOrdering(t *testing.T) {

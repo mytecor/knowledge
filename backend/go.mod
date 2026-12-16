@@ -1,4 +1,4 @@
-module knowledge/backend
+module github.com/mytecor/knowledge/backend
 
 go 1.27.1
 

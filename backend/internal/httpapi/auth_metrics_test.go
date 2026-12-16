@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"knowledge/backend/internal/httpapi"
-	"knowledge/backend/internal/knowledge"
-	"knowledge/backend/internal/metrics"
+	"github.com/mytecor/knowledge/backend/internal/httpapi"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/internal/metrics"
 )
 
 type staticQueueStats struct{}

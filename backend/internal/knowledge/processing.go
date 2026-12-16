@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"knowledge/backend/internal/db"
+	"github.com/mytecor/knowledge/backend/internal/db"
 )
 
 func (s *Service) computeProcessingStatuses(

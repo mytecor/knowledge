@@ -14,8 +14,8 @@ import (
 	"sync"
 	"time"
 
-	"knowledge/backend/internal/knowledge"
-	"knowledge/backend/internal/metrics"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/internal/metrics"
 )
 
 // ServerOptions configures optional authentication, metrics, and role scoping for Server.

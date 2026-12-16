@@ -2,11 +2,12 @@ package knowledge
 
 import (
 	"context"
+	"errors"
 	"math"
 	"sync/atomic"
 	"testing"
 
-	"knowledge/backend/internal/llmclient"
+	"github.com/mytecor/knowledge/backend/internal/llmclient"
 )
 
 type spyGLiNER struct {
@@ -230,5 +231,41 @@ func TestHybridResolve_Level0_GracefulFallbackWithoutGLiNER(t *testing.T) {
 	}
 	if len(vecs["bright balcony"]) != 3 {
 		t.Fatalf("missing embedded query vector")
+	}
+}
+
+func TestCompileQuery_CacheOnlyMissAndFullCompile(t *testing.T) {
+	emb := &spyEmbedder{dims: 3}
+	svc := &Service{}
+	svc.SetEmbeddingConfig("mock-emb", 3)
+	svc.SetVectorSpace("embeddinggemma-300m-3")
+	svc.SetSearchPipeline(nil, emb)
+
+	if _, err := svc.CompileQuery(context.Background(), CompileQueryOptions{
+		Query:     "bright balcony",
+		CacheOnly: true,
+	}); !errors.Is(err, ErrCacheMiss) {
+		t.Fatalf("expected ErrCacheMiss with CacheOnly=true and no pool, got %v", err)
+	}
+
+	compiled, err := svc.CompileQuery(context.Background(), CompileQueryOptions{
+		Query:         "bright balcony",
+		MinSimilarity: 0.72,
+		FactKeyPrefix: "fact:",
+	})
+	if err != nil {
+		t.Fatalf("CompileQuery failed: %v", err)
+	}
+	if compiled.Condition == nil || compiled.Condition.Vector == nil {
+		t.Fatalf("expected vector condition, got %+v", compiled.Condition)
+	}
+	if compiled.Condition.Vector.FactKeyPrefix != "fact:" || compiled.Condition.Vector.MinSimilarity != 0.72 {
+		t.Fatalf("unexpected vector predicate: %+v", compiled.Condition.Vector)
+	}
+	if len(compiled.Condition.Vector.Vector) != 3 {
+		t.Fatalf("expected 3-d compiled vector, got %d", len(compiled.Condition.Vector.Vector))
+	}
+	if compiled.VectorSpace != "embeddinggemma-300m-3" {
+		t.Fatalf("unexpected vector space %q", compiled.VectorSpace)
 	}
 }

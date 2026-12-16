@@ -4,9 +4,9 @@ import (
 	"context"
 	"testing"
 
-	"knowledge/backend/internal/knowledge"
-	"knowledge/backend/internal/llmclient"
-	"knowledge/backend/pkg/searchcore"
+	"github.com/mytecor/knowledge/backend/internal/knowledge"
+	"github.com/mytecor/knowledge/backend/internal/llmclient"
+	"github.com/mytecor/knowledge/backend/pkg/searchcore"
 )
 
 type countingGLiNER struct {

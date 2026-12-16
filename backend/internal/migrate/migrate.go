@@ -9,7 +9,7 @@ import (
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
 
-	"knowledge/backend/db/migrations"
+	"github.com/mytecor/knowledge/backend/db/migrations"
 )
 
 // Up applies all pending embedded SQL migrations against dbURL using a PostgreSQL
