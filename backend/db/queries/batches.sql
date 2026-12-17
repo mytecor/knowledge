@@ -125,7 +125,8 @@ ORDER BY ej.profile_name, ej.profile_version;
 -- name: CountOpenExtractionBatches :one
 SELECT COUNT(*)::int AS count
 FROM extraction_batches
-WHERE imported_at IS NULL;
+WHERE imported_at IS NULL
+  AND status NOT IN ('failed', 'expired', 'cancelled', 'imported');
 
 -- name: ListExtractionBatches :many
 SELECT b.id, b.provider_batch_id, b.input_file_id, b.output_file_id,
@@ -157,3 +158,18 @@ SELECT status, COUNT(*)::bigint AS count
 FROM extraction_batch_items
 WHERE batch_id = $1
 GROUP BY status;
+
+-- name: RetryFailedBatchJobs :execrows
+WITH retried AS (
+    UPDATE extraction_jobs
+    SET status = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'failed' END,
+        locked_until = NULL,
+        next_run_at = now() + make_interval(secs => sqlc.arg('delay_seconds')::double precision),
+        last_error = sqlc.arg('reason')::text,
+        updated_at = now()
+    WHERE batch_id = sqlc.arg('id')::bigint AND status = 'batched'
+    RETURNING id
+)
+UPDATE extraction_batch_items
+SET status = 'failed', last_error = sqlc.arg('reason')::text
+WHERE batch_id = sqlc.arg('id')::bigint AND job_id IN (SELECT id FROM retried);

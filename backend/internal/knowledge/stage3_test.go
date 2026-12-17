@@ -685,3 +685,25 @@ func TestApplyContentExtractionCompletesPendingJobs(t *testing.T) {
 		t.Fatalf("expected pending=0 completed=1 after ApplyContentExtraction, got pending=%d completed=%d", pendingAfter, completedAfter)
 	}
 }
+
+func TestPollRecoversEmptyBatchesAndContinuesPastErrors(t *testing.T) {
+	svc, pool := openTestService(t)
+	ctx := context.Background()
+	_, err := pool.Exec(ctx, `INSERT INTO extraction_batches(profile_name,profile_version,model,status,provider_batch_id)
+	VALUES ('img',1,'mock','failed',NULL),('img',1,'mock','in_progress','missing'),('img',1,'mock','prepared','empty')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := db.New(pool)
+	if n, err := q.CountOpenExtractionBatches(ctx); err != nil || n != 2 {
+		t.Fatalf("open=%d: %v", n, err)
+	}
+	w := knowledge.NewBatchExtractionWorker(svc, &stage3FakeBatchClient{}, nil, knowledge.BatchWorkerConfig{})
+	if n, err := w.PollOnce(ctx); n != 3 || err == nil {
+		t.Fatalf("polled=%d: %v", n, err)
+	}
+	var closed int
+	if err := pool.QueryRow(ctx, `select count(*) from extraction_batches where imported_at is not null and status='failed'`).Scan(&closed); err != nil || closed != 2 {
+		t.Fatalf("closed=%d: %v", closed, err)
+	}
+}

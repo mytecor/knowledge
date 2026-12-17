@@ -159,6 +159,7 @@ const countOpenExtractionBatches = `-- name: CountOpenExtractionBatches :one
 SELECT COUNT(*)::int AS count
 FROM extraction_batches
 WHERE imported_at IS NULL
+  AND status NOT IN ('failed', 'expired', 'cancelled', 'imported')
 `
 
 func (q *Queries) CountOpenExtractionBatches(ctx context.Context) (int32, error) {
@@ -522,6 +523,36 @@ func (q *Queries) MarkExtractionBatchImported(ctx context.Context, arg MarkExtra
 		arg.LastError,
 	)
 	return err
+}
+
+const retryFailedBatchJobs = `-- name: RetryFailedBatchJobs :execrows
+WITH retried AS (
+    UPDATE extraction_jobs
+    SET status = CASE WHEN attempts < max_attempts THEN 'pending' ELSE 'failed' END,
+        locked_until = NULL,
+        next_run_at = now() + make_interval(secs => $3::double precision),
+        last_error = $1::text,
+        updated_at = now()
+    WHERE batch_id = $2::bigint AND status = 'batched'
+    RETURNING id
+)
+UPDATE extraction_batch_items
+SET status = 'failed', last_error = $1::text
+WHERE batch_id = $2::bigint AND job_id IN (SELECT id FROM retried)
+`
+
+type RetryFailedBatchJobsParams struct {
+	Reason       string  `json:"reason"`
+	ID           int64   `json:"id"`
+	DelaySeconds float64 `json:"delay_seconds"`
+}
+
+func (q *Queries) RetryFailedBatchJobs(ctx context.Context, arg RetryFailedBatchJobsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, retryFailedBatchJobs, arg.Reason, arg.ID, arg.DelaySeconds)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateExtractionBatchItemStatus = `-- name: UpdateExtractionBatchItemStatus :exec

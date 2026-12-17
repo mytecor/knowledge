@@ -181,25 +181,28 @@ func (w *BatchExtractionWorker) PollOnce(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, fmt.Errorf("list open extraction batches: %w", err)
 	}
-	processed := 0
-	for _, b := range batches {
-		processed++
+	var failures []error
+	for i, b := range batches {
+		if err := ctx.Err(); err != nil {
+			return i, err
+		}
+		var err error
 		switch b.Status {
 		case "collecting", "prepared", "uploaded":
-			if err := w.advanceBatch(ctx, b); err != nil {
-				return processed, err
-			}
+			err = w.advanceBatch(ctx, b)
 		case "submitted", "in_progress":
-			if err := w.pollSubmittedBatch(ctx, b); err != nil {
-				return processed, err
-			}
+			err = w.pollSubmittedBatch(ctx, b)
 		case "completed":
-			if err := w.importBatch(ctx, b, b.OutputFileID.String); err != nil {
-				return processed, err
-			}
+			err = w.importBatch(ctx, b, b.OutputFileID.String)
+		case "failed", "expired", "cancelled":
+			// A crash may have interrupted requeue after saving the terminal status.
+			err = w.requeueFailedBatch(ctx, b, b.LastError.String)
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("batch %d: %w", b.ID, err))
 		}
 	}
-	return processed, nil
+	return len(batches), errors.Join(failures...)
 }
 
 func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profileName string, profileVersion int32, cfg ProfileConfig) (db.ExtractionBatch, bool, error) {
@@ -304,7 +307,10 @@ func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profile
 	}
 
 	if itemCount == 0 {
-		// Commit job completions/failures if any were processed without batch items.
+		// Keep local job outcomes but never submit an empty batch.
+		if err := closeEmptyBatch(ctx, q, batch.ID); err != nil {
+			return db.ExtractionBatch{}, false, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return db.ExtractionBatch{}, false, fmt.Errorf("commit empty batch collect tx: %w", err)
 		}
@@ -386,6 +392,12 @@ func (w *BatchExtractionWorker) runLocalJSONRulesJobs(ctx context.Context, profi
 	return nil
 }
 
+func closeEmptyBatch(ctx context.Context, q *db.Queries, id int64) error {
+	return q.MarkExtractionBatchImported(ctx, db.MarkExtractionBatchImportedParams{
+		ID: id, Status: "failed", LastError: pgtype.Text{String: "no batch items to submit", Valid: true},
+	})
+}
+
 // advanceBatch drives a persisted batch through collecting -> prepared -> uploaded -> submitted.
 // Safe to re-run after crashes or 504 timeouts at any step.
 func (w *BatchExtractionWorker) advanceBatch(ctx context.Context, b db.ExtractionBatch) error {
@@ -412,6 +424,9 @@ func (w *BatchExtractionWorker) advanceBatch(ctx context.Context, b db.Extractio
 		items, err := w.svc.queries.ListExtractionBatchItems(ctx, b.ID)
 		if err != nil {
 			return fmt.Errorf("list items for batch %d: %w", b.ID, err)
+		}
+		if len(items) == 0 {
+			return closeEmptyBatch(ctx, w.svc.queries, b.ID)
 		}
 		lines := make([]llmclient.BatchRequestLine, 0, len(items))
 		for _, item := range items {
@@ -493,6 +508,7 @@ func (w *BatchExtractionWorker) pollSubmittedBatch(ctx context.Context, b db.Ext
 	case "completed":
 		return w.importBatch(ctx, b, st.OutputFileID)
 	case "failed", "expired", "cancelled":
+		b.Status = status
 		return w.requeueFailedBatch(ctx, b, fmt.Sprintf("provider batch %s", status))
 	default:
 		return w.svc.queries.UpdateExtractionBatchStatus(ctx, db.UpdateExtractionBatchStatusParams{
@@ -628,12 +644,18 @@ func (w *BatchExtractionWorker) failOrRetryItem(ctx context.Context, batchID int
 }
 
 func (w *BatchExtractionWorker) requeueFailedBatch(ctx context.Context, b db.ExtractionBatch, reason string) error {
-	items, err := w.svc.queries.ListExtractionBatchItems(ctx, b.ID)
+	// On recovery, never retry a job already moved to another batch.
+	n, err := w.svc.queries.RetryFailedBatchJobs(ctx, db.RetryFailedBatchJobsParams{
+		ID: b.ID, Reason: reason, DelaySeconds: w.cfg.RetryDelay.Seconds(),
+	})
 	if err != nil {
 		return err
 	}
-	for _, item := range items {
-		w.failOrRetryItem(ctx, b.ID, item, reason)
+	if w.metrics != nil {
+		for range n {
+			w.metrics.ObserveWorkerJob("batch_extract", "retried", 0)
+			w.metrics.IncWorkerError("batch_extract", "import")
+		}
 	}
 	return w.svc.queries.MarkExtractionBatchImported(ctx, db.MarkExtractionBatchImportedParams{
 		ID:        b.ID,
