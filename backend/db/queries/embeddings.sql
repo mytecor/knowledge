@@ -8,13 +8,16 @@ SET dims = EXCLUDED.dims,
 RETURNING id, target_kind, document_id, document_fact_id, content_hash, model, dims, text_hash, created_at;
 
 -- name: SearchFactEmbeddings :many
-WITH matched_texts AS MATERIALIZED (
+WITH qv AS MATERIALIZED (
+    SELECT sqlc.arg(query_vector)::text::halfvec AS vec
+),
+matched_texts AS MATERIALIZED (
     SELECT c.text_hash,
-           (1.0 - (c.embedding <=> sqlc.arg(query_vector)::text::halfvec))::float8 AS similarity
+           (1.0 - (c.embedding <=> (SELECT vec FROM qv)))::float8 AS similarity
     FROM fact_embedding_cache c
     WHERE c.model = sqlc.arg(model)
       AND c.dims = sqlc.arg(dims)
-      AND (1.0 - (c.embedding <=> sqlc.arg(query_vector)::text::halfvec)) >= sqlc.arg(min_similarity)::float8
+      AND (c.embedding <=> (SELECT vec FROM qv)) <= (1.0 - sqlc.arg(min_similarity)::float8)
 )
 SELECT e.document_id,
        e.document_fact_id,
@@ -41,14 +44,17 @@ ORDER BY mt.similarity DESC, e.document_fact_id ASC
 LIMIT sqlc.arg(row_limit);
 
 -- name: SearchFactEmbeddings768 :many
-WITH nearest_texts AS (
+WITH qv AS MATERIALIZED (
+    SELECT sqlc.arg(query_vector)::text::halfvec(768) AS vec
+),
+nearest_texts AS (
     SELECT c.text_hash,
-           (1.0 - (c.embedding::halfvec(768) <=> sqlc.arg(query_vector)::text::halfvec(768)))::float8 AS similarity
+           (1.0 - (c.embedding::halfvec(768) <=> (SELECT vec FROM qv)))::float8 AS similarity
     FROM fact_embedding_cache c
     WHERE c.model = sqlc.arg(model)
       AND c.dims = 768
-      AND (1.0 - (c.embedding::halfvec(768) <=> sqlc.arg(query_vector)::text::halfvec(768))) >= sqlc.arg(min_similarity)::float8
-    ORDER BY c.embedding::halfvec(768) <=> sqlc.arg(query_vector)::text::halfvec(768)
+      AND (c.embedding::halfvec(768) <=> (SELECT vec FROM qv)) <= (1.0 - sqlc.arg(min_similarity)::float8)
+    ORDER BY c.embedding::halfvec(768) <=> (SELECT vec FROM qv)
     LIMIT sqlc.arg(row_limit)
 )
 SELECT e.document_id,
@@ -76,7 +82,10 @@ ORDER BY nt.similarity DESC, e.document_fact_id ASC
 LIMIT sqlc.arg(row_limit);
 
 -- name: SearchFactEmbeddingsForSmallCandidates :many
-WITH doc_embs AS MATERIALIZED (
+WITH qv AS MATERIALIZED (
+    SELECT sqlc.arg(query_vector)::text::halfvec AS vec
+),
+doc_embs AS MATERIALIZED (
     SELECT e.document_id,
            e.document_fact_id,
            e.text_hash
@@ -93,13 +102,13 @@ unique_hashes AS MATERIALIZED (
 ),
 matched_texts AS MATERIALIZED (
     SELECT c.text_hash,
-           (1.0 - (c.embedding <=> sqlc.arg(query_vector)::text::halfvec))::float8 AS similarity
+           (1.0 - (c.embedding <=> (SELECT vec FROM qv)))::float8 AS similarity
     FROM unique_hashes uh
     JOIN fact_embedding_cache c
       ON c.model = sqlc.arg(model)
      AND c.dims = sqlc.arg(dims)
      AND c.text_hash = uh.text_hash
-    WHERE (1.0 - (c.embedding <=> sqlc.arg(query_vector)::text::halfvec)) >= sqlc.arg(min_similarity)::float8
+    WHERE (c.embedding <=> (SELECT vec FROM qv)) <= (1.0 - sqlc.arg(min_similarity)::float8)
 )
 SELECT de.document_id,
        de.document_fact_id,
@@ -120,36 +129,57 @@ WHERE (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::
   );
 
 -- name: SearchFactEmbeddingsForDocuments :many
-WITH matched_texts AS MATERIALIZED (
+WITH qv AS MATERIALIZED (
+    SELECT sqlc.arg(query_vector)::text::halfvec AS vec
+),
+matched_texts AS MATERIALIZED (
     SELECT c.text_hash,
-           (1.0 - (c.embedding <=> sqlc.arg(query_vector)::text::halfvec))::float8 AS similarity
+           (1.0 - (c.embedding <=> (SELECT vec FROM qv)))::float8 AS similarity
     FROM fact_embedding_cache c
     WHERE c.model = sqlc.arg(model)
       AND c.dims = sqlc.arg(dims)
-      AND (1.0 - (c.embedding <=> sqlc.arg(query_vector)::text::halfvec)) >= sqlc.arg(min_similarity)::float8
+      AND (c.embedding <=> (SELECT vec FROM qv)) <= (1.0 - sqlc.arg(min_similarity)::float8)
+),
+matched_embs AS MATERIALIZED (
+    SELECT e.document_id,
+           e.document_fact_id,
+           mt.similarity
+    FROM matched_texts mt
+    JOIN embeddings e
+      ON e.target_kind = 'fact'
+     AND e.model = sqlc.arg(model)
+     AND e.dims = sqlc.arg(dims)
+     AND e.text_hash = mt.text_hash
+     AND e.document_id = ANY(sqlc.arg(document_ids)::text[])
+),
+best_per_doc AS MATERIALIZED (
+    SELECT DISTINCT ON (me.document_id, df.polarity)
+           me.document_id,
+           me.document_fact_id,
+           df.fact_key,
+           df.polarity,
+           df.value_text,
+           me.similarity
+    FROM matched_embs me
+    JOIN document_facts df ON df.id = me.document_fact_id
+    WHERE (sqlc.narg(fact_keys)::text[] IS NULL OR df.fact_key = ANY(sqlc.narg(fact_keys)::text[]))
+      AND (sqlc.arg(fact_key_prefix)::text = '' OR df.fact_key LIKE sqlc.arg(fact_key_prefix)::text || '%')
+      AND (
+          (sqlc.narg(as_of)::timestamptz IS NULL AND df.valid_to IS NULL)
+          OR (sqlc.narg(as_of)::timestamptz IS NOT NULL AND df.valid_from <= sqlc.narg(as_of)::timestamptz AND (df.valid_to IS NULL OR df.valid_to > sqlc.narg(as_of)::timestamptz))
+      )
+    ORDER BY me.document_id, df.polarity, me.similarity DESC, me.document_fact_id ASC
 )
-SELECT e.document_id,
-       e.document_fact_id,
-       df.fact_key,
-       df.polarity,
-       df.value_text,
-       mt.similarity
-FROM matched_texts mt
-JOIN embeddings e
-  ON e.target_kind = 'fact'
- AND e.model = sqlc.arg(model)
- AND e.dims = sqlc.arg(dims)
- AND e.text_hash = mt.text_hash
- AND e.document_id = ANY(sqlc.arg(document_ids)::text[])
-JOIN document_facts df ON df.id = e.document_fact_id
-JOIN documents d ON d.id = e.document_id
+SELECT b.document_id,
+       b.document_fact_id,
+       b.fact_key,
+       b.polarity,
+       b.value_text,
+       b.similarity
+FROM best_per_doc b
+JOIN documents d ON d.id = b.document_id
 WHERE (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::text[]))
-  AND (sqlc.narg(fact_keys)::text[] IS NULL OR df.fact_key = ANY(sqlc.narg(fact_keys)::text[]))
-  AND (sqlc.arg(fact_key_prefix)::text = '' OR df.fact_key LIKE sqlc.arg(fact_key_prefix)::text || '%')
-  AND (
-      (sqlc.narg(as_of)::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
-      OR (sqlc.narg(as_of)::timestamptz IS NOT NULL AND df.valid_from <= sqlc.narg(as_of)::timestamptz AND (df.valid_to IS NULL OR df.valid_to > sqlc.narg(as_of)::timestamptz))
-  );
+  AND (sqlc.narg(as_of)::timestamptz IS NOT NULL OR d.deleted_at IS NULL);
 
 -- name: GetQueryEmbeddingCache :one
 SELECT embedding::text AS vector_text
