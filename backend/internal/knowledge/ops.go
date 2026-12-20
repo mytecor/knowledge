@@ -244,11 +244,13 @@ func (s *Service) GetBatch(ctx context.Context, id int64, includeRequests bool) 
 	items := make([]BatchItemView, 0, len(itemRows))
 	for _, it := range itemRows {
 		iv := BatchItemView{
-			BatchID:     it.BatchID,
-			CustomID:    it.CustomID,
-			JobID:       it.JobID,
-			ContentHash: it.ContentHash,
-			Status:      it.Status,
+			RepresentativeID: it.RepresentativeID.String,
+			ReusedHash:       it.ReusedHash.String,
+			BatchID:          it.BatchID,
+			CustomID:         it.CustomID,
+			JobID:            it.JobID,
+			ContentHash:      it.ContentHash,
+			Status:           it.Status,
 		}
 		if it.DocumentID.Valid {
 			v := it.DocumentID.String

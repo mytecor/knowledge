@@ -118,6 +118,15 @@ Supported profile extractors (configured via `extraction_profiles.config.extract
 
 Profiles can optionally scope applicability via `config.sources`, `config.roles`, and `config.mime_types` (enforced consistently during `IngestRevision`, `BackfillProfile`, and broadcast `ApplyContentExtraction`). `extract_facts` jobs are deduplicated by `(content_hash, profile_name, profile_version)` and broadcast their results to all active matching documents referencing that `content_hash`.
 
+Two optional profile settings control batch collection.
+
+- `prefer_new_documents` selects the newest documents by first ingestion time, reserving roughly one fifth of a batch for the oldest ready jobs. Single-item batches prefer the newest document. Both selections respect retry delays, attempt limits and row locks. Profiles without the flag retain FIFO ordering.
+- `image_dedup_cosine` enables visual matching for batch VLM jobs. Zero disables matching. Values from 0.95 to 1 specify minimum cosine similarity. The worker uses the worker gateway's multimodal `embedding` route, canonical media references and a separate 768-dimensional cache. The encoder budget is 20 seconds per batch. The cache namespace must change when the image space changes.
+
+The worker groups direct matches before upload. It also searches the eight nearest cached vectors for a previous extraction with the same profile and version. Reuse across revisions and reuse of prior results require an additional 32×32 RGB comparison (RMS difference at most 5 on a 0–255 scale, 10-second verification budget). Missing vectors or failed visual checks leave images eligible for normal extraction. This is approximate matching and can miss duplicates or merge similar views.
+
+The worker saves `representative_id` or `reused_hash` with the prepared state. It applies results separately to each content hash through the usual revision and evidence checks. A failed representative puts its dependent items through the same retry handling. A batch served entirely from cache skips file upload and submission. The batch detail API exposes both fields for auditing.
+
 Fact embeddings (`embed_fact`) reuse cached vectors from `fact_embedding_cache` by `(model, dims, text_hash)`, deduplicate identical texts within each batch, and emit `embeddings.updated` events per affected document. Document snapshots report per-kind extraction and embedding readiness via `processing`.
 
 All completed extractions (including 0-fact results) are cached in `content_extractions`. When a newer version of the same profile is applied to a `(document_id, content_hash)`, previous-version evidences are revoked and unsupported facts are closed (`profile_superseded`) atomically inside `ApplyContentExtraction` (zero-downtime replacement).

@@ -11,8 +11,90 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const batchImageInputs = `-- name: BatchImageInputs :many
+SELECT bi.custom_id, bi.content_hash, bi.revision_id, c.media_ref, c.mime_type, ec.embedding
+FROM extraction_batch_items bi
+JOIN contents c ON c.content_hash = bi.content_hash
+LEFT JOIN image_embedding_cache ec
+  ON ec.content_hash = bi.content_hash AND ec.model = $1
+WHERE bi.batch_id = $2
+  AND bi.revision_id IS NOT NULL AND c.kind = 'image'
+ORDER BY bi.job_id
+`
+
+type BatchImageInputsParams struct {
+	Model   string `json:"model"`
+	BatchID int64  `json:"batch_id"`
+}
+
+type BatchImageInputsRow struct {
+	CustomID    string      `json:"custom_id"`
+	ContentHash string      `json:"content_hash"`
+	RevisionID  pgtype.Int8 `json:"revision_id"`
+	MediaRef    pgtype.Text `json:"media_ref"`
+	MimeType    string      `json:"mime_type"`
+	Embedding   []float32   `json:"embedding"`
+}
+
+func (q *Queries) BatchImageInputs(ctx context.Context, arg BatchImageInputsParams) ([]BatchImageInputsRow, error) {
+	rows, err := q.db.Query(ctx, batchImageInputs, arg.Model, arg.BatchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []BatchImageInputsRow{}
+	for rows.Next() {
+		var i BatchImageInputsRow
+		if err := rows.Scan(
+			&i.CustomID,
+			&i.ContentHash,
+			&i.RevisionID,
+			&i.MediaRef,
+			&i.MimeType,
+			&i.Embedding,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const cacheImageEmbedding = `-- name: CacheImageEmbedding :exec
+INSERT INTO image_embedding_cache(content_hash, model, embedding)
+VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
+`
+
+type CacheImageEmbeddingParams struct {
+	ContentHash string    `json:"content_hash"`
+	Model       string    `json:"model"`
+	Embedding   []float32 `json:"embedding"`
+}
+
+func (q *Queries) CacheImageEmbedding(ctx context.Context, arg CacheImageEmbeddingParams) error {
+	_, err := q.db.Exec(ctx, cacheImageEmbedding, arg.ContentHash, arg.Model, arg.Embedding)
+	return err
+}
+
 const claimBatchCandidateJobs = `-- name: ClaimBatchCandidateJobs :many
-WITH candidates AS (
+WITH recent AS (
+    SELECT ej.id
+    FROM extraction_jobs ej
+    JOIN documents d ON d.id = ej.document_id
+    WHERE ej.status = 'pending'
+      AND ej.next_run_at <= now()
+      AND ej.attempts < ej.max_attempts
+      AND ej.job_kind = 'extract_facts'
+      AND ej.profile_name = $1
+      AND ej.profile_version = $2
+      AND d.deleted_at IS NULL
+    ORDER BY d.created_at DESC, d.id, ej.next_run_at, ej.id
+    LIMIT $4::int
+    FOR UPDATE OF ej SKIP LOCKED
+), oldest AS (
     SELECT ej.id
     FROM extraction_jobs ej
     WHERE ej.status = 'pending'
@@ -21,14 +103,17 @@ WITH candidates AS (
       AND ej.job_kind = 'extract_facts'
       AND ej.profile_name = $1
       AND ej.profile_version = $2
-    ORDER BY ej.next_run_at ASC, ej.id ASC
-    FOR UPDATE SKIP LOCKED
-    LIMIT $3
+      AND NOT EXISTS (SELECT 1 FROM recent r WHERE r.id = ej.id)
+    ORDER BY ej.next_run_at, ej.id
+    LIMIT ($5::int - (SELECT count(*) FROM recent))
+    FOR UPDATE OF ej SKIP LOCKED
+), candidates AS (
+    SELECT id FROM recent UNION ALL SELECT id FROM oldest
 )
 UPDATE extraction_jobs j
 SET status = 'batched',
     attempts = j.attempts + 1,
-    batch_id = $4,
+    batch_id = $3,
     locked_until = NULL,
     updated_at = now()
 FROM candidates
@@ -40,8 +125,9 @@ RETURNING j.id, j.job_kind, j.content_hash, j.document_id, j.revision_id,
 type ClaimBatchCandidateJobsParams struct {
 	ProfileName    string      `json:"profile_name"`
 	ProfileVersion int32       `json:"profile_version"`
-	Limit          int32       `json:"limit"`
 	BatchID        pgtype.Int8 `json:"batch_id"`
+	RecentLimit    int32       `json:"recent_limit"`
+	BatchSize      int32       `json:"batch_size"`
 }
 
 type ClaimBatchCandidateJobsRow struct {
@@ -56,12 +142,15 @@ type ClaimBatchCandidateJobsRow struct {
 	MaxAttempts    int32       `json:"max_attempts"`
 }
 
+// Select a bounded newest-first share. Fill all remaining slots in ready order,
+// including when there are too few recent jobs. Lock jobs only, never documents.
 func (q *Queries) ClaimBatchCandidateJobs(ctx context.Context, arg ClaimBatchCandidateJobsParams) ([]ClaimBatchCandidateJobsRow, error) {
 	rows, err := q.db.Query(ctx, claimBatchCandidateJobs,
 		arg.ProfileName,
 		arg.ProfileVersion,
-		arg.Limit,
 		arg.BatchID,
+		arg.RecentLimit,
+		arg.BatchSize,
 	)
 	if err != nil {
 		return nil, err
@@ -295,7 +384,7 @@ func (q *Queries) ListDistinctPendingBatchProfiles(ctx context.Context) ([]ListD
 
 const listExtractionBatchItems = `-- name: ListExtractionBatchItems :many
 SELECT batch_id, custom_id, job_id, content_hash, document_id, revision_id,
-       request_body, status, last_error
+       request_body, status, last_error, representative_id, reused_hash
 FROM extraction_batch_items
 WHERE batch_id = $1
 ORDER BY custom_id::int ASC
@@ -320,6 +409,8 @@ func (q *Queries) ListExtractionBatchItems(ctx context.Context, batchID int64) (
 			&i.RequestBody,
 			&i.Status,
 			&i.LastError,
+			&i.RepresentativeID,
+			&i.ReusedHash,
 		); err != nil {
 			return nil, err
 		}
@@ -525,6 +616,75 @@ func (q *Queries) MarkExtractionBatchImported(ctx context.Context, arg MarkExtra
 	return err
 }
 
+const nearestExtractedImages = `-- name: NearestExtractedImages :many
+SELECT bi.custom_id, nearest.content_hash, c.media_ref
+FROM extraction_batch_items bi
+JOIN image_embedding_cache src ON src.content_hash = bi.content_hash AND src.model = $1
+JOIN LATERAL (
+    SELECT n.content_hash
+    FROM (
+        SELECT dst.content_hash, (dst.embedding::vector(768) <=> src.embedding::vector(768)) AS distance
+        FROM image_embedding_cache dst
+        WHERE dst.model = src.model AND dst.content_hash <> src.content_hash
+        ORDER BY dst.embedding::vector(768) <=> src.embedding::vector(768)
+        LIMIT 8
+    ) n
+    JOIN content_extractions e ON e.content_hash = n.content_hash
+    WHERE n.distance <= 1 - $2::float8
+      AND e.profile_name = $3 AND e.profile_version = $4
+      AND e.fact_count > 0
+      AND NOT EXISTS (
+          SELECT 1 FROM extraction_batch_items a
+          WHERE a.content_hash = n.content_hash AND (a.representative_id IS NOT NULL OR a.reused_hash IS NOT NULL)
+      )
+    ORDER BY n.distance, n.content_hash LIMIT 1
+) nearest ON true
+JOIN contents c ON c.content_hash = nearest.content_hash AND c.kind = 'image'
+WHERE bi.batch_id = $5
+`
+
+type NearestExtractedImagesParams struct {
+	Model          string  `json:"model"`
+	Threshold      float64 `json:"threshold"`
+	ProfileName    string  `json:"profile_name"`
+	ProfileVersion int32   `json:"profile_version"`
+	BatchID        int64   `json:"batch_id"`
+}
+
+type NearestExtractedImagesRow struct {
+	CustomID    string      `json:"custom_id"`
+	ContentHash string      `json:"content_hash"`
+	MediaRef    pgtype.Text `json:"media_ref"`
+}
+
+// Only direct, successful extractions from this exact profile are reusable.
+// Exclude aliases to prevent similarity drift over successive batches.
+func (q *Queries) NearestExtractedImages(ctx context.Context, arg NearestExtractedImagesParams) ([]NearestExtractedImagesRow, error) {
+	rows, err := q.db.Query(ctx, nearestExtractedImages,
+		arg.Model,
+		arg.Threshold,
+		arg.ProfileName,
+		arg.ProfileVersion,
+		arg.BatchID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []NearestExtractedImagesRow{}
+	for rows.Next() {
+		var i NearestExtractedImagesRow
+		if err := rows.Scan(&i.CustomID, &i.ContentHash, &i.MediaRef); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const retryFailedBatchJobs = `-- name: RetryFailedBatchJobs :execrows
 WITH retried AS (
     UPDATE extraction_jobs
@@ -555,6 +715,28 @@ func (q *Queries) RetryFailedBatchJobs(ctx context.Context, arg RetryFailedBatch
 	return result.RowsAffected(), nil
 }
 
+const setBatchImageRepresentative = `-- name: SetBatchImageRepresentative :exec
+UPDATE extraction_batch_items SET representative_id = $3, reused_hash = $4
+WHERE batch_id = $1 AND custom_id = $2
+`
+
+type SetBatchImageRepresentativeParams struct {
+	BatchID          int64       `json:"batch_id"`
+	CustomID         string      `json:"custom_id"`
+	RepresentativeID pgtype.Text `json:"representative_id"`
+	ReusedHash       pgtype.Text `json:"reused_hash"`
+}
+
+func (q *Queries) SetBatchImageRepresentative(ctx context.Context, arg SetBatchImageRepresentativeParams) error {
+	_, err := q.db.Exec(ctx, setBatchImageRepresentative,
+		arg.BatchID,
+		arg.CustomID,
+		arg.RepresentativeID,
+		arg.ReusedHash,
+	)
+	return err
+}
+
 const updateExtractionBatchItemStatus = `-- name: UpdateExtractionBatchItemStatus :exec
 UPDATE extraction_batch_items
 SET status = $3,
@@ -579,14 +761,14 @@ func (q *Queries) UpdateExtractionBatchItemStatus(ctx context.Context, arg Updat
 	return err
 }
 
-const updateExtractionBatchPrepared = `-- name: UpdateExtractionBatchPrepared :exec
+const updateExtractionBatchPrepared = `-- name: UpdateExtractionBatchPrepared :execrows
 UPDATE extraction_batches
 SET provider_batch_id = $2,
     model = $3,
     status = 'prepared',
     last_error = NULL,
     updated_at = now()
-WHERE id = $1
+WHERE id = $1 AND status = 'collecting'
 `
 
 type UpdateExtractionBatchPreparedParams struct {
@@ -595,9 +777,12 @@ type UpdateExtractionBatchPreparedParams struct {
 	Model           string      `json:"model"`
 }
 
-func (q *Queries) UpdateExtractionBatchPrepared(ctx context.Context, arg UpdateExtractionBatchPreparedParams) error {
-	_, err := q.db.Exec(ctx, updateExtractionBatchPrepared, arg.ID, arg.ProviderBatchID, arg.Model)
-	return err
+func (q *Queries) UpdateExtractionBatchPrepared(ctx context.Context, arg UpdateExtractionBatchPreparedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateExtractionBatchPrepared, arg.ID, arg.ProviderBatchID, arg.Model)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateExtractionBatchStatus = `-- name: UpdateExtractionBatchStatus :exec

@@ -1501,19 +1501,7 @@ func (s *Service) applyDeterministicFactTx(ctx context.Context, q *db.Queries, d
 	return nil
 }
 
-func (s *Service) materializeContentFactToDocumentTx(ctx context.Context, q *db.Queries, docID string, revID int64, cf db.ContentFact) (bool, error) {
-	suppressed, err := q.IsDocumentFactSuppressed(ctx, db.IsDocumentFactSuppressedParams{
-		DocumentID:       docID,
-		FactKey:          cf.FactKey,
-		ValueFingerprint: pgtype.Text{String: cf.ValueFingerprint, Valid: true},
-	})
-	if err != nil {
-		return false, fmt.Errorf("check fact suppression: %w", err)
-	}
-	if suppressed {
-		return false, nil
-	}
-
+func inputFromContentFact(cf db.ContentFact) FactInput {
 	f := FactInput{
 		ContentHash: cf.ContentHash,
 		FactKey:     cf.FactKey,
@@ -1543,6 +1531,23 @@ func (s *Service) materializeContentFactToDocumentTx(ctx context.Context, q *db.
 		f.Excerpt = cf.Excerpt.String
 	}
 
+	return f
+}
+
+func (s *Service) materializeContentFactToDocumentTx(ctx context.Context, q *db.Queries, docID string, revID int64, cf db.ContentFact) (bool, error) {
+	suppressed, err := q.IsDocumentFactSuppressed(ctx, db.IsDocumentFactSuppressedParams{
+		DocumentID:       docID,
+		FactKey:          cf.FactKey,
+		ValueFingerprint: pgtype.Text{String: cf.ValueFingerprint, Valid: true},
+	})
+	if err != nil {
+		return false, fmt.Errorf("check fact suppression: %w", err)
+	}
+	if suppressed {
+		return false, nil
+	}
+
+	f := inputFromContentFact(cf)
 	df, err := upsertActiveDocumentFactTx(ctx, q, docID, f)
 	if err != nil {
 		return false, err

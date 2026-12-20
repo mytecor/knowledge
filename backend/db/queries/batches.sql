@@ -1,5 +1,21 @@
 -- name: ClaimBatchCandidateJobs :many
-WITH candidates AS (
+-- Select a bounded newest-first share. Fill all remaining slots in ready order,
+-- including when there are too few recent jobs. Lock jobs only, never documents.
+WITH recent AS (
+    SELECT ej.id
+    FROM extraction_jobs ej
+    JOIN documents d ON d.id = ej.document_id
+    WHERE ej.status = 'pending'
+      AND ej.next_run_at <= now()
+      AND ej.attempts < ej.max_attempts
+      AND ej.job_kind = 'extract_facts'
+      AND ej.profile_name = $1
+      AND ej.profile_version = $2
+      AND d.deleted_at IS NULL
+    ORDER BY d.created_at DESC, d.id, ej.next_run_at, ej.id
+    LIMIT sqlc.arg(recent_limit)::int
+    FOR UPDATE OF ej SKIP LOCKED
+), oldest AS (
     SELECT ej.id
     FROM extraction_jobs ej
     WHERE ej.status = 'pending'
@@ -8,14 +24,17 @@ WITH candidates AS (
       AND ej.job_kind = 'extract_facts'
       AND ej.profile_name = $1
       AND ej.profile_version = $2
-    ORDER BY ej.next_run_at ASC, ej.id ASC
-    FOR UPDATE SKIP LOCKED
-    LIMIT $3
+      AND NOT EXISTS (SELECT 1 FROM recent r WHERE r.id = ej.id)
+    ORDER BY ej.next_run_at, ej.id
+    LIMIT (sqlc.arg(batch_size)::int - (SELECT count(*) FROM recent))
+    FOR UPDATE OF ej SKIP LOCKED
+), candidates AS (
+    SELECT id FROM recent UNION ALL SELECT id FROM oldest
 )
 UPDATE extraction_jobs j
 SET status = 'batched',
     attempts = j.attempts + 1,
-    batch_id = $4,
+    batch_id = $3,
     locked_until = NULL,
     updated_at = now()
 FROM candidates
@@ -33,14 +52,14 @@ RETURNING id, provider_batch_id, input_file_id, output_file_id, profile_name, pr
 INSERT INTO extraction_batch_items (batch_id, custom_id, job_id, content_hash, document_id, revision_id, request_body)
 VALUES ($1, $2, $3, $4, $5, $6, $7);
 
--- name: UpdateExtractionBatchPrepared :exec
+-- name: UpdateExtractionBatchPrepared :execrows
 UPDATE extraction_batches
 SET provider_batch_id = $2,
     model = $3,
     status = 'prepared',
     last_error = NULL,
     updated_at = now()
-WHERE id = $1;
+WHERE id = $1 AND status = 'collecting';
 
 -- name: UpdateExtractionBatchUploaded :exec
 UPDATE extraction_batches
@@ -85,7 +104,7 @@ LIMIT $1;
 
 -- name: ListExtractionBatchItems :many
 SELECT batch_id, custom_id, job_id, content_hash, document_id, revision_id,
-       request_body, status, last_error
+       request_body, status, last_error, representative_id, reused_hash
 FROM extraction_batch_items
 WHERE batch_id = $1
 ORDER BY custom_id::int ASC;
@@ -173,3 +192,49 @@ WITH retried AS (
 UPDATE extraction_batch_items
 SET status = 'failed', last_error = sqlc.arg('reason')::text
 WHERE batch_id = sqlc.arg('id')::bigint AND job_id IN (SELECT id FROM retried);
+
+-- name: BatchImageInputs :many
+SELECT bi.custom_id, bi.content_hash, bi.revision_id, c.media_ref, c.mime_type, ec.embedding
+FROM extraction_batch_items bi
+JOIN contents c ON c.content_hash = bi.content_hash
+LEFT JOIN image_embedding_cache ec
+  ON ec.content_hash = bi.content_hash AND ec.model = sqlc.arg(model)
+WHERE bi.batch_id = sqlc.arg(batch_id)
+  AND bi.revision_id IS NOT NULL AND c.kind = 'image'
+ORDER BY bi.job_id;
+
+-- name: CacheImageEmbedding :exec
+INSERT INTO image_embedding_cache(content_hash, model, embedding)
+VALUES ($1, $2, $3) ON CONFLICT DO NOTHING;
+
+-- name: SetBatchImageRepresentative :exec
+UPDATE extraction_batch_items SET representative_id = $3, reused_hash = $4
+WHERE batch_id = $1 AND custom_id = $2;
+
+-- name: NearestExtractedImages :many
+-- Only direct, successful extractions from this exact profile are reusable.
+-- Exclude aliases to prevent similarity drift over successive batches.
+SELECT bi.custom_id, nearest.content_hash, c.media_ref
+FROM extraction_batch_items bi
+JOIN image_embedding_cache src ON src.content_hash = bi.content_hash AND src.model = sqlc.arg(model)
+JOIN LATERAL (
+    SELECT n.content_hash
+    FROM (
+        SELECT dst.content_hash, (dst.embedding::vector(768) <=> src.embedding::vector(768)) AS distance
+        FROM image_embedding_cache dst
+        WHERE dst.model = src.model AND dst.content_hash <> src.content_hash
+        ORDER BY dst.embedding::vector(768) <=> src.embedding::vector(768)
+        LIMIT 8
+    ) n
+    JOIN content_extractions e ON e.content_hash = n.content_hash
+    WHERE n.distance <= 1 - sqlc.arg(threshold)::float8
+      AND e.profile_name = sqlc.arg(profile_name) AND e.profile_version = sqlc.arg(profile_version)
+      AND e.fact_count > 0
+      AND NOT EXISTS (
+          SELECT 1 FROM extraction_batch_items a
+          WHERE a.content_hash = n.content_hash AND (a.representative_id IS NOT NULL OR a.reused_hash IS NOT NULL)
+      )
+    ORDER BY n.distance, n.content_hash LIMIT 1
+) nearest ON true
+JOIN contents c ON c.content_hash = nearest.content_hash AND c.kind = 'image'
+WHERE bi.batch_id = sqlc.arg(batch_id);

@@ -109,6 +109,14 @@ func (w *BatchExtractionWorker) Run(ctx context.Context) {
 	}
 }
 
+// Leave at least one FIFO slot when possible, including for small batches.
+func recentShare(cfg ProfileConfig, size int32) int32 {
+	if !cfg.PreferNewDocuments {
+		return 0
+	}
+	return max(1, size-max(1, size/5))
+}
+
 // CollectOnce groups ready pending extraction_jobs by profile into durable extraction_batches
 // and advances each new batch through prepare -> upload -> submit.
 func (w *BatchExtractionWorker) CollectOnce(ctx context.Context) (int, error) {
@@ -235,7 +243,8 @@ func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profile
 	jobs, err := q.ClaimBatchCandidateJobs(ctx, db.ClaimBatchCandidateJobsParams{
 		ProfileName:    profileName,
 		ProfileVersion: profileVersion,
-		Limit:          w.cfg.MaxBatchSize,
+		BatchSize:      w.cfg.MaxBatchSize,
+		RecentLimit:    recentShare(cfg, w.cfg.MaxBatchSize),
 		BatchID:        pgtype.Int8{Int64: batch.ID, Valid: true},
 	})
 	if err != nil {
@@ -326,7 +335,8 @@ func (w *BatchExtractionWorker) runLocalJSONRulesJobs(ctx context.Context, profi
 	jobs, err := w.svc.queries.ClaimBatchCandidateJobs(ctx, db.ClaimBatchCandidateJobsParams{
 		ProfileName:    profileName,
 		ProfileVersion: profileVersion,
-		Limit:          w.cfg.MaxBatchSize,
+		BatchSize:      w.cfg.MaxBatchSize,
+		RecentLimit:    recentShare(cfg, w.cfg.MaxBatchSize),
 		BatchID:        pgtype.Int8{},
 	})
 	if err != nil {
@@ -403,16 +413,39 @@ func closeEmptyBatch(ctx context.Context, q *db.Queries, id int64) error {
 func (w *BatchExtractionWorker) advanceBatch(ctx context.Context, b db.ExtractionBatch) error {
 	// Step 1: Prepare workspace ID & resolved model.
 	if b.Status == "collecting" {
+		matches, err := w.planImageBatch(ctx, b)
+		if err != nil {
+			return fmt.Errorf("plan image batch %d: %w", b.ID, err)
+		}
 		prep, err := w.client.PrepareBatch(ctx, b.Model)
 		if err != nil {
 			return fmt.Errorf("prepare batch %d: %w", b.ID, err)
 		}
-		if err := w.svc.queries.UpdateExtractionBatchPrepared(ctx, db.UpdateExtractionBatchPreparedParams{
+		// Persist the mapping and prepared state atomically before any upload.
+		tx, err := w.svc.pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback(ctx)
+		q := w.svc.queries.WithTx(tx)
+		changed, err := q.UpdateExtractionBatchPrepared(ctx, db.UpdateExtractionBatchPreparedParams{
 			ID:              b.ID,
 			ProviderBatchID: pgtype.Text{String: prep.ID, Valid: true},
 			Model:           prep.Model,
-		}); err != nil {
+		})
+		if err != nil {
 			return fmt.Errorf("save prepared batch %d: %w", b.ID, err)
+		}
+		if changed == 0 {
+			return nil // Another collector has already saved its plan.
+		}
+		for _, match := range matches {
+			if err := q.SetBatchImageRepresentative(ctx, match); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return err
 		}
 		b.ProviderBatchID = pgtype.Text{String: prep.ID, Valid: true}
 		b.Model = prep.Model
@@ -430,6 +463,15 @@ func (w *BatchExtractionWorker) advanceBatch(ctx context.Context, b db.Extractio
 		}
 		lines := make([]llmclient.BatchRequestLine, 0, len(items))
 		for _, item := range items {
+			if item.Status != "pending" || item.RepresentativeID.Valid {
+				continue
+			}
+			if item.ReusedHash.Valid {
+				if err := w.applyCachedImage(ctx, b, item); err != nil {
+					return fmt.Errorf("apply cached image in batch %d: %w", b.ID, err)
+				}
+				continue
+			}
 			var body map[string]any
 			if err := json.Unmarshal(item.RequestBody, &body); err != nil {
 				return fmt.Errorf("unmarshal request body for batch %d item %s: %w", b.ID, item.CustomID, err)
@@ -441,6 +483,9 @@ func (w *BatchExtractionWorker) advanceBatch(ctx context.Context, b db.Extractio
 				URL:      "/v1/chat/completions",
 				Body:     body,
 			})
+		}
+		if len(lines) == 0 {
+			return w.svc.queries.MarkExtractionBatchImported(ctx, db.MarkExtractionBatchImportedParams{ID: b.ID, Status: "imported"})
 		}
 		fileID, err := w.client.UploadBatchFile(ctx, b.ProviderBatchID.String, lines)
 		if err != nil {
@@ -551,7 +596,14 @@ func (w *BatchExtractionWorker) importBatch(ctx context.Context, b db.Extraction
 	}
 
 	for _, item := range items {
-		line, ok := byCustomID[item.CustomID]
+		if item.Status != "pending" {
+			continue
+		}
+		id := item.CustomID
+		if item.RepresentativeID.Valid {
+			id = item.RepresentativeID.String
+		}
+		line, ok := byCustomID[id]
 		if !ok {
 			w.failOrRetryItem(ctx, b.ID, item, "missing item in batch output")
 			continue

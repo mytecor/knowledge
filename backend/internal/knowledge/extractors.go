@@ -20,6 +20,8 @@ const (
 
 // ProfileConfig is the expected JSON config inside extraction_profiles.config.
 type ProfileConfig struct {
+	PreferNewDocuments     bool       `json:"prefer_new_documents,omitempty"`
+	ImageDedupCosine       float64    `json:"image_dedup_cosine,omitempty"`
 	Extractor              string     `json:"extractor"`                // "llm" (default) | "vlm" | "json_rules"
 	ExecutionMode          string     `json:"execution_mode,omitempty"` // "" (inherit) | "sync" | "batch"
 	Sources                []string   `json:"sources,omitempty"`
@@ -146,6 +148,9 @@ func ParseProfileConfig(raw json.RawMessage) (ProfileConfig, error) {
 	}
 	if em := strings.ToLower(strings.TrimSpace(cfg.ExecutionMode)); em != "" && em != "sync" && em != "batch" {
 		return ProfileConfig{}, fmt.Errorf("%w: invalid execution_mode %q (expected sync or batch)", ErrInvalidInput, cfg.ExecutionMode)
+	}
+	if cfg.ImageDedupCosine != 0 && (cfg.NormalizedExtractor() != ExtractorVLM || cfg.ImageDedupCosine < 0.95 || cfg.ImageDedupCosine > 1) {
+		return ProfileConfig{}, fmt.Errorf("%w: image_dedup_cosine requires vlm and a threshold in [0.95,1]", ErrInvalidInput)
 	}
 	if cfg.MaxTokens < 0 {
 		return ProfileConfig{}, fmt.Errorf("%w: max_tokens must be non-negative", ErrInvalidInput)

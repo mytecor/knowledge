@@ -88,3 +88,35 @@ func TestCreateEmbeddings_APIErrorsAndLimits(t *testing.T) {
 		t.Fatalf("expected error for batch size exceeding %d", llmclient.MaxEmbeddingBatchSize)
 	}
 }
+
+func TestImageEmbeddingGatewayFormat(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model      string
+			Dimensions int
+			Input      []struct {
+				Parts []struct {
+					InlineData struct{ MimeType, Data string }
+				}
+			}
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || r.URL.Path != "/v1/embeddings" || body.Model != "embedding" || body.Dimensions != 768 || len(body.Input) != 1 || len(body.Input[0].Parts) != 1 {
+			t.Errorf("invalid image request: %+v, %v", body, err)
+			w.WriteHeader(400)
+			return
+		}
+		blob := body.Input[0].Parts[0].InlineData
+		if blob.MimeType != "image/jpeg" || blob.Data != "AQI=" {
+			t.Errorf("unexpected image part: %+v", blob)
+		}
+		_, _ = w.Write([]byte(`{"model":"embedding","data":[{"index":0,"embedding":[0.4,0.5]}]}`))
+	}))
+	defer srv.Close()
+	c := llmclient.NewClient(llmclient.Config{BaseURL: srv.URL})
+	if _, err := c.EmbedImages(context.Background(), []string{"data:image/jpeg;base64,AQI="}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.EmbedImages(context.Background(), []string{"https://external.invalid/x"}); err == nil {
+		t.Fatal("unexpected URL accepted")
+	}
+}

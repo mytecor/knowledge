@@ -478,15 +478,17 @@ type BatchListResult struct {
 
 // BatchItemView represents a single item inside extraction_batch_items.
 type BatchItemView struct {
-	BatchID     int64           `json:"batch_id"`
-	CustomID    string          `json:"custom_id"`
-	JobID       int64           `json:"job_id"`
-	ContentHash string          `json:"content_hash"`
-	DocumentID  *string         `json:"document_id,omitempty"`
-	RevisionID  *int64          `json:"revision_id,omitempty"`
-	Status      string          `json:"status"`
-	LastError   *string         `json:"last_error,omitempty"`
-	RequestBody json.RawMessage `json:"request_body,omitempty"`
+	RepresentativeID string          `json:"representative_id,omitempty"`
+	ReusedHash       string          `json:"reused_hash,omitempty"`
+	BatchID          int64           `json:"batch_id"`
+	CustomID         string          `json:"custom_id"`
+	JobID            int64           `json:"job_id"`
+	ContentHash      string          `json:"content_hash"`
+	DocumentID       *string         `json:"document_id,omitempty"`
+	RevisionID       *int64          `json:"revision_id,omitempty"`
+	Status           string          `json:"status"`
+	LastError        *string         `json:"last_error,omitempty"`
+	RequestBody      json.RawMessage `json:"request_body,omitempty"`
 }
 
 // BatchDetail is returned by GET /v1/batches/{id}.

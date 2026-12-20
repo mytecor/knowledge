@@ -128,15 +128,17 @@ type ExtractionBatch struct {
 }
 
 type ExtractionBatchItem struct {
-	BatchID     int64       `json:"batch_id"`
-	CustomID    string      `json:"custom_id"`
-	JobID       int64       `json:"job_id"`
-	ContentHash string      `json:"content_hash"`
-	DocumentID  pgtype.Text `json:"document_id"`
-	RevisionID  pgtype.Int8 `json:"revision_id"`
-	RequestBody []byte      `json:"request_body"`
-	Status      string      `json:"status"`
-	LastError   pgtype.Text `json:"last_error"`
+	BatchID          int64       `json:"batch_id"`
+	CustomID         string      `json:"custom_id"`
+	JobID            int64       `json:"job_id"`
+	ContentHash      string      `json:"content_hash"`
+	DocumentID       pgtype.Text `json:"document_id"`
+	RevisionID       pgtype.Int8 `json:"revision_id"`
+	RequestBody      []byte      `json:"request_body"`
+	Status           string      `json:"status"`
+	LastError        pgtype.Text `json:"last_error"`
+	RepresentativeID pgtype.Text `json:"representative_id"`
+	ReusedHash       pgtype.Text `json:"reused_hash"`
 }
 
 type ExtractionJob struct {
@@ -192,6 +194,12 @@ type FactEvidence struct {
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	RevokedAt      pgtype.Timestamptz `json:"revoked_at"`
 	RevokedReason  pgtype.Text        `json:"revoked_reason"`
+}
+
+type ImageEmbeddingCache struct {
+	ContentHash string    `json:"content_hash"`
+	Model       string    `json:"model"`
+	Embedding   []float32 `json:"embedding"`
 }
 
 type KnowledgeEvent struct {
