@@ -11,74 +11,6 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const batchImageInputs = `-- name: BatchImageInputs :many
-SELECT bi.custom_id, bi.content_hash, bi.revision_id, c.media_ref, c.mime_type, ec.embedding
-FROM extraction_batch_items bi
-JOIN contents c ON c.content_hash = bi.content_hash
-LEFT JOIN image_embedding_cache ec
-  ON ec.content_hash = bi.content_hash AND ec.model = $1
-WHERE bi.batch_id = $2
-  AND bi.revision_id IS NOT NULL AND c.kind = 'image'
-ORDER BY bi.job_id
-`
-
-type BatchImageInputsParams struct {
-	Model   string `json:"model"`
-	BatchID int64  `json:"batch_id"`
-}
-
-type BatchImageInputsRow struct {
-	CustomID    string      `json:"custom_id"`
-	ContentHash string      `json:"content_hash"`
-	RevisionID  pgtype.Int8 `json:"revision_id"`
-	MediaRef    pgtype.Text `json:"media_ref"`
-	MimeType    string      `json:"mime_type"`
-	Embedding   []float32   `json:"embedding"`
-}
-
-func (q *Queries) BatchImageInputs(ctx context.Context, arg BatchImageInputsParams) ([]BatchImageInputsRow, error) {
-	rows, err := q.db.Query(ctx, batchImageInputs, arg.Model, arg.BatchID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []BatchImageInputsRow{}
-	for rows.Next() {
-		var i BatchImageInputsRow
-		if err := rows.Scan(
-			&i.CustomID,
-			&i.ContentHash,
-			&i.RevisionID,
-			&i.MediaRef,
-			&i.MimeType,
-			&i.Embedding,
-		); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
-const cacheImageEmbedding = `-- name: CacheImageEmbedding :exec
-INSERT INTO image_embedding_cache(content_hash, model, embedding)
-VALUES ($1, $2, $3) ON CONFLICT DO NOTHING
-`
-
-type CacheImageEmbeddingParams struct {
-	ContentHash string    `json:"content_hash"`
-	Model       string    `json:"model"`
-	Embedding   []float32 `json:"embedding"`
-}
-
-func (q *Queries) CacheImageEmbedding(ctx context.Context, arg CacheImageEmbeddingParams) error {
-	_, err := q.db.Exec(ctx, cacheImageEmbedding, arg.ContentHash, arg.Model, arg.Embedding)
-	return err
-}
-
 const claimBatchCandidateJobs = `-- name: ClaimBatchCandidateJobs :many
 WITH recent AS (
     SELECT ej.id
@@ -616,75 +548,6 @@ func (q *Queries) MarkExtractionBatchImported(ctx context.Context, arg MarkExtra
 	return err
 }
 
-const nearestExtractedImages = `-- name: NearestExtractedImages :many
-SELECT bi.custom_id, nearest.content_hash, c.media_ref
-FROM extraction_batch_items bi
-JOIN image_embedding_cache src ON src.content_hash = bi.content_hash AND src.model = $1
-JOIN LATERAL (
-    SELECT n.content_hash
-    FROM (
-        SELECT dst.content_hash, (dst.embedding::vector(768) <=> src.embedding::vector(768)) AS distance
-        FROM image_embedding_cache dst
-        WHERE dst.model = src.model AND dst.content_hash <> src.content_hash
-        ORDER BY dst.embedding::vector(768) <=> src.embedding::vector(768)
-        LIMIT 8
-    ) n
-    JOIN content_extractions e ON e.content_hash = n.content_hash
-    WHERE n.distance <= 1 - $2::float8
-      AND e.profile_name = $3 AND e.profile_version = $4
-      AND e.fact_count > 0
-      AND NOT EXISTS (
-          SELECT 1 FROM extraction_batch_items a
-          WHERE a.content_hash = n.content_hash AND (a.representative_id IS NOT NULL OR a.reused_hash IS NOT NULL)
-      )
-    ORDER BY n.distance, n.content_hash LIMIT 1
-) nearest ON true
-JOIN contents c ON c.content_hash = nearest.content_hash AND c.kind = 'image'
-WHERE bi.batch_id = $5
-`
-
-type NearestExtractedImagesParams struct {
-	Model          string  `json:"model"`
-	Threshold      float64 `json:"threshold"`
-	ProfileName    string  `json:"profile_name"`
-	ProfileVersion int32   `json:"profile_version"`
-	BatchID        int64   `json:"batch_id"`
-}
-
-type NearestExtractedImagesRow struct {
-	CustomID    string      `json:"custom_id"`
-	ContentHash string      `json:"content_hash"`
-	MediaRef    pgtype.Text `json:"media_ref"`
-}
-
-// Only direct, successful extractions from this exact profile are reusable.
-// Exclude aliases to prevent similarity drift over successive batches.
-func (q *Queries) NearestExtractedImages(ctx context.Context, arg NearestExtractedImagesParams) ([]NearestExtractedImagesRow, error) {
-	rows, err := q.db.Query(ctx, nearestExtractedImages,
-		arg.Model,
-		arg.Threshold,
-		arg.ProfileName,
-		arg.ProfileVersion,
-		arg.BatchID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	items := []NearestExtractedImagesRow{}
-	for rows.Next() {
-		var i NearestExtractedImagesRow
-		if err := rows.Scan(&i.CustomID, &i.ContentHash, &i.MediaRef); err != nil {
-			return nil, err
-		}
-		items = append(items, i)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return items, nil
-}
-
 const retryFailedBatchJobs = `-- name: RetryFailedBatchJobs :execrows
 WITH retried AS (
     UPDATE extraction_jobs
@@ -713,28 +576,6 @@ func (q *Queries) RetryFailedBatchJobs(ctx context.Context, arg RetryFailedBatch
 		return 0, err
 	}
 	return result.RowsAffected(), nil
-}
-
-const setBatchImageRepresentative = `-- name: SetBatchImageRepresentative :exec
-UPDATE extraction_batch_items SET representative_id = $3, reused_hash = $4
-WHERE batch_id = $1 AND custom_id = $2
-`
-
-type SetBatchImageRepresentativeParams struct {
-	BatchID          int64       `json:"batch_id"`
-	CustomID         string      `json:"custom_id"`
-	RepresentativeID pgtype.Text `json:"representative_id"`
-	ReusedHash       pgtype.Text `json:"reused_hash"`
-}
-
-func (q *Queries) SetBatchImageRepresentative(ctx context.Context, arg SetBatchImageRepresentativeParams) error {
-	_, err := q.db.Exec(ctx, setBatchImageRepresentative,
-		arg.BatchID,
-		arg.CustomID,
-		arg.RepresentativeID,
-		arg.ReusedHash,
-	)
-	return err
 }
 
 const updateExtractionBatchItemStatus = `-- name: UpdateExtractionBatchItemStatus :exec

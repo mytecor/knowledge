@@ -413,22 +413,11 @@ func closeEmptyBatch(ctx context.Context, q *db.Queries, id int64) error {
 func (w *BatchExtractionWorker) advanceBatch(ctx context.Context, b db.ExtractionBatch) error {
 	// Step 1: Prepare workspace ID & resolved model.
 	if b.Status == "collecting" {
-		matches, err := w.planImageBatch(ctx, b)
-		if err != nil {
-			return fmt.Errorf("plan image batch %d: %w", b.ID, err)
-		}
 		prep, err := w.client.PrepareBatch(ctx, b.Model)
 		if err != nil {
 			return fmt.Errorf("prepare batch %d: %w", b.ID, err)
 		}
-		// Persist the mapping and prepared state atomically before any upload.
-		tx, err := w.svc.pool.Begin(ctx)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback(ctx)
-		q := w.svc.queries.WithTx(tx)
-		changed, err := q.UpdateExtractionBatchPrepared(ctx, db.UpdateExtractionBatchPreparedParams{
+		changed, err := w.svc.queries.UpdateExtractionBatchPrepared(ctx, db.UpdateExtractionBatchPreparedParams{
 			ID:              b.ID,
 			ProviderBatchID: pgtype.Text{String: prep.ID, Valid: true},
 			Model:           prep.Model,
@@ -438,14 +427,6 @@ func (w *BatchExtractionWorker) advanceBatch(ctx context.Context, b db.Extractio
 		}
 		if changed == 0 {
 			return nil // Another collector has already saved its plan.
-		}
-		for _, match := range matches {
-			if err := q.SetBatchImageRepresentative(ctx, match); err != nil {
-				return err
-			}
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return err
 		}
 		b.ProviderBatchID = pgtype.Text{String: prep.ID, Valid: true}
 		b.Model = prep.Model

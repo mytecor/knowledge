@@ -63,29 +63,7 @@ func (c *Client) CreateEmbeddings(ctx context.Context, req EmbeddingsRequest) ([
 		reqCopy.EncodingFormat = "float"
 	}
 
-	return c.embeddingVectors(ctx, reqCopy, len(req.Input), "")
-}
-
-// EmbedImages uses the gateway's multimodal input format. Only bytes fetched
-// from the configured media service are eligible, never arbitrary user URLs.
-func (c *Client) EmbedImages(ctx context.Context, images []string) ([][]float32, error) {
-	if len(images) == 0 || len(images) > 16 {
-		return nil, errors.New("expected 1-16 images")
-	}
-	inputs := make([]any, 0, len(images))
-	for _, uri := range images {
-		header, data, ok := strings.Cut(uri, ";base64,")
-		if !ok || !strings.HasPrefix(header, "data:image/") || data == "" {
-			return nil, errors.New("invalid image data URI")
-		}
-		blob := map[string]string{"mimeType": strings.TrimPrefix(header, "data:"), "data": data}
-		inputs = append(inputs, map[string]any{"parts": []any{map[string]any{"inlineData": blob}}})
-	}
-	return c.embeddingVectors(ctx, map[string]any{"model": "embedding", "dimensions": DefaultEmbeddingDims, "input": inputs}, len(inputs), "embedding")
-}
-
-func (c *Client) embeddingVectors(ctx context.Context, req any, count int, expectedModel string) ([][]float32, error) {
-	payload, err := json.Marshal(req)
+	payload, err := json.Marshal(reqCopy)
 	if err != nil {
 		return nil, fmt.Errorf("marshal embeddings request: %w", err)
 	}
@@ -108,17 +86,14 @@ func (c *Client) embeddingVectors(ctx context.Context, req any, count int, expec
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("decode embeddings response: %w", err)
 	}
-	if expectedModel != "" && parsed.Model != expectedModel {
-		return nil, errors.New("unexpected embedding model")
-	}
-	if len(parsed.Data) != count {
-		return nil, fmt.Errorf("embeddings api returned %d vectors for %d inputs", len(parsed.Data), count)
+	if len(parsed.Data) != len(req.Input) {
+		return nil, fmt.Errorf("embeddings api returned %d vectors for %d inputs", len(parsed.Data), len(req.Input))
 	}
 
-	vectors := make([][]float32, count)
-	seen := make([]bool, count)
+	vectors := make([][]float32, len(req.Input))
+	seen := make([]bool, len(req.Input))
 	for _, item := range parsed.Data {
-		if item.Index < 0 || item.Index >= count {
+		if item.Index < 0 || item.Index >= len(req.Input) {
 			return nil, fmt.Errorf("embeddings api returned out-of-range index %d", item.Index)
 		}
 		if seen[item.Index] {
