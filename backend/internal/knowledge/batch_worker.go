@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -27,6 +28,8 @@ type BatchClient interface {
 	DownloadBatchOutput(ctx context.Context, fileID string) ([]llmclient.BatchOutputLine, error)
 }
 
+const defaultBatchBuildConcurrency = 24
+
 // BatchWorkerConfig controls batch collection and polling cadence.
 type BatchWorkerConfig struct {
 	MinBatchSize      int32
@@ -37,6 +40,7 @@ type BatchWorkerConfig struct {
 	CollectInterval   time.Duration
 	PollInterval      time.Duration
 	RetryDelay        time.Duration
+	BuildConcurrency  int
 }
 
 // BatchExtractionWorker collects pending extraction_jobs into durable extraction_batches,
@@ -71,6 +75,9 @@ func NewBatchExtractionWorker(svc *Service, client BatchClient, logger *slog.Log
 	}
 	if cfg.RetryDelay <= 0 {
 		cfg.RetryDelay = 10 * time.Second
+	}
+	if cfg.BuildConcurrency <= 0 {
+		cfg.BuildConcurrency = defaultBatchBuildConcurrency
 	}
 	return &BatchExtractionWorker{
 		svc:    svc,
@@ -254,37 +261,101 @@ func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profile
 		return db.ExtractionBatch{}, false, nil
 	}
 
-	itemCount := 0
-	for _, job := range jobs {
+	type preparedJob struct {
+		job     db.ClaimBatchCandidateJobsRow
+		content db.Content
+		hasHash bool
+	}
+	prepared := make([]preparedJob, len(jobs))
+	buildIndices := make([]int, 0, len(jobs))
+	for i, job := range jobs {
+		prepared[i].job = job
 		if !job.ContentHash.Valid {
-			_ = q.FailExtractionJob(ctx, db.FailExtractionJobParams{
-				ID:        job.ID,
-				LastError: pgtype.Text{String: "job missing content_hash", Valid: true},
-			})
 			continue
 		}
 		content, err := q.GetContent(ctx, job.ContentHash.String)
 		if err != nil {
 			return db.ExtractionBatch{}, false, fmt.Errorf("load content %s: %w", job.ContentHash.String, err)
 		}
+		prepared[i].content = content
+		prepared[i].hasHash = true
+		buildIndices = append(buildIndices, i)
+	}
 
-		body, skip, err := BuildExtractionRequestBody(ctx, cfg, defaultModel, content, inliner)
-		if err != nil {
-			if isRetryableExtractionError(err) {
+	type builtItem struct {
+		rawBody    []byte
+		skip       bool
+		buildErr   error
+		marshalErr error
+	}
+	built := make([]builtItem, len(jobs))
+
+	if len(buildIndices) > 0 {
+		workers := min(w.cfg.BuildConcurrency, len(buildIndices))
+		if workers < 1 {
+			workers = 1
+		}
+		indexCh := make(chan int, len(buildIndices))
+		for _, idx := range buildIndices {
+			indexCh <- idx
+		}
+		close(indexCh)
+
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for idx := range indexCh {
+					body, skip, err := BuildExtractionRequestBody(ctx, cfg, defaultModel, prepared[idx].content, inliner)
+					if err != nil {
+						built[idx].buildErr = err
+						continue
+					}
+					if skip {
+						built[idx].skip = true
+						continue
+					}
+					rawBody, err := json.Marshal(body)
+					if err != nil {
+						built[idx].marshalErr = err
+						continue
+					}
+					built[idx].rawBody = rawBody
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	itemCount := 0
+	for i, p := range prepared {
+		job := p.job
+		if !p.hasHash {
+			_ = q.FailExtractionJob(ctx, db.FailExtractionJobParams{
+				ID:        job.ID,
+				LastError: pgtype.Text{String: "job missing content_hash", Valid: true},
+			})
+			continue
+		}
+
+		res := built[i]
+		if res.buildErr != nil {
+			if isRetryableExtractionError(res.buildErr) {
 				_ = q.RetryExtractionJob(ctx, db.RetryExtractionJobParams{
 					ID:           job.ID,
-					LastError:    pgtype.Text{String: err.Error(), Valid: true},
+					LastError:    pgtype.Text{String: res.buildErr.Error(), Valid: true},
 					DelaySeconds: w.cfg.RetryDelay.Seconds(),
 				})
 			} else {
 				_ = q.FailExtractionJob(ctx, db.FailExtractionJobParams{
 					ID:        job.ID,
-					LastError: pgtype.Text{String: err.Error(), Valid: true},
+					LastError: pgtype.Text{String: res.buildErr.Error(), Valid: true},
 				})
 			}
 			continue
 		}
-		if skip {
+		if res.skip {
 			_ = q.UpsertContentExtraction(ctx, db.UpsertContentExtractionParams{
 				ContentHash:    job.ContentHash.String,
 				ProfileName:    profileName,
@@ -294,10 +365,8 @@ func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profile
 			_ = q.CompleteExtractionJob(ctx, job.ID)
 			continue
 		}
-
-		rawBody, err := json.Marshal(body)
-		if err != nil {
-			return db.ExtractionBatch{}, false, fmt.Errorf("marshal batch item body: %w", err)
+		if res.marshalErr != nil {
+			return db.ExtractionBatch{}, false, fmt.Errorf("marshal batch item body: %w", res.marshalErr)
 		}
 
 		itemCount++
@@ -309,7 +378,7 @@ func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profile
 			ContentHash: job.ContentHash.String,
 			DocumentID:  job.DocumentID,
 			RevisionID:  job.RevisionID,
-			RequestBody: rawBody,
+			RequestBody: res.rawBody,
 		}); err != nil {
 			return db.ExtractionBatch{}, false, fmt.Errorf("insert extraction batch item: %w", err)
 		}
