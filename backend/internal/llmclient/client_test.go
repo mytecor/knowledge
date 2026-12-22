@@ -9,6 +9,7 @@ import (
 	"image"
 	"image/color"
 	"image/gif"
+	"image/jpeg"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
@@ -253,5 +254,70 @@ func TestMediaSHA256Resolver(t *testing.T) {
 	}
 	if _, err := client.FetchMediaAsDataURI(context.Background(), "media://sha256/UPPER", ""); err == nil {
 		t.Fatalf("expected error for uppercase/short sha256")
+	}
+}
+
+func TestFetchImageAsDataURIWithMaxDim(t *testing.T) {
+	// Create a 1200x800 JPEG image.
+	big := image.NewRGBA(image.Rect(0, 0, 1200, 800))
+	var bigBuf bytes.Buffer
+	if err := jpeg.Encode(&bigBuf, big, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatalf("encode big jpeg: %v", err)
+	}
+	bigBytes := bigBuf.Bytes()
+
+	// Create a small 200x100 JPEG image (should not be re-encoded).
+	small := image.NewRGBA(image.Rect(0, 0, 200, 100))
+	var smallBuf bytes.Buffer
+	if err := jpeg.Encode(&smallBuf, small, &jpeg.Options{Quality: 90}); err != nil {
+		t.Fatalf("encode small jpeg: %v", err)
+	}
+	smallBytes := smallBuf.Bytes()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/jpeg")
+		switch r.URL.Path {
+		case "/big.jpg":
+			_, _ = w.Write(bigBytes)
+		case "/small.jpg":
+			_, _ = w.Write(smallBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(Config{})
+
+	uriBig, err := client.FetchImageAsDataURIWithMaxDim(context.Background(), srv.URL+"/big.jpg", "image/jpeg", 512)
+	if err != nil {
+		t.Fatalf("FetchImageAsDataURIWithMaxDim big: %v", err)
+	}
+	const jpegPrefix = "data:image/jpeg;base64,"
+	if !strings.HasPrefix(uriBig, jpegPrefix) {
+		t.Fatalf("expected jpeg data URI, got prefix %q", uriBig[:min(30, len(uriBig))])
+	}
+	decoded, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(uriBig, jpegPrefix))
+	if err != nil {
+		t.Fatalf("decode base64: %v", err)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(decoded))
+	if err != nil {
+		t.Fatalf("decode resized jpeg config: %v", err)
+	}
+	if cfg.Width != 512 || cfg.Height != 341 {
+		t.Fatalf("expected 512x341, got %dx%d", cfg.Width, cfg.Height)
+	}
+
+	uriSmall, err := client.FetchImageAsDataURIWithMaxDim(context.Background(), srv.URL+"/small.jpg", "image/jpeg", 512)
+	if err != nil {
+		t.Fatalf("FetchImageAsDataURIWithMaxDim small: %v", err)
+	}
+	decodedSmall, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(uriSmall, jpegPrefix))
+	if err != nil {
+		t.Fatalf("decode small base64: %v", err)
+	}
+	if !bytes.Equal(decodedSmall, smallBytes) {
+		t.Fatalf("expected small image bytes to pass through untouched")
 	}
 }

@@ -1,6 +1,6 @@
 # Knowledge
 
-General-purpose service for extracting, versioning, storing, and searching knowledge from text, JSON, images, and video. Stores documents, revisions, temporal facts, and evidences. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for architecture and diagrams.
+General-purpose service for extracting, versioning, storing, and searching knowledge from text, JSON, images, and video. Stores documents, revisions, temporal facts, and evidences. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for architecture and diagrams, and [docs/VLM_LOCAL_RESEARCH.md](docs/VLM_LOCAL_RESEARCH.md) for local VLM benchmarks and image-extraction optimization notes.
 
 The core `knowledge` service is built with Go, PostgreSQL (`pgvector`), an HTTP/JSON API, and background extraction workers (`sync` and `batch` modes via an OpenAI-compatible Chat Completions / Batch API).
 

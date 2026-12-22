@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"image"
 	_ "image/gif"
-	_ "image/jpeg"
+	"image/jpeg"
 	"image/png"
 	"io"
 	"net/http"
@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 )
 
@@ -266,12 +267,43 @@ func (c *Client) FetchMediaAsDataURI(ctx context.Context, mediaRef string, fallb
 	if c.mediaAPIKey != "" && base == c.mediaBaseURL {
 		req.Header.Set("Authorization", "Bearer "+c.mediaAPIKey)
 	}
-	return c.fetchImageRequestAsDataURI(ctx, req, fallbackMIME)
+	return c.fetchImageRequestAsDataURI(ctx, req, fallbackMIME, 0)
+}
+
+// FetchMediaAsDataURIWithMaxDim fetches a canonical media://sha256/<hex> object and,
+// when maxDim > 0, proportionally downscales it so its longest side does not exceed maxDim.
+func (c *Client) FetchMediaAsDataURIWithMaxDim(ctx context.Context, mediaRef string, fallbackMIME string, maxDim int) (string, error) {
+	sha, ok := ParseMediaSHA256Ref(mediaRef)
+	if !ok {
+		return "", fmt.Errorf("invalid media_ref %q (expected media://sha256/<64-hex>)", mediaRef)
+	}
+	base := c.mediaBaseURL
+	if base == "" {
+		base = c.mediaPublicURL
+	}
+	if base == "" {
+		return "", errors.New("media base URL is not configured (set MEDIA_BASE_URL)")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/media/"+sha, nil)
+	if err != nil {
+		return "", fmt.Errorf("create media fetch request: %w", err)
+	}
+	if c.mediaAPIKey != "" && base == c.mediaBaseURL {
+		req.Header.Set("Authorization", "Bearer "+c.mediaAPIKey)
+	}
+	return c.fetchImageRequestAsDataURI(ctx, req, fallbackMIME, maxDim)
 }
 
 // FetchImageAsDataURI downloads an image from an http(s) URL and encodes it as
 // a base64 data URI. Local file paths and non-HTTP(S) schemes are rejected.
 func (c *Client) FetchImageAsDataURI(ctx context.Context, rawURL string, fallbackMIME string) (string, error) {
+	return c.FetchImageAsDataURIWithMaxDim(ctx, rawURL, fallbackMIME, 0)
+}
+
+// FetchImageAsDataURIWithMaxDim downloads an image from an http(s) URL, optionally
+// downscales it so its longest side does not exceed maxDim pixels (0 disables resizing),
+// and encodes it as a base64 data URI.
+func (c *Client) FetchImageAsDataURIWithMaxDim(ctx context.Context, rawURL string, fallbackMIME string, maxDim int) (string, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if strings.HasPrefix(trimmed, "data:") {
 		return trimmed, nil
@@ -285,10 +317,10 @@ func (c *Client) FetchImageAsDataURI(ctx context.Context, rawURL string, fallbac
 	if err != nil {
 		return "", fmt.Errorf("create image fetch request: %w", err)
 	}
-	return c.fetchImageRequestAsDataURI(ctx, req, fallbackMIME)
+	return c.fetchImageRequestAsDataURI(ctx, req, fallbackMIME, maxDim)
 }
 
-func (c *Client) fetchImageRequestAsDataURI(ctx context.Context, req *http.Request, fallbackMIME string) (string, error) {
+func (c *Client) fetchImageRequestAsDataURI(ctx context.Context, req *http.Request, fallbackMIME string, maxDim int) (string, error) {
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("fetch image: %w", err)
@@ -320,30 +352,57 @@ func (c *Client) fetchImageRequestAsDataURI(ctx context.Context, req *http.Reque
 		}
 	}
 
-	// Normalize GIF/WebP images to PNG for broad VLM compatibility, guarding pixel limits.
+	// Guard pixel limits, optionally downscale to maxDim, and normalize GIF/WebP to PNG/JPEG.
 	const maxImagePixels int64 = 40_000_000
 	if cfg, format, cfgErr := image.DecodeConfig(bytes.NewReader(data)); cfgErr == nil {
 		if cfg.Width <= 0 || cfg.Height <= 0 || int64(cfg.Width)*int64(cfg.Height) > maxImagePixels {
 			return "", fmt.Errorf("image dimensions %dx%d exceed maximum pixel limit", cfg.Width, cfg.Height)
 		}
-		if format == "gif" || format == "webp" {
+		needsResize := maxDim > 0 && (cfg.Width > maxDim || cfg.Height > maxDim)
+		needsNormalize := format == "gif" || format == "webp"
+		if needsResize || needsNormalize {
 			img, _, decErr := image.Decode(bytes.NewReader(data))
 			if decErr != nil {
-				return "", fmt.Errorf("decode %s image for png normalization: %w", format, decErr)
+				return "", fmt.Errorf("decode %s image: %w", format, decErr)
+			}
+			if needsResize {
+				newW, newH := fitDimensions(cfg.Width, cfg.Height, maxDim)
+				dst := image.NewRGBA(image.Rect(0, 0, newW, newH))
+				draw.BiLinear.Scale(dst, dst.Bounds(), img, img.Bounds(), draw.Over, nil)
+				img = dst
 			}
 			var buf bytes.Buffer
-			if encErr := png.Encode(&buf, img); encErr != nil {
-				return "", fmt.Errorf("encode normalized png: %w", encErr)
+			if needsResize && format != "png" {
+				if encErr := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); encErr != nil {
+					return "", fmt.Errorf("encode resized jpeg: %w", encErr)
+				}
+				mimeType = "image/jpeg"
+			} else {
+				if encErr := png.Encode(&buf, img); encErr != nil {
+					return "", fmt.Errorf("encode normalized png: %w", encErr)
+				}
+				mimeType = "image/png"
 			}
 			if buf.Len() > maxImageBytes {
-				return "", fmt.Errorf("normalized png exceeds maximum size of %d bytes", maxImageBytes)
+				return "", fmt.Errorf("processed image exceeds maximum size of %d bytes", maxImageBytes)
 			}
 			data = buf.Bytes()
-			mimeType = "image/png"
 		}
 	}
 
 	return "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data), nil
+}
+
+func fitDimensions(w, h, maxDim int) (int, int) {
+	if maxDim <= 0 || (w <= maxDim && h <= maxDim) {
+		return w, h
+	}
+	if w >= h {
+		newH := max(1, (h*maxDim+w/2)/w)
+		return maxDim, newH
+	}
+	newW := max(1, (w*maxDim+h/2)/h)
+	return newW, maxDim
 }
 
 // ExtractGLiNER sends text and a GLiNER schema to /v1/chat/completions and returns

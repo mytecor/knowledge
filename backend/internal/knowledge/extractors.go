@@ -35,6 +35,7 @@ type ProfileConfig struct {
 	RequireVerbatimExcerpt bool       `json:"require_verbatim_excerpt,omitempty"`
 	InlineImage            bool       `json:"inline_image,omitempty"`
 	ImageDetail            string     `json:"image_detail,omitempty"` // "auto" | "low" | "high"
+	ImageMaxDim            int        `json:"image_max_dim,omitempty"`
 	Rules                  []JSONRule `json:"rules,omitempty"`
 }
 
@@ -151,6 +152,9 @@ func ParseProfileConfig(raw json.RawMessage) (ProfileConfig, error) {
 	if cfg.MaxTokens < 0 {
 		return ProfileConfig{}, fmt.Errorf("%w: max_tokens must be non-negative", ErrInvalidInput)
 	}
+	if cfg.ImageMaxDim < 0 {
+		return ProfileConfig{}, fmt.Errorf("%w: image_max_dim must be non-negative", ErrInvalidInput)
+	}
 	return cfg, nil
 }
 
@@ -177,11 +181,23 @@ type ImageInliner interface {
 	FetchImageAsDataURI(ctx context.Context, rawURL string, fallbackMIME string) (string, error)
 }
 
+// ResizableImageInliner optionally downscales inlined images so their longest side
+// does not exceed maxDim pixels (0 disables resizing).
+type ResizableImageInliner interface {
+	FetchImageAsDataURIWithMaxDim(ctx context.Context, rawURL string, fallbackMIME string, maxDim int) (string, error)
+}
+
 // MediaRefResolver resolves canonical media://sha256/<hex> references into
 // either a fresh external http(s) URL (for VLM URL/batch mode) or a base64 data URI.
 type MediaRefResolver interface {
 	ResolveMediaURL(ctx context.Context, mediaRef string) (string, error)
 	FetchMediaAsDataURI(ctx context.Context, mediaRef string, fallbackMIME string) (string, error)
+}
+
+// ResizableMediaRefResolver optionally downscales inlined media://sha256/<hex> images
+// so their longest side does not exceed maxDim pixels (0 disables resizing).
+type ResizableMediaRefResolver interface {
+	FetchMediaAsDataURIWithMaxDim(ctx context.Context, mediaRef string, fallbackMIME string, maxDim int) (string, error)
 }
 
 // ExtractJSONRules evaluates deterministic json_rules against a JSON document.
@@ -525,7 +541,7 @@ func BuildExtractionRequestBody(
 		if content.Kind != string(ContentKindImage) || !content.MediaRef.Valid || strings.TrimSpace(content.MediaRef.String) == "" {
 			return nil, true, nil
 		}
-		imgURL, err := resolveImageURL(ctx, content.MediaRef.String, content.MimeType, cfg.InlineImage, inliner)
+		imgURL, err := resolveImageURL(ctx, content.MediaRef.String, content.MimeType, cfg.InlineImage, cfg.ImageMaxDim, inliner)
 		if err != nil {
 			return nil, false, err
 		}
@@ -592,7 +608,7 @@ func extractTextForLLM(content db.Content) string {
 	return ""
 }
 
-func resolveImageURL(ctx context.Context, mediaRef, mimeType string, inline bool, inliner ImageInliner) (string, error) {
+func resolveImageURL(ctx context.Context, mediaRef, mimeType string, inline bool, maxDim int, inliner ImageInliner) (string, error) {
 	trimmed := strings.TrimSpace(mediaRef)
 	if strings.HasPrefix(trimmed, "data:") {
 		return trimmed, nil
@@ -606,6 +622,11 @@ func resolveImageURL(ctx context.Context, mediaRef, mimeType string, inline bool
 			return "", fmt.Errorf("media_ref %q requires a configured media resolver (MEDIA_BASE_URL)", mediaRef)
 		}
 		if inline {
+			if maxDim > 0 {
+				if resizable, ok := inliner.(ResizableMediaRefResolver); ok {
+					return resizable.FetchMediaAsDataURIWithMaxDim(ctx, trimmed, mimeType, maxDim)
+				}
+			}
 			return resolver.FetchMediaAsDataURI(ctx, trimmed, mimeType)
 		}
 		return resolver.ResolveMediaURL(ctx, trimmed)
@@ -619,6 +640,11 @@ func resolveImageURL(ctx context.Context, mediaRef, mimeType string, inline bool
 	}
 	if inliner == nil {
 		return "", fmt.Errorf("%w: inline_image requested but no image fetcher configured", ErrInvalidInput)
+	}
+	if maxDim > 0 {
+		if resizable, ok := inliner.(ResizableImageInliner); ok {
+			return resizable.FetchImageAsDataURIWithMaxDim(ctx, trimmed, mimeType, maxDim)
+		}
 	}
 	return inliner.FetchImageAsDataURI(ctx, trimmed, mimeType)
 }

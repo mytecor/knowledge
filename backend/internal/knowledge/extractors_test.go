@@ -569,4 +569,9 @@ func TestBuildExtractionRequestBody_MediaSHA256Ref(t *testing.T) {
 	if !strings.Contains(string(rawInline), "data:image/jpeg;base64,") {
 		t.Fatalf("expected data URI in VLM body, got %s", rawInline)
 	}
+
+	// Negative image_max_dim is rejected.
+	if _, err := knowledge.ParseProfileConfig(json.RawMessage(`{"extractor":"vlm","image_max_dim":-1}`)); err == nil {
+		t.Fatalf("expected error for negative image_max_dim")
+	}
 }
