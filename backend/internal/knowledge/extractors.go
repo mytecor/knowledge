@@ -29,7 +29,7 @@ type ProfileConfig struct {
 	Model                  string     `json:"model,omitempty"`
 	SystemPrompt           string     `json:"system_prompt,omitempty"`
 	UserPrompt             string     `json:"user_prompt,omitempty"`
-	ResponseFormat         string     `json:"response_format,omitempty"` // "json_schema" (default) | "json_object"
+	ResponseFormat         string     `json:"response_format,omitempty"` // "json_schema" (default) | "compact_json_schema" | "json_object"
 	Temperature            *float64   `json:"temperature,omitempty"`
 	MaxTokens              int        `json:"max_tokens,omitempty"`
 	RequireVerbatimExcerpt bool       `json:"require_verbatim_excerpt,omitempty"`
@@ -477,6 +477,40 @@ func CanonicalFactsJSONSchema() map[string]any {
 	}
 }
 
+// CompactFactsJSONSchema is a minimal OpenAI response_format json_schema containing only
+// fact_key, fact_type, polarity, and value_text — ideal for VLM/statement extraction profiles
+// that do not emit numeric/bool/json/excerpt fields.
+func CompactFactsJSONSchema() map[string]any {
+	return map[string]any{
+		"type": "json_schema",
+		"json_schema": map[string]any{
+			"name":   "knowledge_facts_extraction_compact",
+			"strict": true,
+			"schema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"facts"},
+				"properties": map[string]any{
+					"facts": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type":                 "object",
+							"additionalProperties": false,
+							"required":             []string{"fact_key", "fact_type", "polarity", "value_text"},
+							"properties": map[string]any{
+								"fact_key":   map[string]any{"type": "string"},
+								"fact_type":  map[string]any{"type": "string", "enum": []string{"string", "statement"}},
+								"polarity":   map[string]any{"type": "string", "enum": []string{"positive", "negative"}},
+								"value_text": map[string]any{"type": "string"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
 const defaultCanonicalSystemPrompt = `Extract structured facts from the provided input.
 Return a JSON object with a single key "facts" containing an array of fact objects.
 Each fact object must have:
@@ -590,6 +624,8 @@ func buildResponseFormat(cfg ProfileConfig) map[string]any {
 	switch strings.ToLower(strings.TrimSpace(cfg.ResponseFormat)) {
 	case "json_object":
 		return map[string]any{"type": "json_object"}
+	case "compact_json_schema":
+		return CompactFactsJSONSchema()
 	default:
 		return CanonicalFactsJSONSchema()
 	}

@@ -570,6 +570,21 @@ func TestBuildExtractionRequestBody_MediaSHA256Ref(t *testing.T) {
 		t.Fatalf("expected data URI in VLM body, got %s", rawInline)
 	}
 
+	// Compact schema omits unused value_json/value_num/excerpt fields.
+	bodyCompact, skip, err := knowledge.BuildExtractionRequestBody(context.Background(), knowledge.ProfileConfig{
+		Extractor:      knowledge.ExtractorVLM,
+		Model:          "vision-model",
+		InlineImage:    true,
+		ResponseFormat: "compact_json_schema",
+	}, "", content, client)
+	if err != nil || skip {
+		t.Fatalf("BuildExtractionRequestBody compact: skip=%v err=%v", skip, err)
+	}
+	rawCompact, _ := json.Marshal(bodyCompact)
+	if !strings.Contains(string(rawCompact), "knowledge_facts_extraction_compact") || strings.Contains(string(rawCompact), `"value_json"`) {
+		t.Fatalf("expected compact json_schema without value_json, got %s", rawCompact)
+	}
+
 	// Negative image_max_dim is rejected.
 	if _, err := knowledge.ParseProfileConfig(json.RawMessage(`{"extractor":"vlm","image_max_dim":-1}`)); err == nil {
 		t.Fatalf("expected error for negative image_max_dim")
