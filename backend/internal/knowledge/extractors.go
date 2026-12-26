@@ -655,6 +655,16 @@ func scalarToString(v any) (string, bool) {
 
 // CanonicalFactsJSONSchema is the OpenAI response_format json_schema for LLM/VLM extraction.
 func CanonicalFactsJSONSchema() map[string]any {
+	return canonicalFactsJSONSchema(false)
+}
+
+func canonicalFactsJSONSchema(requireExcerpt bool) map[string]any {
+	required := []string{"fact_key", "fact_type", "polarity"}
+	excerptSchema := map[string]any{"type": []string{"string", "null"}}
+	if requireExcerpt {
+		required = append(required, "excerpt")
+		excerptSchema = map[string]any{"type": "string"}
+	}
 	return map[string]any{
 		"type": "json_schema",
 		"json_schema": map[string]any{
@@ -670,7 +680,7 @@ func CanonicalFactsJSONSchema() map[string]any {
 						"items": map[string]any{
 							"type":                 "object",
 							"additionalProperties": false,
-							"required":             []string{"fact_key", "fact_type", "polarity"},
+							"required":             required,
 							"properties": map[string]any{
 								"fact_key":      map[string]any{"type": "string"},
 								"scope":         map[string]any{"type": []string{"string", "null"}},
@@ -683,7 +693,7 @@ func CanonicalFactsJSONSchema() map[string]any {
 								"value_unit":    map[string]any{"type": []string{"string", "null"}},
 								"value_json":    map[string]any{"type": []string{"object", "array", "null"}},
 								"confidence":    map[string]any{"type": []string{"number", "null"}},
-								"excerpt":       map[string]any{"type": []string{"string", "null"}},
+								"excerpt":       excerptSchema,
 							},
 						},
 					},
@@ -844,7 +854,7 @@ func buildResponseFormat(cfg ProfileConfig) map[string]any {
 	case "compact_json_schema":
 		return CompactFactsJSONSchema()
 	default:
-		return CanonicalFactsJSONSchema()
+		return canonicalFactsJSONSchema(cfg.RequireVerbatimExcerpt)
 	}
 }
 
