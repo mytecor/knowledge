@@ -144,52 +144,58 @@ func (q *Queries) ListFactEmbeddingsByFactIDs(ctx context.Context, arg ListFactE
 }
 
 const searchFactEmbeddings = `-- name: SearchFactEmbeddings :many
-WITH qv AS MATERIALIZED (
-    SELECT $8::text::halfvec AS vec
-),
-matched_texts AS MATERIALIZED (
+WITH matched_texts AS MATERIALIZED (
     SELECT c.text_hash,
-           (1.0 - (c.embedding <=> (SELECT vec FROM qv)))::float8 AS similarity
+           (1.0 - (c.embedding <=> $3::halfvec))::float8 AS similarity
     FROM fact_embedding_cache c
-    WHERE c.model = $1
-      AND c.dims = $2
-      AND (c.embedding <=> (SELECT vec FROM qv)) <= (1.0 - $9::float8)
+    WHERE c.model = $4
+      AND c.dims = $5
+      AND (c.embedding <=> $3::halfvec) <= (1.0 - $6::float8)
+),
+best_per_doc AS MATERIALIZED (
+    SELECT DISTINCT ON (e.document_id, df.polarity)
+           e.document_id,
+           e.document_fact_id,
+           df.fact_key,
+           df.polarity,
+           df.value_text,
+           mt.similarity
+    FROM matched_texts mt
+    JOIN embeddings e
+      ON e.target_kind = 'fact'
+     AND e.model = $4
+     AND e.dims = $5
+     AND e.text_hash = mt.text_hash
+    JOIN document_facts df ON df.id = e.document_fact_id
+    WHERE ($7::text[] IS NULL OR df.fact_key = ANY($7::text[]))
+      AND ($8::text = '' OR df.fact_key LIKE $8::text || '%')
+      AND (
+          ($2::timestamptz IS NULL AND df.valid_to IS NULL)
+          OR ($2::timestamptz IS NOT NULL AND df.valid_from <= $2::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $2::timestamptz))
+      )
+    ORDER BY e.document_id, df.polarity, mt.similarity DESC, e.document_fact_id ASC
 )
-SELECT e.document_id,
-       e.document_fact_id,
-       df.fact_key,
-       df.polarity,
-       df.value_text,
-       mt.similarity
-FROM matched_texts mt
-JOIN embeddings e
-  ON e.target_kind = 'fact'
- AND e.model = $1
- AND e.dims = $2
- AND e.text_hash = mt.text_hash
-JOIN document_facts df ON df.id = e.document_fact_id
-JOIN documents d ON d.id = e.document_id
-WHERE ($3::text[] IS NULL OR d.source = ANY($3::text[]))
-  AND ($4::text[] IS NULL OR df.fact_key = ANY($4::text[]))
-  AND ($5::text = '' OR df.fact_key LIKE $5::text || '%')
-  AND (
-      ($6::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
-      OR ($6::timestamptz IS NOT NULL AND df.valid_from <= $6::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $6::timestamptz))
-  )
-ORDER BY mt.similarity DESC, e.document_fact_id ASC
-LIMIT $7
+SELECT b.document_id,
+       b.document_fact_id,
+       b.fact_key,
+       b.polarity,
+       b.value_text,
+       b.similarity
+FROM best_per_doc b
+JOIN documents d ON d.id = b.document_id
+WHERE ($1::text[] IS NULL OR d.source = ANY($1::text[]))
+  AND ($2::timestamptz IS NOT NULL OR d.deleted_at IS NULL)
 `
 
 type SearchFactEmbeddingsParams struct {
+	Sources       []string           `json:"sources"`
+	AsOf          pgtype.Timestamptz `json:"as_of"`
+	QueryVector   interface{}        `json:"query_vector"`
 	Model         string             `json:"model"`
 	Dims          int32              `json:"dims"`
-	Sources       []string           `json:"sources"`
+	MinSimilarity float64            `json:"min_similarity"`
 	FactKeys      []string           `json:"fact_keys"`
 	FactKeyPrefix string             `json:"fact_key_prefix"`
-	AsOf          pgtype.Timestamptz `json:"as_of"`
-	RowLimit      int32              `json:"row_limit"`
-	QueryVector   string             `json:"query_vector"`
-	MinSimilarity float64            `json:"min_similarity"`
 }
 
 type SearchFactEmbeddingsRow struct {
@@ -203,15 +209,14 @@ type SearchFactEmbeddingsRow struct {
 
 func (q *Queries) SearchFactEmbeddings(ctx context.Context, arg SearchFactEmbeddingsParams) ([]SearchFactEmbeddingsRow, error) {
 	rows, err := q.db.Query(ctx, searchFactEmbeddings,
+		arg.Sources,
+		arg.AsOf,
+		arg.QueryVector,
 		arg.Model,
 		arg.Dims,
-		arg.Sources,
+		arg.MinSimilarity,
 		arg.FactKeys,
 		arg.FactKeyPrefix,
-		arg.AsOf,
-		arg.RowLimit,
-		arg.QueryVector,
-		arg.MinSimilarity,
 	)
 	if err != nil {
 		return nil, err
@@ -239,53 +244,57 @@ func (q *Queries) SearchFactEmbeddings(ctx context.Context, arg SearchFactEmbedd
 }
 
 const searchFactEmbeddings768 = `-- name: SearchFactEmbeddings768 :many
-WITH qv AS MATERIALIZED (
-    SELECT $7::text::halfvec(768) AS vec
-),
-nearest_texts AS (
+WITH matched_texts AS MATERIALIZED (
     SELECT c.text_hash,
-           (1.0 - (c.embedding::halfvec(768) <=> (SELECT vec FROM qv)))::float8 AS similarity
+           (1.0 - (c.embedding::halfvec(768) <=> $3::halfvec(768)))::float8 AS similarity
     FROM fact_embedding_cache c
-    WHERE c.model = $1
+    WHERE c.model = $4
       AND c.dims = 768
-      AND (c.embedding::halfvec(768) <=> (SELECT vec FROM qv)) <= (1.0 - $8::float8)
-    ORDER BY c.embedding::halfvec(768) <=> (SELECT vec FROM qv)
-    LIMIT $6
+      AND (c.embedding::halfvec(768) <=> $3::halfvec(768)) <= (1.0 - $5::float8)
+),
+best_per_doc AS MATERIALIZED (
+    SELECT DISTINCT ON (e.document_id, df.polarity)
+           e.document_id,
+           e.document_fact_id,
+           df.fact_key,
+           df.polarity,
+           df.value_text,
+           mt.similarity
+    FROM matched_texts mt
+    JOIN embeddings e
+      ON e.target_kind = 'fact'
+     AND e.model = $4
+     AND e.dims = 768
+     AND e.text_hash = mt.text_hash
+    JOIN document_facts df ON df.id = e.document_fact_id
+    WHERE ($6::text[] IS NULL OR df.fact_key = ANY($6::text[]))
+      AND ($7::text = '' OR df.fact_key LIKE $7::text || '%')
+      AND (
+          ($2::timestamptz IS NULL AND df.valid_to IS NULL)
+          OR ($2::timestamptz IS NOT NULL AND df.valid_from <= $2::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $2::timestamptz))
+      )
+    ORDER BY e.document_id, df.polarity, mt.similarity DESC, e.document_fact_id ASC
 )
-SELECT e.document_id,
-       e.document_fact_id,
-       df.fact_key,
-       df.polarity,
-       df.value_text,
-       nt.similarity
-FROM nearest_texts nt
-JOIN embeddings e
-  ON e.target_kind = 'fact'
- AND e.model = $1
- AND e.dims = 768
- AND e.text_hash = nt.text_hash
-JOIN document_facts df ON df.id = e.document_fact_id
-JOIN documents d ON d.id = e.document_id
-WHERE ($2::text[] IS NULL OR d.source = ANY($2::text[]))
-  AND ($3::text[] IS NULL OR df.fact_key = ANY($3::text[]))
-  AND ($4::text = '' OR df.fact_key LIKE $4::text || '%')
-  AND (
-      ($5::timestamptz IS NULL AND d.deleted_at IS NULL AND df.valid_to IS NULL)
-      OR ($5::timestamptz IS NOT NULL AND df.valid_from <= $5::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $5::timestamptz))
-  )
-ORDER BY nt.similarity DESC, e.document_fact_id ASC
-LIMIT $6
+SELECT b.document_id,
+       b.document_fact_id,
+       b.fact_key,
+       b.polarity,
+       b.value_text,
+       b.similarity
+FROM best_per_doc b
+JOIN documents d ON d.id = b.document_id
+WHERE ($1::text[] IS NULL OR d.source = ANY($1::text[]))
+  AND ($2::timestamptz IS NOT NULL OR d.deleted_at IS NULL)
 `
 
 type SearchFactEmbeddings768Params struct {
-	Model         string             `json:"model"`
 	Sources       []string           `json:"sources"`
+	AsOf          pgtype.Timestamptz `json:"as_of"`
+	QueryVector   interface{}        `json:"query_vector"`
+	Model         string             `json:"model"`
+	MinSimilarity float64            `json:"min_similarity"`
 	FactKeys      []string           `json:"fact_keys"`
 	FactKeyPrefix string             `json:"fact_key_prefix"`
-	AsOf          pgtype.Timestamptz `json:"as_of"`
-	RowLimit      int32              `json:"row_limit"`
-	QueryVector   string             `json:"query_vector"`
-	MinSimilarity float64            `json:"min_similarity"`
 }
 
 type SearchFactEmbeddings768Row struct {
@@ -299,14 +308,13 @@ type SearchFactEmbeddings768Row struct {
 
 func (q *Queries) SearchFactEmbeddings768(ctx context.Context, arg SearchFactEmbeddings768Params) ([]SearchFactEmbeddings768Row, error) {
 	rows, err := q.db.Query(ctx, searchFactEmbeddings768,
-		arg.Model,
 		arg.Sources,
+		arg.AsOf,
+		arg.QueryVector,
+		arg.Model,
+		arg.MinSimilarity,
 		arg.FactKeys,
 		arg.FactKeyPrefix,
-		arg.AsOf,
-		arg.RowLimit,
-		arg.QueryVector,
-		arg.MinSimilarity,
 	)
 	if err != nil {
 		return nil, err
@@ -334,16 +342,20 @@ func (q *Queries) SearchFactEmbeddings768(ctx context.Context, arg SearchFactEmb
 }
 
 const searchFactEmbeddingsForDocuments = `-- name: SearchFactEmbeddingsForDocuments :many
-WITH qv AS MATERIALIZED (
-    SELECT $3::text::halfvec AS vec
-),
-matched_texts AS MATERIALIZED (
+WITH matched_texts AS MATERIALIZED (
     SELECT c.text_hash,
-           (1.0 - (c.embedding <=> (SELECT vec FROM qv)))::float8 AS similarity
+           (1.0 - (c.embedding <=> $4::halfvec))::float8 AS similarity
     FROM fact_embedding_cache c
-    WHERE c.model = $4
-      AND c.dims = $5
-      AND (c.embedding <=> (SELECT vec FROM qv)) <= (1.0 - $6::float8)
+    WHERE c.model = $5
+      AND c.dims = $6
+      AND (c.embedding <=> $4::halfvec) <= (1.0 - $7::float8)
+),
+cand AS MATERIALIZED (
+    SELECT d.id AS document_id
+    FROM unnest($8::text[]) AS u(document_id)
+    JOIN documents d ON d.id = u.document_id
+    WHERE ($9::text[] IS NULL OR d.source = ANY($9::text[]))
+      AND ($3::timestamptz IS NOT NULL OR d.deleted_at IS NULL)
 ),
 matched_embs AS MATERIALIZED (
     SELECT e.document_id,
@@ -352,51 +364,45 @@ matched_embs AS MATERIALIZED (
     FROM matched_texts mt
     JOIN embeddings e
       ON e.target_kind = 'fact'
-     AND e.model = $4
-     AND e.dims = $5
+     AND e.model = $5
+     AND e.dims = $6
      AND e.text_hash = mt.text_hash
-     AND e.document_id = ANY($7::text[])
 ),
-best_per_doc AS MATERIALIZED (
-    SELECT DISTINCT ON (me.document_id, df.polarity)
-           me.document_id,
+scoped_embs AS MATERIALIZED (
+    SELECT me.document_id,
            me.document_fact_id,
-           df.fact_key,
-           df.polarity,
-           df.value_text,
            me.similarity
     FROM matched_embs me
-    JOIN document_facts df ON df.id = me.document_fact_id
-    WHERE ($8::text[] IS NULL OR df.fact_key = ANY($8::text[]))
-      AND ($9::text = '' OR df.fact_key LIKE $9::text || '%')
-      AND (
-          ($2::timestamptz IS NULL AND df.valid_to IS NULL)
-          OR ($2::timestamptz IS NOT NULL AND df.valid_from <= $2::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $2::timestamptz))
-      )
-    ORDER BY me.document_id, df.polarity, me.similarity DESC, me.document_fact_id ASC
+    JOIN cand ON cand.document_id = me.document_id
 )
-SELECT b.document_id,
-       b.document_fact_id,
-       b.fact_key,
-       b.polarity,
-       b.value_text,
-       b.similarity
-FROM best_per_doc b
-JOIN documents d ON d.id = b.document_id
-WHERE ($1::text[] IS NULL OR d.source = ANY($1::text[]))
-  AND ($2::timestamptz IS NOT NULL OR d.deleted_at IS NULL)
+SELECT DISTINCT ON (se.document_id, df.polarity)
+       se.document_id,
+       se.document_fact_id,
+       df.fact_key,
+       df.polarity,
+       df.value_text,
+       se.similarity
+FROM scoped_embs se
+JOIN document_facts df ON df.id = se.document_fact_id
+WHERE ($1::text[] IS NULL OR df.fact_key = ANY($1::text[]))
+  AND ($2::text = '' OR df.fact_key LIKE $2::text || '%')
+  AND (
+      ($3::timestamptz IS NULL AND df.valid_to IS NULL)
+      OR ($3::timestamptz IS NOT NULL AND df.valid_from <= $3::timestamptz AND (df.valid_to IS NULL OR df.valid_to > $3::timestamptz))
+  )
+ORDER BY se.document_id, df.polarity, se.similarity DESC, se.document_fact_id ASC
 `
 
 type SearchFactEmbeddingsForDocumentsParams struct {
-	Sources       []string           `json:"sources"`
+	FactKeys      []string           `json:"fact_keys"`
+	FactKeyPrefix string             `json:"fact_key_prefix"`
 	AsOf          pgtype.Timestamptz `json:"as_of"`
-	QueryVector   string             `json:"query_vector"`
+	QueryVector   interface{}        `json:"query_vector"`
 	Model         string             `json:"model"`
 	Dims          int32              `json:"dims"`
 	MinSimilarity float64            `json:"min_similarity"`
 	DocumentIds   []string           `json:"document_ids"`
-	FactKeys      []string           `json:"fact_keys"`
-	FactKeyPrefix string             `json:"fact_key_prefix"`
+	Sources       []string           `json:"sources"`
 }
 
 type SearchFactEmbeddingsForDocumentsRow struct {
@@ -410,15 +416,15 @@ type SearchFactEmbeddingsForDocumentsRow struct {
 
 func (q *Queries) SearchFactEmbeddingsForDocuments(ctx context.Context, arg SearchFactEmbeddingsForDocumentsParams) ([]SearchFactEmbeddingsForDocumentsRow, error) {
 	rows, err := q.db.Query(ctx, searchFactEmbeddingsForDocuments,
-		arg.Sources,
+		arg.FactKeys,
+		arg.FactKeyPrefix,
 		arg.AsOf,
 		arg.QueryVector,
 		arg.Model,
 		arg.Dims,
 		arg.MinSimilarity,
 		arg.DocumentIds,
-		arg.FactKeys,
-		arg.FactKeyPrefix,
+		arg.Sources,
 	)
 	if err != nil {
 		return nil, err
@@ -446,19 +452,16 @@ func (q *Queries) SearchFactEmbeddingsForDocuments(ctx context.Context, arg Sear
 }
 
 const searchFactEmbeddingsForSmallCandidates = `-- name: SearchFactEmbeddingsForSmallCandidates :many
-WITH qv AS MATERIALIZED (
-    SELECT $5::text::halfvec AS vec
-),
-doc_embs AS MATERIALIZED (
+WITH doc_embs AS MATERIALIZED (
     SELECT e.document_id,
            e.document_fact_id,
            e.text_hash
     FROM embeddings e
     WHERE e.target_kind = 'fact'
-      AND e.model = $6
-      AND e.dims = $7
+      AND e.model = $5
+      AND e.dims = $6
       AND e.text_hash IS NOT NULL
-      AND e.document_id = ANY($8::text[])
+      AND e.document_id = ANY($7::text[])
 ),
 unique_hashes AS MATERIALIZED (
     SELECT DISTINCT text_hash
@@ -466,13 +469,13 @@ unique_hashes AS MATERIALIZED (
 ),
 matched_texts AS MATERIALIZED (
     SELECT c.text_hash,
-           (1.0 - (c.embedding <=> (SELECT vec FROM qv)))::float8 AS similarity
+           (1.0 - (c.embedding <=> $8::halfvec))::float8 AS similarity
     FROM unique_hashes uh
     JOIN fact_embedding_cache c
-      ON c.model = $6
-     AND c.dims = $7
+      ON c.model = $5
+     AND c.dims = $6
      AND c.text_hash = uh.text_hash
-    WHERE (c.embedding <=> (SELECT vec FROM qv)) <= (1.0 - $9::float8)
+    WHERE (c.embedding <=> $8::halfvec) <= (1.0 - $9::float8)
 )
 SELECT de.document_id,
        de.document_fact_id,
@@ -498,10 +501,10 @@ type SearchFactEmbeddingsForSmallCandidatesParams struct {
 	FactKeys      []string           `json:"fact_keys"`
 	FactKeyPrefix string             `json:"fact_key_prefix"`
 	AsOf          pgtype.Timestamptz `json:"as_of"`
-	QueryVector   string             `json:"query_vector"`
 	Model         string             `json:"model"`
 	Dims          int32              `json:"dims"`
 	DocumentIds   []string           `json:"document_ids"`
+	QueryVector   interface{}        `json:"query_vector"`
 	MinSimilarity float64            `json:"min_similarity"`
 }
 
@@ -520,10 +523,10 @@ func (q *Queries) SearchFactEmbeddingsForSmallCandidates(ctx context.Context, ar
 		arg.FactKeys,
 		arg.FactKeyPrefix,
 		arg.AsOf,
-		arg.QueryVector,
 		arg.Model,
 		arg.Dims,
 		arg.DocumentIds,
+		arg.QueryVector,
 		arg.MinSimilarity,
 	)
 	if err != nil {

@@ -23,9 +23,7 @@ import (
 
 const (
 	defaultNLMinSimilarity = 0.65
-	defaultNLTopK          = 200
 	maxSearchLimit         = 50000
-	maxVectorTopK          = 10000
 )
 
 type evalOutcome struct {
@@ -128,10 +126,6 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 		if negSim <= 0 {
 			negSim = minSim
 		}
-		topK := q.TopK
-		if topK <= 0 {
-			topK = defaultNLTopK
-		}
 		embModel := s.embeddingModel
 		if embModel == "" {
 			embModel = "embedding"
@@ -141,7 +135,7 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 			Model:              embModel,
 			MinSimilarity:      minSim,
 			NegativeSimilarity: negSim,
-			TopK:               topK,
+			TopK:               q.TopK,
 			FactKeys:           normalizeSelectorList(q.FactKeys),
 			FactKeyPrefix:      strings.TrimSpace(q.FactKeyPrefix),
 		})
@@ -1464,12 +1458,6 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 	if kind != "fact" {
 		return evalSet{}, fmt.Errorf("%w: unsupported vector target_kind %q (only \"fact\" is supported)", ErrInvalidInput, v.TargetKind)
 	}
-	topK := int32(v.TopK)
-	if topK <= 0 {
-		topK = 200
-	} else if topK > maxVectorTopK {
-		topK = maxVectorTopK
-	}
 	vecStr := FormatVector(v.Vector)
 	dims := int32(len(v.Vector))
 	factKeys := normalizeSelectorList(v.FactKeys)
@@ -1524,8 +1512,17 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 			})
 		}
 	} else if len(scope.candidateDocIDs) > 0 {
-		// Exact cosine similarity over deduplicated halfvec fact_embedding_cache joined to large candidate set.
-		rows, err := s.queries.SearchFactEmbeddingsForDocuments(ctx, db.SearchFactEmbeddingsForDocumentsParams{
+		// Exact parallel cosine similarity over deduplicated halfvec fact_embedding_cache
+		// joined to a large candidate set (no top-K truncation).
+		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		if err != nil {
+			return evalSet{}, fmt.Errorf("begin vector search tx: %w", err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err := tx.Exec(ctx, "SET LOCAL jit = off; SET LOCAL parallel_setup_cost = 0; SET LOCAL parallel_tuple_cost = 0;"); err != nil {
+			return evalSet{}, fmt.Errorf("configure parallel vector scan: %w", err)
+		}
+		rows, err := s.queries.WithTx(tx).SearchFactEmbeddingsForDocuments(ctx, db.SearchFactEmbeddingsForDocumentsParams{
 			QueryVector:   vecStr,
 			Model:         v.Model,
 			Dims:          dims,
@@ -1555,15 +1552,15 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 			})
 		}
 	} else if dims == 768 {
-		// Use HNSW iterative scan so filtered queries (sources, fact_keys, valid_to IS NULL)
-		// do not lose recall under pgvector 0.8+.
+		// Exact parallel threshold scan over deduplicated 768d halfvec fact_embedding_cache
+		// with no top-K truncation so broad concepts and NOT predicates keep 100% recall.
 		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 		if err != nil {
 			return evalSet{}, fmt.Errorf("begin vector search tx: %w", err)
 		}
 		defer tx.Rollback(ctx)
-		if _, err := tx.Exec(ctx, "SET LOCAL hnsw.iterative_scan = 'strict_order'"); err != nil {
-			return evalSet{}, fmt.Errorf("set hnsw iterative_scan: %w", err)
+		if _, err := tx.Exec(ctx, "SET LOCAL jit = off; SET LOCAL parallel_setup_cost = 0; SET LOCAL parallel_tuple_cost = 0;"); err != nil {
+			return evalSet{}, fmt.Errorf("configure parallel vector scan: %w", err)
 		}
 		rows, err := s.queries.WithTx(tx).SearchFactEmbeddings768(ctx, db.SearchFactEmbeddings768Params{
 			QueryVector:   vecStr,
@@ -1573,7 +1570,6 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 			FactKeyPrefix: factKeyPrefix,
 			AsOf:          asOf,
 			MinSimilarity: v.MinSimilarity,
-			RowLimit:      topK,
 		})
 		if err != nil {
 			return evalSet{}, fmt.Errorf("search fact embeddings (768d): %w", err)
@@ -1594,7 +1590,15 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 			})
 		}
 	} else {
-		rows, err := s.queries.SearchFactEmbeddings(ctx, db.SearchFactEmbeddingsParams{
+		tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		if err != nil {
+			return evalSet{}, fmt.Errorf("begin vector search tx: %w", err)
+		}
+		defer tx.Rollback(ctx)
+		if _, err := tx.Exec(ctx, "SET LOCAL jit = off; SET LOCAL parallel_setup_cost = 0; SET LOCAL parallel_tuple_cost = 0;"); err != nil {
+			return evalSet{}, fmt.Errorf("configure parallel vector scan: %w", err)
+		}
+		rows, err := s.queries.WithTx(tx).SearchFactEmbeddings(ctx, db.SearchFactEmbeddingsParams{
 			QueryVector:   vecStr,
 			Model:         v.Model,
 			Dims:          dims,
@@ -1603,7 +1607,6 @@ func (s *Service) evalVector(ctx context.Context, v *VectorPredicate, scope sear
 			FactKeyPrefix: factKeyPrefix,
 			AsOf:          asOf,
 			MinSimilarity: v.MinSimilarity,
-			RowLimit:      topK,
 		})
 		if err != nil {
 			return evalSet{}, fmt.Errorf("search fact embeddings: %w", err)

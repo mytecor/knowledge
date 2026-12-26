@@ -598,10 +598,6 @@ func (s *Service) CompileQuery(ctx context.Context, opts CompileQueryOptions) (*
 	if negSim <= 0 {
 		negSim = minSim
 	}
-	topK := opts.TopK
-	if topK <= 0 {
-		topK = defaultNLTopK
-	}
 	embModel := strings.TrimSpace(s.embeddingModel)
 	if embModel == "" {
 		embModel = "embedding"
@@ -687,7 +683,7 @@ func (s *Service) CompileQuery(ctx context.Context, opts CompileQueryOptions) (*
 		Model:              embModel,
 		MinSimilarity:      minSim,
 		NegativeSimilarity: negSim,
-		TopK:               topK,
+		TopK:               opts.TopK,
 		FactKeys:           normalizeSelectorList(opts.FactKeys),
 		FactKeyPrefix:      strings.TrimSpace(opts.FactKeyPrefix),
 	})

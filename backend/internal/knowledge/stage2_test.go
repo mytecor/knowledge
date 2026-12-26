@@ -2,6 +2,7 @@ package knowledge_test
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"strings"
 	"sync"
@@ -224,7 +225,7 @@ func TestSearch_FactKeyScopedVectorAndPositiveCandidateNarrowing(t *testing.T) {
 		t.Fatalf("expected empty matches when ids_only=true, got %+v", res.Hits[0].Matches)
 	}
 
-	// 2. Global 768d HNSW iterative_scan with FactKeys=["building.amenity"] finds cheap-building
+	// 2. Global 768d exact threshold scan with FactKeys=["building.amenity"] finds cheap-building
 	//    even though 5 other unit.amenity rows have identical cosine=1.0!
 	resHNSW, err := svc.Search(ctx, knowledge.SearchQuery{
 		Condition: &knowledge.Condition{
@@ -238,10 +239,82 @@ func TestSearch_FactKeyScopedVectorAndPositiveCandidateNarrowing(t *testing.T) {
 		},
 	})
 	if err != nil {
-		t.Fatalf("hnsw iterative scan search: %v", err)
+		t.Fatalf("exact filtered vector search: %v", err)
 	}
 	if resHNSW.Total != 1 || resHNSW.Hits[0].DocumentID != "cheap-building" {
-		t.Fatalf("expected only cheap-building via filtered HNSW, got %+v", resHNSW.Hits)
+		t.Fatalf("expected only cheap-building via filtered exact scan, got %+v", resHNSW.Hits)
+	}
+
+	// 3. Global 768d search without document_ids must NOT truncate at the old defaultNLTopK=200
+	//    cap: seed 210 distinct stair-like vectors (>200) and verify both positive recall and
+	//    NOT exclusion include every single one above MinSimilarity.
+	stairAxis := make([]float32, 768)
+	stairAxis[3] = 1.0
+	for i := 0; i < 210; i++ {
+		id := fmt.Sprintf("stair-doc-%03d", i)
+		_, err := svc.IngestRevision(ctx, knowledge.IngestRevisionRequest{
+			DocumentID:     id,
+			Source:         "rentals",
+			SourceRevision: "r1",
+			Contents:       []knowledge.ContentInput{{Kind: knowledge.ContentKindText, TextBody: id}},
+			DeterministicFacts: []knowledge.FactInput{
+				{FactKey: "unit.layout", FactType: knowledge.FactTypeStatement, ValueText: strPtr(fmt.Sprintf("staircase variant %03d", i))},
+			},
+		})
+		if err != nil {
+			t.Fatalf("ingest %s: %v", id, err)
+		}
+		v := make([]float32, 768)
+		// Last document (i=209) has lower similarity (~0.78 >= 0.72) so any top-200 cap cuts it off.
+		if i == 209 {
+			v[3] = 0.78
+			v[4] = float32(math.Sqrt(1.0 - 0.78*0.78))
+		} else {
+			v[3] = 0.995
+			v[10+i] = float32(math.Sqrt(1.0 - 0.995*0.995))
+		}
+		snap, err := svc.GetDocument(ctx, id, nil, false)
+		if err != nil {
+			t.Fatalf("get doc %s: %v", id, err)
+		}
+		for _, f := range snap.Facts {
+			if f.FactKey == "unit.layout" {
+				if err := svc.UpsertEmbedding(ctx, knowledge.EmbeddingInput{
+					DocumentID: id, DocumentFactID: &f.ID, Model: "emb-768", Vector: v,
+				}); err != nil {
+					t.Fatalf("upsert emb %s: %v", id, err)
+				}
+			}
+		}
+	}
+	allStairs, err := svc.Search(ctx, knowledge.SearchQuery{
+		Source:  "rentals",
+		IDsOnly: true,
+		Limit:   500,
+		Condition: &knowledge.Condition{
+			Vector: &knowledge.VectorPredicate{
+				Model:         "emb-768",
+				Vector:        stairAxis,
+				FactKeys:      []string{"unit.layout"},
+				MinSimilarity: 0.72,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("global unbounded 768d search: %v", err)
+	}
+	if allStairs.Total != 210 {
+		t.Fatalf("expected all 210 stair docs without top-K truncation, got total=%d", allStairs.Total)
+	}
+	foundTail := false
+	for _, h := range allStairs.Hits {
+		if h.DocumentID == "stair-doc-209" {
+			foundTail = true
+			break
+		}
+	}
+	if !foundTail {
+		t.Fatalf("expected tail doc stair-doc-209 (sim 0.78 >= 0.72) to be returned beyond 200 closer docs")
 	}
 }
 
