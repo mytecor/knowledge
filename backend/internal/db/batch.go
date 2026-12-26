@@ -18,11 +18,12 @@ var (
 )
 
 const upsertReplicaFact = `-- name: UpsertReplicaFact :batchone
-INSERT INTO document_facts (document_id, fact_key, fact_type, polarity, value_fingerprint,
-                            value_text, value_num, value_bool, value_unit, value_json, confidence, valid_from)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+INSERT INTO document_facts (document_id, fact_key, scope, fact_type, polarity, value_fingerprint,
+                            value_text, value_num, value_num_max, value_bool, value_unit, value_json, confidence, valid_from)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 ON CONFLICT (document_id, fact_key, value_fingerprint) WHERE valid_to IS NULL DO UPDATE
-SET confidence = EXCLUDED.confidence, valid_from = EXCLUDED.valid_from
+SET confidence = EXCLUDED.confidence, valid_from = EXCLUDED.valid_from,
+    scope = EXCLUDED.scope, value_num_max = COALESCE(EXCLUDED.value_num_max, document_facts.value_num_max)
 RETURNING id
 `
 
@@ -35,11 +36,13 @@ type UpsertReplicaFactBatchResults struct {
 type UpsertReplicaFactParams struct {
 	DocumentID       string             `json:"document_id"`
 	FactKey          string             `json:"fact_key"`
+	Scope            string             `json:"scope"`
 	FactType         string             `json:"fact_type"`
 	Polarity         string             `json:"polarity"`
 	ValueFingerprint string             `json:"value_fingerprint"`
 	ValueText        pgtype.Text        `json:"value_text"`
 	ValueNum         pgtype.Float8      `json:"value_num"`
+	ValueNumMax      pgtype.Float8      `json:"value_num_max"`
 	ValueBool        pgtype.Bool        `json:"value_bool"`
 	ValueUnit        pgtype.Text        `json:"value_unit"`
 	ValueJson        []byte             `json:"value_json"`
@@ -53,11 +56,13 @@ func (q *Queries) UpsertReplicaFact(ctx context.Context, arg []UpsertReplicaFact
 		vals := []interface{}{
 			a.DocumentID,
 			a.FactKey,
+			a.Scope,
 			a.FactType,
 			a.Polarity,
 			a.ValueFingerprint,
 			a.ValueText,
 			a.ValueNum,
+			a.ValueNumMax,
 			a.ValueBool,
 			a.ValueUnit,
 			a.ValueJson,

@@ -688,12 +688,18 @@ docs:
 
 func replicaFactFingerprint(f FactView) string {
 	h := sha256.New()
+	if s := strings.ToLower(strings.TrimSpace(f.Scope)); s != "" {
+		fmt.Fprintf(h, "%s|", s)
+	}
 	fmt.Fprintf(h, "%s|%s|%s|", f.FactType, f.Polarity, f.FactKey)
 	if f.ValueText != nil {
 		h.Write([]byte("t:" + *f.ValueText))
 	}
 	if f.ValueNum != nil {
 		fmt.Fprintf(h, "|n:%.12g", *f.ValueNum)
+	}
+	if f.ValueNumMax != nil {
+		fmt.Fprintf(h, "|nx:%.12g", *f.ValueNumMax)
 	}
 	if f.ValueBool != nil {
 		fmt.Fprintf(h, "|b:%v", *f.ValueBool)

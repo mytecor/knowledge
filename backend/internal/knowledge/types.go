@@ -52,10 +52,12 @@ type ContentInput struct {
 type FactInput struct {
 	ContentHash string          `json:"content_hash,omitempty"`
 	FactKey     string          `json:"fact_key"`
+	Scope       string          `json:"scope,omitempty"`
 	FactType    FactType        `json:"fact_type"`
 	Polarity    Polarity        `json:"polarity,omitempty"`
 	ValueText   *string         `json:"value_text,omitempty"`
 	ValueNum    *float64        `json:"value_num,omitempty"`
+	ValueNumMax *float64        `json:"value_num_max,omitempty"`
 	ValueBool   *bool           `json:"value_bool,omitempty"`
 	ValueUnit   *string         `json:"value_unit,omitempty"`
 	ValueJSON   json.RawMessage `json:"value_json,omitempty"`
@@ -185,10 +187,12 @@ type FactView struct {
 	ID                int64              `json:"id"`
 	DocumentID        string             `json:"document_id"`
 	FactKey           string             `json:"fact_key"`
+	Scope             string             `json:"scope,omitempty"`
 	FactType          FactType           `json:"fact_type"`
 	Polarity          Polarity           `json:"polarity"`
 	ValueText         *string            `json:"value_text,omitempty"`
 	ValueNum          *float64           `json:"value_num,omitempty"`
+	ValueNumMax       *float64           `json:"value_num_max,omitempty"`
 	ValueBool         *bool              `json:"value_bool,omitempty"`
 	ValueUnit         *string            `json:"value_unit,omitempty"`
 	ValueJSON         json.RawMessage    `json:"value_json,omitempty"`

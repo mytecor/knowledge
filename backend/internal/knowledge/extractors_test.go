@@ -590,3 +590,85 @@ func TestBuildExtractionRequestBody_MediaSHA256Ref(t *testing.T) {
 		t.Fatalf("expected error for negative image_max_dim")
 	}
 }
+
+func TestNormalizeAndValidateFactsEnglishAndTypedSpecs(t *testing.T) {
+	raw := `{"facts":[
+		{"fact_key":"area_m2","scope":"unit","fact_type":"number","polarity":"positive","value_num":65,"value_unit":"sqm","excerpt":"Площадь 65 м²"},
+		{"fact_key":"sea_distance","scope":"nearby","fact_type":"number","polarity":"positive","value_num":1.2,"value_unit":"km","excerpt":"1.2 км до моря"},
+		{"fact_key":"floor","scope":"unit","fact_type":"number","polarity":"positive","value_num":3,"value_num_max":6,"excerpt":"этажи 3-6"},
+		{"fact_key":"electricity_fee","scope":"offer","fact_type":"string","polarity":"positive","value_text":"included","excerpt":"свет включён"},
+		{"fact_key":"area_m2","scope":"unit","fact_type":"number","polarity":"positive","value_num":99999,"value_unit":"m2","excerpt":"Площадь 65 м²"},
+		{"fact_key":"deposit","scope":"offer","fact_type":"statement","polarity":"positive","value_text":"2 месяца","excerpt":"депозит 2 месяца"},
+		{"fact_key":"balcony","scope":"unit","fact_type":"statement","polarity":"positive","value_text":"balcony | spacious","excerpt":"просторный балкон"}
+	]}`
+	source := "Площадь 65 м², 1.2 км до моря, этажи 3-6, свет включён, депозит 2 месяца, просторный балкон"
+
+	parsed, err := knowledge.ParseCanonicalFactsOutput(raw, knowledge.ExtractorLLM)
+	if err != nil {
+		t.Fatalf("ParseCanonicalFactsOutput: %v", err)
+	}
+	filtered := knowledge.FilterVerbatimExcerptFacts(parsed, source)
+	if len(filtered) != 7 {
+		t.Fatalf("expected all 7 facts to pass verbatim excerpt check, got %d", len(filtered))
+	}
+
+	minArea, maxArea := 8.0, 2000.0
+	minDist, maxDist := 10.0, 5000.0
+	minFloor, maxFloor := 1.0, 80.0
+	cfg := knowledge.ProfileConfig{
+		RequireVerbatimExcerpt: true,
+		RequireEnglishValues:   true,
+		FactSpecs: []knowledge.FactSpec{
+			{
+				Key: "area_m2", Scope: "unit", FactType: knowledge.FactTypeNumber, Unit: "m2",
+				UnitAliases: []knowledge.UnitAlias{{From: "sqm"}, {From: "m²"}},
+				Min:         &minArea, Max: &maxArea,
+			},
+			{
+				Key: "sea_distance", Scope: "nearby", FactType: knowledge.FactTypeNumber, Unit: "m",
+				UnitAliases: []knowledge.UnitAlias{{From: "meters"}, {From: "km", Scale: 1000}},
+				Min:         &minDist, Max: &maxDist,
+			},
+			{
+				Key: "floor", Scope: "unit", FactType: knowledge.FactTypeNumber,
+				Min: &minFloor, Max: &maxFloor,
+			},
+			{
+				Key: "electricity_fee", Scope: "offer", FactType: knowledge.FactTypeNumber, Unit: "vnd_kwh",
+				Enum: []string{"included", "state_tariff"},
+			},
+		},
+	}
+
+	got := knowledge.NormalizeAndValidateFacts(filtered, cfg)
+	if len(got) != 5 {
+		t.Fatalf("expected 5 valid normalized facts (dropped out-of-range area and Russian deposit), got %d: %+v", len(got), got)
+	}
+	if got[0].FactKey != "area_m2" || *got[0].ValueNum != 65 || *got[0].ValueUnit != "m2" || got[0].Excerpt != "Площадь 65 м²" {
+		t.Fatalf("unexpected area fact: %+v", got[0])
+	}
+	if got[1].FactKey != "sea_distance" || *got[1].ValueNum != 1200 || *got[1].ValueUnit != "m" {
+		t.Fatalf("unexpected sea_distance fact (expected km->m conversion): %+v", got[1])
+	}
+	if got[2].FactKey != "floor" || *got[2].ValueNum != 3 || got[2].ValueNumMax == nil || *got[2].ValueNumMax != 6 {
+		t.Fatalf("unexpected floor range fact: %+v", got[2])
+	}
+	if got[3].FactKey != "electricity_fee" || got[3].FactType != knowledge.FactTypeString || *got[3].ValueText != "included" {
+		t.Fatalf("unexpected electricity status fact: %+v", got[3])
+	}
+	if got[4].FactKey != "balcony" || got[4].Scope != "unit" {
+		t.Fatalf("unexpected balcony fact: %+v", got[4])
+	}
+
+	// Verify scope and value_num_max participate in fingerprints while unscoped fingerprints remain unchanged.
+	fpFloorSingle := knowledge.ComputeFactFingerprint(knowledge.FactInput{FactKey: "floor", Scope: "unit", FactType: knowledge.FactTypeNumber, ValueNum: &minFloor})
+	fpFloorRange := knowledge.ComputeFactFingerprint(got[2])
+	if fpFloorSingle == fpFloorRange {
+		t.Fatalf("expected range fingerprint to differ from single number fingerprint")
+	}
+	fpUnit := knowledge.ComputeFactFingerprint(knowledge.FactInput{FactKey: "pool", Scope: "unit", FactType: knowledge.FactTypeStatement, ValueText: got[4].ValueText})
+	fpBldg := knowledge.ComputeFactFingerprint(knowledge.FactInput{FactKey: "pool", Scope: "building", FactType: knowledge.FactTypeStatement, ValueText: got[4].ValueText})
+	if fpUnit == fpBldg {
+		t.Fatalf("expected different scopes to produce distinct fingerprints")
+	}
+}

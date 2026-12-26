@@ -1,29 +1,31 @@
 -- name: UpsertContentFact :one
 INSERT INTO content_facts (
     content_hash, profile_name, profile_version,
-    fact_key, fact_type, polarity, value_fingerprint,
-    value_text, value_num, value_bool, value_unit, value_json,
+    fact_key, scope, fact_type, polarity, value_fingerprint,
+    value_text, value_num, value_num_max, value_bool, value_unit, value_json,
     confidence, extractor, excerpt
 )
 VALUES (
     $1, $2, $3,
-    $4, $5, $6, $7,
-    $8, $9, $10, $11, $12,
-    $13, $14, $15
+    $4, $5, $6, $7, $8,
+    $9, $10, $11, $12, $13, $14,
+    $15, $16, $17
 )
 ON CONFLICT (content_hash, profile_name, profile_version, fact_key, value_fingerprint) DO UPDATE
 SET confidence = GREATEST(content_facts.confidence, EXCLUDED.confidence),
-    excerpt = COALESCE(EXCLUDED.excerpt, content_facts.excerpt)
+    excerpt = COALESCE(EXCLUDED.excerpt, content_facts.excerpt),
+    scope = EXCLUDED.scope,
+    value_num_max = COALESCE(EXCLUDED.value_num_max, content_facts.value_num_max)
 RETURNING id, content_hash, profile_name, profile_version,
     fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, extractor, excerpt, created_at;
+    value_json, confidence, extractor, excerpt, created_at, scope, value_num_max;
 
 -- name: ListContentFactsByHashAndProfile :many
 SELECT id, content_hash, profile_name, profile_version,
     fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, extractor, excerpt, created_at
+    value_json, confidence, extractor, excerpt, created_at, scope, value_num_max
 FROM content_facts
 WHERE content_hash = $1 AND profile_name = $2 AND profile_version = $3
 ORDER BY id;
@@ -32,27 +34,29 @@ ORDER BY id;
 SELECT id, content_hash, profile_name, profile_version,
     fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, extractor, excerpt, created_at
+    value_json, confidence, extractor, excerpt, created_at, scope, value_num_max
 FROM content_facts
 WHERE content_hash = $1
 ORDER BY id;
 
 -- name: UpsertActiveDocumentFact :one
 INSERT INTO document_facts (
-    document_id, fact_key, fact_type, polarity, value_fingerprint,
-    value_text, value_num, value_bool, value_unit, value_json,
+    document_id, fact_key, scope, fact_type, polarity, value_fingerprint,
+    value_text, value_num, value_num_max, value_bool, value_unit, value_json,
     confidence
 )
 VALUES (
-    $1, $2, $3, $4, $5,
-    $6, $7, $8, $9, $10,
-    $11
+    $1, $2, $3, $4, $5, $6,
+    $7, $8, $9, $10, $11, $12,
+    $13
 )
 ON CONFLICT (document_id, fact_key, value_fingerprint) WHERE valid_to IS NULL DO UPDATE
-SET confidence = GREATEST(document_facts.confidence, EXCLUDED.confidence)
+SET confidence = GREATEST(document_facts.confidence, EXCLUDED.confidence),
+    scope = EXCLUDED.scope,
+    value_num_max = COALESCE(EXCLUDED.value_num_max, document_facts.value_num_max)
 RETURNING id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at;
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at, scope, value_num_max;
 
 -- name: InsertFactEvidence :one
 INSERT INTO fact_evidences (
@@ -97,7 +101,7 @@ RETURNING df.id, df.fact_key, df.value_fingerprint;
 -- name: ListActiveDocumentFacts :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at, scope, value_num_max
 FROM document_facts
 WHERE document_id = $1
   AND valid_to IS NULL
@@ -106,7 +110,7 @@ ORDER BY fact_key, id;
 -- name: ListDocumentFactsAsOf :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at, scope, value_num_max
 FROM document_facts
 WHERE document_id = $1
   AND valid_from <= $2
@@ -116,7 +120,7 @@ ORDER BY fact_key, id;
 -- name: ListDocumentFactHistory :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at, scope, value_num_max
 FROM document_facts
 WHERE document_id = $1
 ORDER BY valid_from DESC, id DESC;
@@ -220,8 +224,8 @@ WHERE fe.document_fact_id = df.id
   AND (sqlc.narg('value_fingerprint')::text IS NULL OR df.value_fingerprint = sqlc.narg('value_fingerprint')::text);
 
 -- name: GetDocumentFactByID :one
-SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
-       value_text, value_num, value_bool, value_unit, valid_from, valid_to
+SELECT id, document_id, fact_key, scope, fact_type, polarity, value_fingerprint,
+       value_text, value_num, value_num_max, value_bool, value_unit, valid_from, valid_to
 FROM document_facts
 WHERE id = $1 AND document_id = $2;
 
@@ -277,7 +281,7 @@ SELECT EXISTS (
 -- name: ListActiveDocumentFactsByDocIDs :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at, scope, value_num_max
 FROM document_facts
 WHERE document_id = ANY(sqlc.arg('document_ids')::text[])
   AND valid_to IS NULL
@@ -287,7 +291,7 @@ ORDER BY document_id, fact_key, id;
 -- name: ListDocumentFactsAsOfByDocIDs :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at, scope, value_num_max
 FROM document_facts
 WHERE document_id = ANY(sqlc.arg('document_ids')::text[])
   AND valid_from <= sqlc.arg('as_of')::timestamptz
@@ -298,7 +302,7 @@ ORDER BY document_id, fact_key, id;
 -- name: ListDocumentFactHistoryByDocIDs :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at, scope, value_num_max
 FROM document_facts
 WHERE document_id = ANY(sqlc.arg('document_ids')::text[])
   AND (sqlc.narg('fact_keys')::text[] IS NULL OR fact_key = ANY(sqlc.narg('fact_keys')::text[]))

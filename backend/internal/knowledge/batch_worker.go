@@ -680,6 +680,7 @@ func (w *BatchExtractionWorker) importBatch(ctx context.Context, b db.Extraction
 				facts = FilterVerbatimExcerptFacts(facts, extractTextForLLM(content))
 			}
 		}
+		facts = NormalizeAndValidateFacts(facts, profileCfg)
 		req := ApplyExtractionRequest{
 			ContentHash:    item.ContentHash,
 			ProfileName:    b.ProfileName,

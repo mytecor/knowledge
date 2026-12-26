@@ -12,11 +12,12 @@ DELETE FROM document_facts WHERE id = ANY($1::bigint[]);
 DELETE FROM embeddings WHERE id = ANY($1::bigint[]);
 
 -- name: UpsertReplicaFact :batchone
-INSERT INTO document_facts (document_id, fact_key, fact_type, polarity, value_fingerprint,
-                            value_text, value_num, value_bool, value_unit, value_json, confidence, valid_from)
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+INSERT INTO document_facts (document_id, fact_key, scope, fact_type, polarity, value_fingerprint,
+                            value_text, value_num, value_num_max, value_bool, value_unit, value_json, confidence, valid_from)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
 ON CONFLICT (document_id, fact_key, value_fingerprint) WHERE valid_to IS NULL DO UPDATE
-SET confidence = EXCLUDED.confidence, valid_from = EXCLUDED.valid_from
+SET confidence = EXCLUDED.confidence, valid_from = EXCLUDED.valid_from,
+    scope = EXCLUDED.scope, value_num_max = COALESCE(EXCLUDED.value_num_max, document_facts.value_num_max)
 RETURNING id;
 
 -- name: UpsertReplicaLink :batchexec

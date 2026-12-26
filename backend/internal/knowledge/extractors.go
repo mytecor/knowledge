@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/mytecor/knowledge/backend/internal/db"
 	"github.com/mytecor/knowledge/backend/internal/llmclient"
@@ -33,10 +34,30 @@ type ProfileConfig struct {
 	Temperature            *float64   `json:"temperature,omitempty"`
 	MaxTokens              int        `json:"max_tokens,omitempty"`
 	RequireVerbatimExcerpt bool       `json:"require_verbatim_excerpt,omitempty"`
+	RequireEnglishValues   bool       `json:"require_english_values,omitempty"`
+	FactSpecs              []FactSpec `json:"fact_specs,omitempty"`
 	InlineImage            bool       `json:"inline_image,omitempty"`
 	ImageDetail            string     `json:"image_detail,omitempty"` // "auto" | "low" | "high"
 	ImageMaxDim            int        `json:"image_max_dim,omitempty"`
 	Rules                  []JSONRule `json:"rules,omitempty"`
+}
+
+// UnitAlias maps a raw unit string to a canonical unit with an optional multiplicative scale.
+type UnitAlias struct {
+	From  string  `json:"from"`
+	Scale float64 `json:"scale,omitempty"` // defaults to 1
+}
+
+// FactSpec declares validation and normalization rules for a canonical fact_key.
+type FactSpec struct {
+	Key         string      `json:"key"`
+	Scope       string      `json:"scope,omitempty"`
+	FactType    FactType    `json:"fact_type,omitempty"` // optional restriction
+	Unit        string      `json:"unit,omitempty"`      // canonical unit for numeric facts
+	UnitAliases []UnitAlias `json:"unit_aliases,omitempty"`
+	Enum        []string    `json:"enum,omitempty"` // allowed lowercase string values
+	Min         *float64    `json:"min,omitempty"`
+	Max         *float64    `json:"max,omitempty"`
 }
 
 // JSONRule maps a JSON path (dot notation with optional [*] array wildcard)
@@ -174,6 +195,199 @@ func FilterVerbatimExcerptFacts(facts []FactInput, sourceText string) []FactInpu
 		out = append(out, f)
 	}
 	return out
+}
+
+// IsEnglishValue reports whether s contains only ASCII/English characters and common
+// typographic punctuation (no Cyrillic, Vietnamese diacritics, CJK, or other non-Latin scripts).
+// Excerpts are intentionally NOT checked by this function because they must match source text verbatim.
+func IsEnglishValue(s string) bool {
+	for _, r := range s {
+		if r <= 0x7F {
+			continue
+		}
+		// Allow common typographic punctuation and unit symbols (–, —, ·, °, ², ³, ₫, €, £, ™, …).
+		switch r {
+		case '–', '—', '·', '°', '²', '³', '₫', '€', '£', '¥', '‘', '’', '“', '”', '…', '×', '±', '\u00A0':
+			continue
+		}
+		if unicode.IsLetter(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func jsonStringsAreEnglish(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return true
+	}
+	var walk func(any) bool
+	walk = func(node any) bool {
+		switch x := node.(type) {
+		case string:
+			return IsEnglishValue(x)
+		case []any:
+			for _, elem := range x {
+				if !walk(elem) {
+					return false
+				}
+			}
+		case map[string]any:
+			for k, val := range x {
+				if !IsEnglishValue(k) || !walk(val) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	return walk(v)
+}
+
+// NormalizeAndValidateFacts enforces ProfileConfig.RequireEnglishValues and FactSpecs
+// (canonical units, unit conversions, enum checks, numeric bounds, and default scopes).
+// Excerpts are preserved untouched in the source language.
+func NormalizeAndValidateFacts(facts []FactInput, cfg ProfileConfig) []FactInput {
+	if len(facts) == 0 || (!cfg.RequireEnglishValues && len(cfg.FactSpecs) == 0) {
+		return facts
+	}
+	specsByKey := make(map[string]FactSpec, len(cfg.FactSpecs))
+	for _, sp := range cfg.FactSpecs {
+		k := strings.ToLower(strings.TrimSpace(sp.Key))
+		if k != "" {
+			specsByKey[k] = sp
+		}
+	}
+
+	out := make([]FactInput, 0, len(facts))
+	for _, f := range facts {
+		f.FactKey = strings.TrimSpace(f.FactKey)
+		f.Scope = strings.ToLower(strings.TrimSpace(f.Scope))
+		// Normalize legacy "fact:<scope>" into clean scope when present.
+		if strings.HasPrefix(f.FactKey, "fact:") && f.Scope == "" {
+			f.Scope = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(f.FactKey, "fact:")))
+		}
+
+		if cfg.RequireEnglishValues {
+			if !IsEnglishValue(f.FactKey) || !IsEnglishValue(f.Scope) {
+				continue
+			}
+			if f.ValueText != nil && !IsEnglishValue(*f.ValueText) {
+				continue
+			}
+			if f.ValueUnit != nil && !IsEnglishValue(*f.ValueUnit) {
+				continue
+			}
+			if !jsonStringsAreEnglish(f.ValueJSON) {
+				continue
+			}
+		}
+
+		if sp, ok := specsByKey[strings.ToLower(f.FactKey)]; ok {
+			normalized, valid := applyFactSpec(f, sp)
+			if !valid {
+				continue
+			}
+			f = normalized
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+func applyFactSpec(f FactInput, sp FactSpec) (FactInput, bool) {
+	if sp.Scope != "" && f.Scope == "" {
+		f.Scope = strings.ToLower(strings.TrimSpace(sp.Scope))
+	}
+	if sp.FactType != "" && f.FactType != sp.FactType {
+		// Allow string status values (e.g. "included", "state_tariff") when Enum is also defined.
+		if !(f.FactType == FactTypeString && len(sp.Enum) > 0) {
+			return f, false
+		}
+	}
+	if f.FactType == FactTypeNumber {
+		if f.ValueNum == nil {
+			return f, false
+		}
+		scale := 1.0
+		if sp.Unit != "" {
+			canonUnit := strings.TrimSpace(sp.Unit)
+			rawUnit := ""
+			if f.ValueUnit != nil {
+				rawUnit = strings.ToLower(strings.TrimSpace(*f.ValueUnit))
+			}
+			if rawUnit != "" && !strings.EqualFold(rawUnit, canonUnit) {
+				matched := false
+				for _, alias := range sp.UnitAliases {
+					if strings.EqualFold(strings.TrimSpace(alias.From), rawUnit) {
+						if alias.Scale > 0 {
+							scale = alias.Scale
+						}
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					return f, false
+				}
+			}
+			u := canonUnit
+			f.ValueUnit = &u
+		}
+		v := *f.ValueNum * scale
+		f.ValueNum = &v
+		if f.ValueNumMax != nil {
+			vmax := *f.ValueNumMax * scale
+			if vmax < v {
+				return f, false
+			}
+			if vmax == v {
+				f.ValueNumMax = nil
+			} else {
+				f.ValueNumMax = &vmax
+			}
+		}
+		if sp.Min != nil && *f.ValueNum < *sp.Min {
+			return f, false
+		}
+		if sp.Max != nil {
+			upper := *f.ValueNum
+			if f.ValueNumMax != nil {
+				upper = *f.ValueNumMax
+			}
+			if upper > *sp.Max {
+				return f, false
+			}
+		}
+		// Clear redundant ValueJSON on typed numeric facts.
+		f.ValueJSON = nil
+		return f, true
+	}
+	if f.FactType == FactTypeString && len(sp.Enum) > 0 {
+		if f.ValueText == nil {
+			return f, false
+		}
+		val := strings.ToLower(strings.TrimSpace(*f.ValueText))
+		matched := false
+		for _, allowed := range sp.Enum {
+			if strings.EqualFold(allowed, val) {
+				val = strings.ToLower(allowed)
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return f, false
+		}
+		f.ValueText = &val
+		f.ValueJSON = nil
+		return f, true
+	}
+	return f, true
 }
 
 // ImageInliner downloads an http(s) image URL and returns a base64 data URI.
@@ -458,16 +672,18 @@ func CanonicalFactsJSONSchema() map[string]any {
 							"additionalProperties": false,
 							"required":             []string{"fact_key", "fact_type", "polarity"},
 							"properties": map[string]any{
-								"fact_key":   map[string]any{"type": "string"},
-								"fact_type":  map[string]any{"type": "string", "enum": []string{"string", "number", "bool", "json", "statement"}},
-								"polarity":   map[string]any{"type": "string", "enum": []string{"positive", "negative"}},
-								"value_text": map[string]any{"type": []string{"string", "null"}},
-								"value_num":  map[string]any{"type": []string{"number", "null"}},
-								"value_bool": map[string]any{"type": []string{"boolean", "null"}},
-								"value_unit": map[string]any{"type": []string{"string", "null"}},
-								"value_json": map[string]any{"type": []string{"object", "array", "null"}},
-								"confidence": map[string]any{"type": []string{"number", "null"}},
-								"excerpt":    map[string]any{"type": []string{"string", "null"}},
+								"fact_key":      map[string]any{"type": "string"},
+								"scope":         map[string]any{"type": []string{"string", "null"}},
+								"fact_type":     map[string]any{"type": "string", "enum": []string{"string", "number", "bool", "json", "statement"}},
+								"polarity":      map[string]any{"type": "string", "enum": []string{"positive", "negative"}},
+								"value_text":    map[string]any{"type": []string{"string", "null"}},
+								"value_num":     map[string]any{"type": []string{"number", "null"}},
+								"value_num_max": map[string]any{"type": []string{"number", "null"}},
+								"value_bool":    map[string]any{"type": []string{"boolean", "null"}},
+								"value_unit":    map[string]any{"type": []string{"string", "null"}},
+								"value_json":    map[string]any{"type": []string{"object", "array", "null"}},
+								"confidence":    map[string]any{"type": []string{"number", "null"}},
+								"excerpt":       map[string]any{"type": []string{"string", "null"}},
 							},
 						},
 					},
@@ -499,6 +715,7 @@ func CompactFactsJSONSchema() map[string]any {
 							"required":             []string{"fact_key", "fact_type", "polarity", "value_text"},
 							"properties": map[string]any{
 								"fact_key":   map[string]any{"type": "string"},
+								"scope":      map[string]any{"type": []string{"string", "null"}},
 								"fact_type":  map[string]any{"type": "string", "enum": []string{"string", "statement"}},
 								"polarity":   map[string]any{"type": "string", "enum": []string{"positive", "negative"}},
 								"value_text": map[string]any{"type": "string"},
@@ -703,16 +920,18 @@ type canonicalFactsEnvelope struct {
 }
 
 type canonicalFactItem struct {
-	FactKey    string          `json:"fact_key"`
-	FactType   FactType        `json:"fact_type"`
-	Polarity   Polarity        `json:"polarity"`
-	ValueText  *string         `json:"value_text,omitempty"`
-	ValueNum   *float64        `json:"value_num,omitempty"`
-	ValueBool  *bool           `json:"value_bool,omitempty"`
-	ValueUnit  *string         `json:"value_unit,omitempty"`
-	ValueJSON  json.RawMessage `json:"value_json,omitempty"`
-	Confidence *float64        `json:"confidence,omitempty"`
-	Excerpt    *string         `json:"excerpt,omitempty"`
+	FactKey     string          `json:"fact_key"`
+	Scope       *string         `json:"scope,omitempty"`
+	FactType    FactType        `json:"fact_type"`
+	Polarity    Polarity        `json:"polarity"`
+	ValueText   *string         `json:"value_text,omitempty"`
+	ValueNum    *float64        `json:"value_num,omitempty"`
+	ValueNumMax *float64        `json:"value_num_max,omitempty"`
+	ValueBool   *bool           `json:"value_bool,omitempty"`
+	ValueUnit   *string         `json:"value_unit,omitempty"`
+	ValueJSON   json.RawMessage `json:"value_json,omitempty"`
+	Confidence  *float64        `json:"confidence,omitempty"`
+	Excerpt     *string         `json:"excerpt,omitempty"`
 }
 
 // ParseCanonicalFactsOutput parses {"facts": [...]} (or a bare [...]) into normalized FactInputs.
@@ -783,18 +1002,24 @@ func ParseCanonicalFactsOutput(rawJSON string, extractor string) ([]FactInput, e
 			}
 		}
 
+		scope := ""
+		if item.Scope != nil {
+			scope = strings.ToLower(strings.TrimSpace(*item.Scope))
+		}
 		out = append(out, FactInput{
-			FactKey:    key,
-			FactType:   ft,
-			Polarity:   polarity,
-			ValueText:  valText,
-			ValueNum:   item.ValueNum,
-			ValueBool:  item.ValueBool,
-			ValueUnit:  valUnit,
-			ValueJSON:  valJSON,
-			Confidence: conf,
-			Extractor:  extractor,
-			Excerpt:    excerpt,
+			FactKey:     key,
+			Scope:       scope,
+			FactType:    ft,
+			Polarity:    polarity,
+			ValueText:   valText,
+			ValueNum:    item.ValueNum,
+			ValueNumMax: item.ValueNumMax,
+			ValueBool:   item.ValueBool,
+			ValueUnit:   valUnit,
+			ValueJSON:   valJSON,
+			Confidence:  conf,
+			Extractor:   extractor,
+			Excerpt:     excerpt,
 		})
 	}
 	return out, nil

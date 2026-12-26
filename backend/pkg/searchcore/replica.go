@@ -3,6 +3,7 @@ package searchcore
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -152,8 +153,9 @@ func replicaLink(doc string, id int64, ref FactEmbeddingRef) db.UpsertReplicaLin
 
 func replicaFactParams(k factKey, f FactView) db.UpsertReplicaFactParams {
 	p := db.UpsertReplicaFactParams{
-		DocumentID: k.document, FactKey: k.key, ValueFingerprint: k.fingerprint,
-		FactType: string(f.FactType), Polarity: string(f.Polarity), Confidence: f.Confidence,
+		DocumentID: k.document, FactKey: k.key, Scope: strings.ToLower(strings.TrimSpace(f.Scope)),
+		ValueFingerprint: k.fingerprint,
+		FactType:         string(f.FactType), Polarity: string(f.Polarity), Confidence: f.Confidence,
 		ValidFrom: pgtype.Timestamptz{Time: f.ValidFrom, Valid: true},
 	}
 	if len(f.ValueJSON) > 0 {
@@ -167,6 +169,9 @@ func replicaFactParams(k factKey, f FactView) db.UpsertReplicaFactParams {
 	}
 	if f.ValueNum != nil {
 		p.ValueNum = pgtype.Float8{Float64: *f.ValueNum, Valid: true}
+	}
+	if f.ValueNumMax != nil {
+		p.ValueNumMax = pgtype.Float8{Float64: *f.ValueNumMax, Valid: true}
 	}
 	if f.ValueBool != nil {
 		p.ValueBool = pgtype.Bool{Bool: *f.ValueBool, Valid: true}

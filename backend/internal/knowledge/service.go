@@ -901,8 +901,8 @@ func (s *Service) GetDocument(ctx context.Context, documentID string, asOf *time
 			return nil, fmt.Errorf("list document fact history: %w", err)
 		}
 		for _, r := range rows {
-			factViews = append(factViews, factRowToView(r.ID, r.DocumentID, r.FactKey, r.FactType, r.Polarity,
-				r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.ValueJson,
+			factViews = append(factViews, factRowToView(r.ID, r.DocumentID, r.FactKey, r.Scope, r.FactType, r.Polarity,
+				r.ValueText, r.ValueNum, r.ValueNumMax, r.ValueBool, r.ValueUnit, r.ValueJson,
 				r.Confidence, r.ValidFrom, r.ValidTo, r.InvalidatedReason))
 		}
 	case asOf != nil:
@@ -914,8 +914,8 @@ func (s *Service) GetDocument(ctx context.Context, documentID string, asOf *time
 			return nil, fmt.Errorf("list document facts as_of: %w", err)
 		}
 		for _, r := range rows {
-			factViews = append(factViews, factRowToView(r.ID, r.DocumentID, r.FactKey, r.FactType, r.Polarity,
-				r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.ValueJson,
+			factViews = append(factViews, factRowToView(r.ID, r.DocumentID, r.FactKey, r.Scope, r.FactType, r.Polarity,
+				r.ValueText, r.ValueNum, r.ValueNumMax, r.ValueBool, r.ValueUnit, r.ValueJson,
 				r.Confidence, r.ValidFrom, r.ValidTo, r.InvalidatedReason))
 		}
 	default:
@@ -924,8 +924,8 @@ func (s *Service) GetDocument(ctx context.Context, documentID string, asOf *time
 			return nil, fmt.Errorf("list active document facts: %w", err)
 		}
 		for _, r := range rows {
-			factViews = append(factViews, factRowToView(r.ID, r.DocumentID, r.FactKey, r.FactType, r.Polarity,
-				r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.ValueJson,
+			factViews = append(factViews, factRowToView(r.ID, r.DocumentID, r.FactKey, r.Scope, r.FactType, r.Polarity,
+				r.ValueText, r.ValueNum, r.ValueNumMax, r.ValueBool, r.ValueUnit, r.ValueJson,
 				r.Confidence, r.ValidFrom, r.ValidTo, r.InvalidatedReason))
 		}
 	}
@@ -1505,6 +1505,7 @@ func inputFromContentFact(cf db.ContentFact) FactInput {
 	f := FactInput{
 		ContentHash: cf.ContentHash,
 		FactKey:     cf.FactKey,
+		Scope:       cf.Scope,
 		FactType:    FactType(cf.FactType),
 		Polarity:    Polarity(cf.Polarity),
 		ValueJSON:   cf.ValueJson,
@@ -1518,6 +1519,10 @@ func inputFromContentFact(cf db.ContentFact) FactInput {
 	if cf.ValueNum.Valid {
 		v := cf.ValueNum.Float64
 		f.ValueNum = &v
+	}
+	if cf.ValueNumMax.Valid {
+		v := cf.ValueNumMax.Float64
+		f.ValueNumMax = &v
 	}
 	if cf.ValueBool.Valid {
 		v := cf.ValueBool.Bool
@@ -1644,6 +1649,7 @@ func upsertContentFactTx(ctx context.Context, q *db.Queries, contentHash, profil
 		ProfileName:      profileName,
 		ProfileVersion:   profileVersion,
 		FactKey:          f.FactKey,
+		Scope:            strings.ToLower(strings.TrimSpace(f.Scope)),
 		FactType:         string(f.FactType),
 		Polarity:         string(f.Polarity),
 		ValueFingerprint: ComputeFactFingerprint(f),
@@ -1656,6 +1662,9 @@ func upsertContentFactTx(ctx context.Context, q *db.Queries, contentHash, profil
 	}
 	if f.ValueNum != nil {
 		params.ValueNum = pgtype.Float8{Float64: *f.ValueNum, Valid: true}
+	}
+	if f.ValueNumMax != nil {
+		params.ValueNumMax = pgtype.Float8{Float64: *f.ValueNumMax, Valid: true}
 	}
 	if f.ValueBool != nil {
 		params.ValueBool = pgtype.Bool{Bool: *f.ValueBool, Valid: true}
@@ -1683,6 +1692,7 @@ func upsertActiveDocumentFactTx(ctx context.Context, q *db.Queries, docID string
 	params := db.UpsertActiveDocumentFactParams{
 		DocumentID:       docID,
 		FactKey:          f.FactKey,
+		Scope:            strings.ToLower(strings.TrimSpace(f.Scope)),
 		FactType:         string(f.FactType),
 		Polarity:         string(f.Polarity),
 		ValueFingerprint: ComputeFactFingerprint(f),
@@ -1695,6 +1705,9 @@ func upsertActiveDocumentFactTx(ctx context.Context, q *db.Queries, docID string
 	if f.ValueNum != nil {
 		params.ValueNum = pgtype.Float8{Float64: *f.ValueNum, Valid: true}
 	}
+	if f.ValueNumMax != nil {
+		params.ValueNumMax = pgtype.Float8{Float64: *f.ValueNumMax, Valid: true}
+	}
 	if f.ValueBool != nil {
 		params.ValueBool = pgtype.Bool{Bool: *f.ValueBool, Valid: true}
 	}
@@ -1705,8 +1718,8 @@ func upsertActiveDocumentFactTx(ctx context.Context, q *db.Queries, docID string
 }
 
 func factRowToView(
-	id int64, docID, factKey, factType, polarity string,
-	valText pgtype.Text, valNum pgtype.Float8, valBool pgtype.Bool, valUnit pgtype.Text,
+	id int64, docID, factKey, scope, factType, polarity string,
+	valText pgtype.Text, valNum, valNumMax pgtype.Float8, valBool pgtype.Bool, valUnit pgtype.Text,
 	valJSON []byte,
 	confidence float64, validFrom, validTo pgtype.Timestamptz, invalidatedReason pgtype.Text,
 ) FactView {
@@ -1714,6 +1727,7 @@ func factRowToView(
 		ID:         id,
 		DocumentID: docID,
 		FactKey:    factKey,
+		Scope:      scope,
 		FactType:   FactType(factType),
 		Polarity:   Polarity(polarity),
 		ValueJSON:  valJSON,
@@ -1727,6 +1741,10 @@ func factRowToView(
 	if valNum.Valid {
 		v := valNum.Float64
 		fv.ValueNum = &v
+	}
+	if valNumMax.Valid {
+		v := valNumMax.Float64
+		fv.ValueNumMax = &v
 	}
 	if valBool.Valid {
 		v := valBool.Bool

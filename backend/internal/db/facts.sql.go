@@ -37,8 +37,8 @@ func (q *Queries) GetContentExtraction(ctx context.Context, arg GetContentExtrac
 }
 
 const getDocumentFactByID = `-- name: GetDocumentFactByID :one
-SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
-       value_text, value_num, value_bool, value_unit, valid_from, valid_to
+SELECT id, document_id, fact_key, scope, fact_type, polarity, value_fingerprint,
+       value_text, value_num, value_num_max, value_bool, value_unit, valid_from, valid_to
 FROM document_facts
 WHERE id = $1 AND document_id = $2
 `
@@ -52,11 +52,13 @@ type GetDocumentFactByIDRow struct {
 	ID               int64              `json:"id"`
 	DocumentID       string             `json:"document_id"`
 	FactKey          string             `json:"fact_key"`
+	Scope            string             `json:"scope"`
 	FactType         string             `json:"fact_type"`
 	Polarity         string             `json:"polarity"`
 	ValueFingerprint string             `json:"value_fingerprint"`
 	ValueText        pgtype.Text        `json:"value_text"`
 	ValueNum         pgtype.Float8      `json:"value_num"`
+	ValueNumMax      pgtype.Float8      `json:"value_num_max"`
 	ValueBool        pgtype.Bool        `json:"value_bool"`
 	ValueUnit        pgtype.Text        `json:"value_unit"`
 	ValidFrom        pgtype.Timestamptz `json:"valid_from"`
@@ -70,11 +72,13 @@ func (q *Queries) GetDocumentFactByID(ctx context.Context, arg GetDocumentFactBy
 		&i.ID,
 		&i.DocumentID,
 		&i.FactKey,
+		&i.Scope,
 		&i.FactType,
 		&i.Polarity,
 		&i.ValueFingerprint,
 		&i.ValueText,
 		&i.ValueNum,
+		&i.ValueNumMax,
 		&i.ValueBool,
 		&i.ValueUnit,
 		&i.ValidFrom,
@@ -242,7 +246,7 @@ func (q *Queries) LiftDocumentFactSuppression(ctx context.Context, arg LiftDocum
 const listActiveDocumentFacts = `-- name: ListActiveDocumentFacts :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at, scope, value_num_max
 FROM document_facts
 WHERE document_id = $1
   AND valid_to IS NULL
@@ -275,6 +279,8 @@ func (q *Queries) ListActiveDocumentFacts(ctx context.Context, documentID string
 			&i.ValidTo,
 			&i.InvalidatedReason,
 			&i.CreatedAt,
+			&i.Scope,
+			&i.ValueNumMax,
 		); err != nil {
 			return nil, err
 		}
@@ -289,7 +295,7 @@ func (q *Queries) ListActiveDocumentFacts(ctx context.Context, documentID string
 const listActiveDocumentFactsByDocIDs = `-- name: ListActiveDocumentFactsByDocIDs :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at, scope, value_num_max
 FROM document_facts
 WHERE document_id = ANY($1::text[])
   AND valid_to IS NULL
@@ -328,6 +334,8 @@ func (q *Queries) ListActiveDocumentFactsByDocIDs(ctx context.Context, arg ListA
 			&i.ValidTo,
 			&i.InvalidatedReason,
 			&i.CreatedAt,
+			&i.Scope,
+			&i.ValueNumMax,
 		); err != nil {
 			return nil, err
 		}
@@ -419,7 +427,7 @@ const listAllContentFactsByHash = `-- name: ListAllContentFactsByHash :many
 SELECT id, content_hash, profile_name, profile_version,
     fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, extractor, excerpt, created_at
+    value_json, confidence, extractor, excerpt, created_at, scope, value_num_max
 FROM content_facts
 WHERE content_hash = $1
 ORDER BY id
@@ -452,6 +460,8 @@ func (q *Queries) ListAllContentFactsByHash(ctx context.Context, contentHash str
 			&i.Extractor,
 			&i.Excerpt,
 			&i.CreatedAt,
+			&i.Scope,
+			&i.ValueNumMax,
 		); err != nil {
 			return nil, err
 		}
@@ -499,7 +509,7 @@ const listContentFactsByHashAndProfile = `-- name: ListContentFactsByHashAndProf
 SELECT id, content_hash, profile_name, profile_version,
     fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, extractor, excerpt, created_at
+    value_json, confidence, extractor, excerpt, created_at, scope, value_num_max
 FROM content_facts
 WHERE content_hash = $1 AND profile_name = $2 AND profile_version = $3
 ORDER BY id
@@ -538,6 +548,8 @@ func (q *Queries) ListContentFactsByHashAndProfile(ctx context.Context, arg List
 			&i.Extractor,
 			&i.Excerpt,
 			&i.CreatedAt,
+			&i.Scope,
+			&i.ValueNumMax,
 		); err != nil {
 			return nil, err
 		}
@@ -552,7 +564,7 @@ func (q *Queries) ListContentFactsByHashAndProfile(ctx context.Context, arg List
 const listDocumentFactHistory = `-- name: ListDocumentFactHistory :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at, scope, value_num_max
 FROM document_facts
 WHERE document_id = $1
 ORDER BY valid_from DESC, id DESC
@@ -584,6 +596,8 @@ func (q *Queries) ListDocumentFactHistory(ctx context.Context, documentID string
 			&i.ValidTo,
 			&i.InvalidatedReason,
 			&i.CreatedAt,
+			&i.Scope,
+			&i.ValueNumMax,
 		); err != nil {
 			return nil, err
 		}
@@ -598,7 +612,7 @@ func (q *Queries) ListDocumentFactHistory(ctx context.Context, documentID string
 const listDocumentFactHistoryByDocIDs = `-- name: ListDocumentFactHistoryByDocIDs :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at, scope, value_num_max
 FROM document_facts
 WHERE document_id = ANY($1::text[])
   AND ($2::text[] IS NULL OR fact_key = ANY($2::text[]))
@@ -636,6 +650,8 @@ func (q *Queries) ListDocumentFactHistoryByDocIDs(ctx context.Context, arg ListD
 			&i.ValidTo,
 			&i.InvalidatedReason,
 			&i.CreatedAt,
+			&i.Scope,
+			&i.ValueNumMax,
 		); err != nil {
 			return nil, err
 		}
@@ -650,7 +666,7 @@ func (q *Queries) ListDocumentFactHistoryByDocIDs(ctx context.Context, arg ListD
 const listDocumentFactsAsOf = `-- name: ListDocumentFactsAsOf :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at, scope, value_num_max
 FROM document_facts
 WHERE document_id = $1
   AND valid_from <= $2
@@ -689,6 +705,8 @@ func (q *Queries) ListDocumentFactsAsOf(ctx context.Context, arg ListDocumentFac
 			&i.ValidTo,
 			&i.InvalidatedReason,
 			&i.CreatedAt,
+			&i.Scope,
+			&i.ValueNumMax,
 		); err != nil {
 			return nil, err
 		}
@@ -703,7 +721,7 @@ func (q *Queries) ListDocumentFactsAsOf(ctx context.Context, arg ListDocumentFac
 const listDocumentFactsAsOfByDocIDs = `-- name: ListDocumentFactsAsOfByDocIDs :many
 SELECT id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at, scope, value_num_max
 FROM document_facts
 WHERE document_id = ANY($1::text[])
   AND valid_from <= $2::timestamptz
@@ -744,6 +762,8 @@ func (q *Queries) ListDocumentFactsAsOfByDocIDs(ctx context.Context, arg ListDoc
 			&i.ValidTo,
 			&i.InvalidatedReason,
 			&i.CreatedAt,
+			&i.Scope,
+			&i.ValueNumMax,
 		); err != nil {
 			return nil, err
 		}
@@ -1061,30 +1081,34 @@ func (q *Queries) RevokeSupersededProfileEvidences(ctx context.Context, arg Revo
 
 const upsertActiveDocumentFact = `-- name: UpsertActiveDocumentFact :one
 INSERT INTO document_facts (
-    document_id, fact_key, fact_type, polarity, value_fingerprint,
-    value_text, value_num, value_bool, value_unit, value_json,
+    document_id, fact_key, scope, fact_type, polarity, value_fingerprint,
+    value_text, value_num, value_num_max, value_bool, value_unit, value_json,
     confidence
 )
 VALUES (
-    $1, $2, $3, $4, $5,
-    $6, $7, $8, $9, $10,
-    $11
+    $1, $2, $3, $4, $5, $6,
+    $7, $8, $9, $10, $11, $12,
+    $13
 )
 ON CONFLICT (document_id, fact_key, value_fingerprint) WHERE valid_to IS NULL DO UPDATE
-SET confidence = GREATEST(document_facts.confidence, EXCLUDED.confidence)
+SET confidence = GREATEST(document_facts.confidence, EXCLUDED.confidence),
+    scope = EXCLUDED.scope,
+    value_num_max = COALESCE(EXCLUDED.value_num_max, document_facts.value_num_max)
 RETURNING id, document_id, fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at
+    value_json, confidence, valid_from, valid_to, invalidated_reason, created_at, scope, value_num_max
 `
 
 type UpsertActiveDocumentFactParams struct {
 	DocumentID       string        `json:"document_id"`
 	FactKey          string        `json:"fact_key"`
+	Scope            string        `json:"scope"`
 	FactType         string        `json:"fact_type"`
 	Polarity         string        `json:"polarity"`
 	ValueFingerprint string        `json:"value_fingerprint"`
 	ValueText        pgtype.Text   `json:"value_text"`
 	ValueNum         pgtype.Float8 `json:"value_num"`
+	ValueNumMax      pgtype.Float8 `json:"value_num_max"`
 	ValueBool        pgtype.Bool   `json:"value_bool"`
 	ValueUnit        pgtype.Text   `json:"value_unit"`
 	ValueJson        []byte        `json:"value_json"`
@@ -1095,11 +1119,13 @@ func (q *Queries) UpsertActiveDocumentFact(ctx context.Context, arg UpsertActive
 	row := q.db.QueryRow(ctx, upsertActiveDocumentFact,
 		arg.DocumentID,
 		arg.FactKey,
+		arg.Scope,
 		arg.FactType,
 		arg.Polarity,
 		arg.ValueFingerprint,
 		arg.ValueText,
 		arg.ValueNum,
+		arg.ValueNumMax,
 		arg.ValueBool,
 		arg.ValueUnit,
 		arg.ValueJson,
@@ -1123,6 +1149,8 @@ func (q *Queries) UpsertActiveDocumentFact(ctx context.Context, arg UpsertActive
 		&i.ValidTo,
 		&i.InvalidatedReason,
 		&i.CreatedAt,
+		&i.Scope,
+		&i.ValueNumMax,
 	)
 	return i, err
 }
@@ -1155,23 +1183,25 @@ func (q *Queries) UpsertContentExtraction(ctx context.Context, arg UpsertContent
 const upsertContentFact = `-- name: UpsertContentFact :one
 INSERT INTO content_facts (
     content_hash, profile_name, profile_version,
-    fact_key, fact_type, polarity, value_fingerprint,
-    value_text, value_num, value_bool, value_unit, value_json,
+    fact_key, scope, fact_type, polarity, value_fingerprint,
+    value_text, value_num, value_num_max, value_bool, value_unit, value_json,
     confidence, extractor, excerpt
 )
 VALUES (
     $1, $2, $3,
-    $4, $5, $6, $7,
-    $8, $9, $10, $11, $12,
-    $13, $14, $15
+    $4, $5, $6, $7, $8,
+    $9, $10, $11, $12, $13, $14,
+    $15, $16, $17
 )
 ON CONFLICT (content_hash, profile_name, profile_version, fact_key, value_fingerprint) DO UPDATE
 SET confidence = GREATEST(content_facts.confidence, EXCLUDED.confidence),
-    excerpt = COALESCE(EXCLUDED.excerpt, content_facts.excerpt)
+    excerpt = COALESCE(EXCLUDED.excerpt, content_facts.excerpt),
+    scope = EXCLUDED.scope,
+    value_num_max = COALESCE(EXCLUDED.value_num_max, content_facts.value_num_max)
 RETURNING id, content_hash, profile_name, profile_version,
     fact_key, fact_type, polarity, value_fingerprint,
     value_text, value_num, value_bool, value_unit,
-    value_json, confidence, extractor, excerpt, created_at
+    value_json, confidence, extractor, excerpt, created_at, scope, value_num_max
 `
 
 type UpsertContentFactParams struct {
@@ -1179,11 +1209,13 @@ type UpsertContentFactParams struct {
 	ProfileName      string        `json:"profile_name"`
 	ProfileVersion   int32         `json:"profile_version"`
 	FactKey          string        `json:"fact_key"`
+	Scope            string        `json:"scope"`
 	FactType         string        `json:"fact_type"`
 	Polarity         string        `json:"polarity"`
 	ValueFingerprint string        `json:"value_fingerprint"`
 	ValueText        pgtype.Text   `json:"value_text"`
 	ValueNum         pgtype.Float8 `json:"value_num"`
+	ValueNumMax      pgtype.Float8 `json:"value_num_max"`
 	ValueBool        pgtype.Bool   `json:"value_bool"`
 	ValueUnit        pgtype.Text   `json:"value_unit"`
 	ValueJson        []byte        `json:"value_json"`
@@ -1198,11 +1230,13 @@ func (q *Queries) UpsertContentFact(ctx context.Context, arg UpsertContentFactPa
 		arg.ProfileName,
 		arg.ProfileVersion,
 		arg.FactKey,
+		arg.Scope,
 		arg.FactType,
 		arg.Polarity,
 		arg.ValueFingerprint,
 		arg.ValueText,
 		arg.ValueNum,
+		arg.ValueNumMax,
 		arg.ValueBool,
 		arg.ValueUnit,
 		arg.ValueJson,
@@ -1229,6 +1263,8 @@ func (q *Queries) UpsertContentFact(ctx context.Context, arg UpsertContentFactPa
 		&i.Extractor,
 		&i.Excerpt,
 		&i.CreatedAt,
+		&i.Scope,
+		&i.ValueNumMax,
 	)
 	return i, err
 }

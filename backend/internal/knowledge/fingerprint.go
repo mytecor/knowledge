@@ -31,7 +31,7 @@ func ComputeContentHash(in ContentInput) string {
 	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
-// ComputeFactFingerprint returns a canonical fingerprint for a fact's polarity + typed value + unit.
+// ComputeFactFingerprint returns a canonical fingerprint for a fact's scope + polarity + typed value + unit.
 // Two evidences confirming the exact same assertion produce the same fingerprint so they attach
 // to the same active document_fact row.
 func ComputeFactFingerprint(in FactInput) string {
@@ -39,6 +39,7 @@ func ComputeFactFingerprint(in FactInput) string {
 	if polarity == "" {
 		polarity = PolarityPositive
 	}
+	scope := strings.ToLower(strings.TrimSpace(in.Scope))
 	unit := strings.ToLower(strings.TrimSpace(derefString(in.ValueUnit)))
 
 	var valPart string
@@ -46,6 +47,9 @@ func ComputeFactFingerprint(in FactInput) string {
 	case FactTypeNumber:
 		if in.ValueNum != nil {
 			valPart = strconv.FormatFloat(*in.ValueNum, 'g', 12, 64)
+		}
+		if in.ValueNumMax != nil {
+			valPart += ".." + strconv.FormatFloat(*in.ValueNumMax, 'g', 12, 64)
 		}
 	case FactTypeBool:
 		if in.ValueBool != nil {
@@ -59,6 +63,9 @@ func ComputeFactFingerprint(in FactInput) string {
 	}
 
 	raw := fmt.Sprintf("%s|%s|%s|%s", in.FactType, polarity, unit, valPart)
+	if scope != "" {
+		raw = scope + "|" + raw
+	}
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:16])
 }

@@ -253,6 +253,7 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 	if cfg.RequireVerbatimExcerpt && ext == ExtractorLLM {
 		facts = FilterVerbatimExcerptFacts(facts, extractTextForLLM(content))
 	}
+	facts = NormalizeAndValidateFacts(facts, cfg)
 
 	// Broadcast to all currently active matching documents referencing content_hash
 	// so content-deduplicated jobs fan out to every referencing document atomically.

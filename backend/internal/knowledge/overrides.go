@@ -194,8 +194,8 @@ func (s *Service) AssertDocumentFacts(ctx context.Context, req AssertDocumentFac
 		}
 
 		applied = append(applied, factRowToView(
-			df.ID, df.DocumentID, df.FactKey, df.FactType, df.Polarity,
-			df.ValueText, df.ValueNum, df.ValueBool, df.ValueUnit, df.ValueJson,
+			df.ID, df.DocumentID, df.FactKey, df.Scope, df.FactType, df.Polarity,
+			df.ValueText, df.ValueNum, df.ValueNumMax, df.ValueBool, df.ValueUnit, df.ValueJson,
 			df.Confidence, df.ValidFrom, df.ValidTo, df.InvalidatedReason,
 		))
 	}
@@ -522,8 +522,8 @@ func (s *Service) BatchGetDocuments(ctx context.Context, req BatchGetDocumentsRe
 				return nil, fmt.Errorf("list batch fact history: %w", err)
 			}
 			for _, r := range rows {
-				fv := factRowToView(r.ID, r.DocumentID, r.FactKey, r.FactType, r.Polarity,
-					r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.ValueJson,
+				fv := factRowToView(r.ID, r.DocumentID, r.FactKey, r.Scope, r.FactType, r.Polarity,
+					r.ValueText, r.ValueNum, r.ValueNumMax, r.ValueBool, r.ValueUnit, r.ValueJson,
 					r.Confidence, r.ValidFrom, r.ValidTo, r.InvalidatedReason)
 				factsByDoc[r.DocumentID] = append(factsByDoc[r.DocumentID], fv)
 				allFactIDs = append(allFactIDs, r.ID)
@@ -538,8 +538,8 @@ func (s *Service) BatchGetDocuments(ctx context.Context, req BatchGetDocumentsRe
 				return nil, fmt.Errorf("list batch facts as_of: %w", err)
 			}
 			for _, r := range rows {
-				fv := factRowToView(r.ID, r.DocumentID, r.FactKey, r.FactType, r.Polarity,
-					r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.ValueJson,
+				fv := factRowToView(r.ID, r.DocumentID, r.FactKey, r.Scope, r.FactType, r.Polarity,
+					r.ValueText, r.ValueNum, r.ValueNumMax, r.ValueBool, r.ValueUnit, r.ValueJson,
 					r.Confidence, r.ValidFrom, r.ValidTo, r.InvalidatedReason)
 				factsByDoc[r.DocumentID] = append(factsByDoc[r.DocumentID], fv)
 				allFactIDs = append(allFactIDs, r.ID)
@@ -553,8 +553,8 @@ func (s *Service) BatchGetDocuments(ctx context.Context, req BatchGetDocumentsRe
 				return nil, fmt.Errorf("list batch active facts: %w", err)
 			}
 			for _, r := range rows {
-				fv := factRowToView(r.ID, r.DocumentID, r.FactKey, r.FactType, r.Polarity,
-					r.ValueText, r.ValueNum, r.ValueBool, r.ValueUnit, r.ValueJson,
+				fv := factRowToView(r.ID, r.DocumentID, r.FactKey, r.Scope, r.FactType, r.Polarity,
+					r.ValueText, r.ValueNum, r.ValueNumMax, r.ValueBool, r.ValueUnit, r.ValueJson,
 					r.Confidence, r.ValidFrom, r.ValidTo, r.InvalidatedReason)
 				factsByDoc[r.DocumentID] = append(factsByDoc[r.DocumentID], fv)
 				allFactIDs = append(allFactIDs, r.ID)

@@ -46,6 +46,8 @@ type ContentFact struct {
 	Extractor        string             `json:"extractor"`
 	Excerpt          pgtype.Text        `json:"excerpt"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	Scope            string             `json:"scope"`
+	ValueNumMax      pgtype.Float8      `json:"value_num_max"`
 }
 
 type Document struct {
@@ -74,6 +76,8 @@ type DocumentFact struct {
 	ValidTo           pgtype.Timestamptz `json:"valid_to"`
 	InvalidatedReason pgtype.Text        `json:"invalidated_reason"`
 	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	Scope             string             `json:"scope"`
+	ValueNumMax       pgtype.Float8      `json:"value_num_max"`
 }
 
 type DocumentFactSuppression struct {
