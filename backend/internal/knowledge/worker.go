@@ -226,7 +226,7 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 			return "", fmt.Errorf("%w: extractor %q requires ChatExtractor client", ErrInvalidInput, ext)
 		}
 		inliner, _ := w.extractor.(ImageInliner)
-		body, skip, err := BuildExtractionRequestBody(ctx, cfg, w.extractor.DefaultModel(), content, inliner)
+		body, skip, err := BuildExtractionRequestBody(ctx, cfg.ForAttempt(job.Attempts), w.extractor.DefaultModel(), content, inliner)
 		if err != nil {
 			return "", err
 		}

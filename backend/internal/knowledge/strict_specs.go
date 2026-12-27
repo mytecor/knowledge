@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 // NumericUnit describes one comparable set of values. Aliases may change scale
@@ -137,8 +139,8 @@ func ParseProfileOutput(cfg ProfileConfig, raw, source string) ([]FactInput, err
 	return facts, nil
 }
 
-// Recover the original span when the only discrepancy is whitespace or
-// Markdown emphasis around whole words. Never store the model's rewrite.
+// Recover the original span when the only discrepancy is whitespace,
+// Markdown emphasis or letter styling. Never store the model's rewrite.
 // Ambiguous matches, edits inside tokens and non-contiguous quotes fail.
 func exactExcerpt(source, quote string) string {
 	quote = strings.TrimSpace(quote)
@@ -146,16 +148,22 @@ func exactExcerpt(source, quote string) string {
 		return quote
 	}
 	words := strings.Fields(quote)
-	tokens := strings.Fields(source)
-	if len(words) < 2 || len(words) > len(tokens) {
+	rawTokens := strings.Fields(source)
+	if len(words) < 2 || len(words) > len(rawTokens) {
 		return ""
 	}
 	match := -1
-	clean := func(s string) string { return strings.TrimSuffix(strings.TrimPrefix(s, "**"), "**") }
+	for i, w := range words {
+		words[i] = excerptToken(w)
+	}
+	tokens := make([]string, len(rawTokens))
+	for i, tok := range rawTokens {
+		tokens[i] = excerptToken(tok)
+	}
 	for start := 0; start <= len(tokens)-len(words); start++ {
 		ok := true
 		for i, w := range words {
-			if clean(w) != clean(tokens[start+i]) {
+			if w != tokens[start+i] {
 				ok = false
 				break
 			}
@@ -171,7 +179,7 @@ func exactExcerpt(source, quote string) string {
 		return ""
 	}
 	offset, begin := 0, 0
-	for i, tok := range tokens[:match+len(words)] {
+	for i, tok := range rawTokens[:match+len(words)] {
 		offset += strings.Index(source[offset:], tok)
 		if i == match {
 			begin = offset
@@ -179,6 +187,21 @@ func exactExcerpt(source, quote string) string {
 		offset += len(tok)
 	}
 	return source[begin:offset]
+}
+
+// Normalize mathematical letter styles and composed accents only for
+// matching. A full compatibility fold would conflate 5² and 52.
+func excerptToken(s string) string {
+	s = strings.TrimSuffix(strings.TrimPrefix(s, "**"), "**")
+	s = strings.Map(func(r rune) rune {
+		if r >= 0x1d400 && r <= 0x1d7ff {
+			for _, plain := range norm.NFKC.String(string(r)) {
+				return plain
+			}
+		}
+		return r
+	}, s)
+	return norm.NFC.String(s)
 }
 
 func normalizeStrictFacts(facts []FactInput, cfg ProfileConfig) []FactInput {

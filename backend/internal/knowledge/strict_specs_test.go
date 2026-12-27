@@ -255,3 +255,26 @@ func TestStrictQuoteAlignmentAndConflictingAmounts(t *testing.T) {
 		}
 	}
 }
+
+func TestStrictStyledExcerptKeepsOriginalAndRetryIsLocal(t *testing.T) {
+	cfg := strictProfile(t)
+	cfg.UserPrompt = "base"
+	cfg.RetryUserPrompt = "check support"
+	if cfg.ForAttempt(2).UserPrompt != "base\n\ncheck support" || cfg.ForAttempt(1).UserPrompt != "base" {
+		t.Fatal("recovery prompt leaked across attempts")
+	}
+	const reply = `{"facts":[{"fact_key":"feature","scope":"unit","polarity":"positive","value_text":"full","confidence":0.95,"excerpt":"full nội thất"}]}`
+	const original = "𝗳𝘂𝗹𝗹 𝗻𝗼̣̂𝗶 𝘁𝗵𝗮̂́𝘁"
+	got, err := knowledge.ParseProfileOutput(cfg, reply, "abc "+original+" xyz")
+	if err != nil || len(got) != 1 || got[0].Excerpt != original {
+		t.Fatalf("styled quote: %+v %v", got, err)
+	}
+	for _, source := range []string{"full nội thật", "full nội", "𝗳𝘂𝗹𝗹 nội thấtX"} {
+		if _, err := knowledge.ParseProfileOutput(cfg, reply, source); err == nil {
+			t.Errorf("accepted %q", source)
+		}
+	}
+	if _, err := knowledge.ParseProfileOutput(cfg, strings.Replace(reply, "full nội thất", "size 52", 1), "size 5²"); err == nil {
+		t.Fatal("mismatched numeric glyphs")
+	}
+}

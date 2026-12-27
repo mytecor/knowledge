@@ -31,6 +31,7 @@ type ProfileConfig struct {
 	Model                  string     `json:"model,omitempty"`
 	SystemPrompt           string     `json:"system_prompt,omitempty"`
 	UserPrompt             string     `json:"user_prompt,omitempty"`
+	RetryUserPrompt        string     `json:"retry_user_prompt,omitempty"`
 	ResponseFormat         string     `json:"response_format,omitempty"` // "json_schema" (default) | "compact_json_schema" | "json_object"
 	Temperature            *float64   `json:"temperature,omitempty"`
 	MaxTokens              int        `json:"max_tokens,omitempty"`
@@ -766,6 +767,15 @@ Each fact object must have:
 - typed value field matching fact_type ("value_text", "value_num", "value_bool", or "value_json")
 - optional "value_unit", "confidence" (0..1), and "excerpt"
 If no facts apply, return {"facts": []}.`
+
+// ForAttempt selects recovery instructions without changing other jobs
+// sharing the same batch config. Attempts are one-based after claiming.
+func (c ProfileConfig) ForAttempt(attempt int32) ProfileConfig {
+	if attempt > 1 && c.StrictFactSpecs && strings.TrimSpace(c.RetryUserPrompt) != "" {
+		c.UserPrompt = strings.TrimSpace(c.UserPrompt + "\n\n" + c.RetryUserPrompt)
+	}
+	return c
+}
 
 // BuildExtractionRequestBody builds the OpenAI-compatible /v1/chat/completions payload
 // for both sync and batch execution. Returns (body, skip=true, nil) when the content

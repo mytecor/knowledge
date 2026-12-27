@@ -307,7 +307,7 @@ func (w *BatchExtractionWorker) collectProfileBatch(ctx context.Context, profile
 			go func() {
 				defer wg.Done()
 				for idx := range indexCh {
-					body, skip, err := BuildExtractionRequestBody(ctx, cfg, defaultModel, prepared[idx].content, inliner)
+					body, skip, err := BuildExtractionRequestBody(ctx, cfg.ForAttempt(prepared[idx].job.Attempts), defaultModel, prepared[idx].content, inliner)
 					if err != nil {
 						built[idx].buildErr = err
 						continue
