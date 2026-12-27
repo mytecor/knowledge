@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode"
@@ -36,6 +37,8 @@ type ProfileConfig struct {
 	RequireVerbatimExcerpt bool       `json:"require_verbatim_excerpt,omitempty"`
 	RequireEnglishValues   bool       `json:"require_english_values,omitempty"`
 	FactSpecs              []FactSpec `json:"fact_specs,omitempty"`
+	StrictFactSpecs        bool       `json:"strict_fact_specs,omitempty"`
+	AllowedScopes          []string   `json:"allowed_scopes,omitempty"`
 	InlineImage            bool       `json:"inline_image,omitempty"`
 	ImageDetail            string     `json:"image_detail,omitempty"` // "auto" | "low" | "high"
 	ImageMaxDim            int        `json:"image_max_dim,omitempty"`
@@ -50,14 +53,22 @@ type UnitAlias struct {
 
 // FactSpec declares validation and normalization rules for a canonical fact_key.
 type FactSpec struct {
-	Key         string      `json:"key"`
-	Scope       string      `json:"scope,omitempty"`
-	FactType    FactType    `json:"fact_type,omitempty"` // optional restriction
-	Unit        string      `json:"unit,omitempty"`      // canonical unit for numeric facts
-	UnitAliases []UnitAlias `json:"unit_aliases,omitempty"`
-	Enum        []string    `json:"enum,omitempty"` // allowed lowercase string values
-	Min         *float64    `json:"min,omitempty"`
-	Max         *float64    `json:"max,omitempty"`
+	Key            string        `json:"key"`
+	Scope          string        `json:"scope,omitempty"`
+	FactType       FactType      `json:"fact_type,omitempty"` // optional restriction
+	Unit           string        `json:"unit,omitempty"`      // canonical unit for numeric facts
+	UnitAliases    []UnitAlias   `json:"unit_aliases,omitempty"`
+	Enum           []string      `json:"enum,omitempty"` // allowed lowercase string values
+	Min            *float64      `json:"min,omitempty"`
+	Max            *float64      `json:"max,omitempty"`
+	Units          []NumericUnit `json:"units,omitempty"` // alternatives, each with its own dimension and bounds
+	Integer        bool          `json:"integer,omitempty"`
+	UniquePerUnit  bool          `json:"unique_per_unit,omitempty"`
+	DateKey        string        `json:"date_key,omitempty"`        // canonical output key for calendar values in an enum field
+	ExcerptPattern string        `json:"excerpt_pattern,omitempty"` // optional support check, never used to generate facts
+	excerptRE      *regexp.Regexp
+	ValueAliases   map[string]string `json:"value_aliases,omitempty"`
+	NegativeValues []string          `json:"negative_values,omitempty"`
 }
 
 // JSONRule maps a JSON path (dot notation with optional [*] array wildcard)
@@ -176,6 +187,11 @@ func ParseProfileConfig(raw json.RawMessage) (ProfileConfig, error) {
 	if cfg.ImageMaxDim < 0 {
 		return ProfileConfig{}, fmt.Errorf("%w: image_max_dim must be non-negative", ErrInvalidInput)
 	}
+	if cfg.StrictFactSpecs {
+		if err := validateStrictSpecs(cfg); err != nil {
+			return ProfileConfig{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		}
+	}
 	return cfg, nil
 }
 
@@ -252,6 +268,9 @@ func jsonStringsAreEnglish(raw json.RawMessage) bool {
 // (canonical units, unit conversions, enum checks, numeric bounds, and default scopes).
 // Excerpts are preserved untouched in the source language.
 func NormalizeAndValidateFacts(facts []FactInput, cfg ProfileConfig) []FactInput {
+	if cfg.StrictFactSpecs {
+		return normalizeStrictFacts(facts, cfg)
+	}
 	if len(facts) == 0 || (!cfg.RequireEnglishValues && len(cfg.FactSpecs) == 0) {
 		return facts
 	}
@@ -848,6 +867,9 @@ func BuildExtractionRequestBody(
 }
 
 func buildResponseFormat(cfg ProfileConfig) map[string]any {
+	if cfg.StrictFactSpecs {
+		return typedFactsJSONSchema(cfg)
+	}
 	switch strings.ToLower(strings.TrimSpace(cfg.ResponseFormat)) {
 	case "json_object":
 		return map[string]any{"type": "json_object"}

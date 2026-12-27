@@ -219,6 +219,8 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 			return "", err
 		}
 
+		facts = NormalizeAndValidateFacts(facts, cfg)
+
 	case ExtractorLLM, ExtractorVLM:
 		if w.extractor == nil {
 			return "", fmt.Errorf("%w: extractor %q requires ChatExtractor client", ErrInvalidInput, ext)
@@ -241,7 +243,7 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 		if err != nil {
 			return "", err
 		}
-		facts, err = ParseExtractorOutput(ext, rawContent)
+		facts, err = ParseProfileOutput(cfg, rawContent, extractTextForLLM(content))
 		if err != nil {
 			return "", err
 		}
@@ -249,11 +251,6 @@ func (w *ExtractionWorker) executeJob(ctx context.Context, job db.ClaimNextExtra
 	default:
 		return "", fmt.Errorf("%w: unsupported profile extractor %q", ErrInvalidInput, ext)
 	}
-
-	if cfg.RequireVerbatimExcerpt && ext == ExtractorLLM {
-		facts = FilterVerbatimExcerptFacts(facts, extractTextForLLM(content))
-	}
-	facts = NormalizeAndValidateFacts(facts, cfg)
 
 	// Broadcast to all currently active matching documents referencing content_hash
 	// so content-deduplicated jobs fan out to every referencing document atomically.

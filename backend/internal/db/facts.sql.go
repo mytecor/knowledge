@@ -874,6 +874,48 @@ func (q *Queries) ListPrimaryEvidenceSourcesByFactIDs(ctx context.Context, arg L
 	return items, nil
 }
 
+const refreshReplacedContentFacts = `-- name: RefreshReplacedContentFacts :exec
+UPDATE document_facts AS df
+SET confidence = cf.confidence,
+    value_text = CASE WHEN df.fact_type = 'number' THEN cf.value_text ELSE df.value_text END
+FROM fact_evidences AS ev
+JOIN content_facts AS cf ON cf.id = ev.content_fact_id
+WHERE ev.document_id = $1
+  AND ev.content_hash = $2
+  AND ev.profile_name = $3
+  AND ev.profile_version = $4
+  AND ev.active
+  AND df.id = ev.document_fact_id
+  AND df.valid_to IS NULL
+  AND (df.confidence IS DISTINCT FROM cf.confidence OR
+       (df.fact_type = 'number' AND df.value_text IS DISTINCT FROM cf.value_text))
+  AND NOT EXISTS (
+      SELECT 1 FROM fact_evidences AS other
+      WHERE other.document_fact_id = df.id AND other.active
+        AND other.content_fact_id IS DISTINCT FROM ev.content_fact_id
+  )
+`
+
+type RefreshReplacedContentFactsParams struct {
+	DocumentID     string      `json:"document_id"`
+	ContentHash    pgtype.Text `json:"content_hash"`
+	ProfileName    string      `json:"profile_name"`
+	ProfileVersion int32       `json:"profile_version"`
+}
+
+// An unchanged fingerprint reuses the document row. Once the old evidence
+// has been revoked its default confidence (or redundant numeric label)
+// must not mask a newer extraction. Preserve independently supported facts.
+func (q *Queries) RefreshReplacedContentFacts(ctx context.Context, arg RefreshReplacedContentFactsParams) error {
+	_, err := q.db.Exec(ctx, refreshReplacedContentFacts,
+		arg.DocumentID,
+		arg.ContentHash,
+		arg.ProfileName,
+		arg.ProfileVersion,
+	)
+	return err
+}
+
 const revokeAllDocumentEvidences = `-- name: RevokeAllDocumentEvidences :execrows
 UPDATE fact_evidences
 SET active = false,

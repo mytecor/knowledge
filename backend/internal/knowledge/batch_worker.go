@@ -633,16 +633,15 @@ func (w *BatchExtractionWorker) importBatch(ctx context.Context, b db.Extraction
 		return fmt.Errorf("list items for import batch %d: %w", b.ID, err)
 	}
 
-	extractorType := ExtractorLLM
-	var profileCfg ProfileConfig
-	if profile, err := w.svc.queries.GetExtractionProfile(ctx, db.GetExtractionProfileParams{
-		Name:    b.ProfileName,
-		Version: b.ProfileVersion,
-	}); err == nil {
-		if cfg, err := ParseProfileConfig(profile.Config); err == nil {
-			profileCfg = cfg
-			extractorType = cfg.NormalizedExtractor()
-		}
+	profile, err := w.svc.queries.GetExtractionProfile(ctx, db.GetExtractionProfileParams{
+		Name: b.ProfileName, Version: b.ProfileVersion,
+	})
+	if err != nil {
+		return fmt.Errorf("load profile for batch %d: %w", b.ID, err)
+	}
+	profileCfg, err := ParseProfileConfig(profile.Config)
+	if err != nil {
+		return fmt.Errorf("parse profile for batch %d: %w", b.ID, err)
 	}
 
 	for _, item := range items {
@@ -670,17 +669,20 @@ func (w *BatchExtractionWorker) importBatch(ctx context.Context, b db.Extraction
 			continue
 		}
 
-		facts, err := ParseExtractorOutput(extractorType, line.Content)
+		var source string
+		if profileCfg.RequireVerbatimExcerpt && profileCfg.NormalizedExtractor() == ExtractorLLM {
+			content, contentErr := w.svc.queries.GetContent(ctx, item.ContentHash)
+			if contentErr != nil {
+				w.failOrRetryItem(ctx, b.ID, item, "load excerpt source: "+contentErr.Error())
+				continue
+			}
+			source = extractTextForLLM(content)
+		}
+		facts, err := ParseProfileOutput(profileCfg, line.Content, source)
 		if err != nil {
 			w.failOrRetryItem(ctx, b.ID, item, err.Error())
 			continue
 		}
-		if profileCfg.RequireVerbatimExcerpt && extractorType == ExtractorLLM {
-			if content, contentErr := w.svc.queries.GetContent(ctx, item.ContentHash); contentErr == nil {
-				facts = FilterVerbatimExcerptFacts(facts, extractTextForLLM(content))
-			}
-		}
-		facts = NormalizeAndValidateFacts(facts, profileCfg)
 		req := ApplyExtractionRequest{
 			ContentHash:    item.ContentHash,
 			ProfileName:    b.ProfileName,

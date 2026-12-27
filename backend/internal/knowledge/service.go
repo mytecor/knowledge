@@ -731,33 +731,11 @@ func (s *Service) ApplyContentExtraction(ctx context.Context, req ApplyExtractio
 			}
 		}
 
-		// Zero-downtime profile version replacement: revoke evidences from other versions
-		// of the same profile_name on this (document_id, content_hash), then close facts
-		// that have no remaining active evidences.
-		revoked, err := q.RevokeSupersededProfileEvidences(ctx, db.RevokeSupersededProfileEvidencesParams{
-			DocumentID:     t.docID,
-			ContentHash:    pgtype.Text{String: req.ContentHash, Valid: true},
-			ProfileName:    req.ProfileName,
-			ProfileVersion: req.ProfileVersion,
-			RevokedReason:  pgtype.Text{String: "profile_superseded", Valid: true},
-		})
+		docInvalidatedIDs, err := replaceProfileEvidence(ctx, q, t.docID, req.ContentHash, req.ProfileName, req.ProfileVersion)
 		if err != nil {
-			return nil, fmt.Errorf("revoke superseded profile evidences: %w", err)
+			return nil, err
 		}
-		docInvalidatedIDs := make([]int64, 0)
-		if revoked > 0 {
-			invalidated, err := q.InvalidateUnsupportedDocumentFacts(ctx, db.InvalidateUnsupportedDocumentFactsParams{
-				DocumentID:        t.docID,
-				InvalidatedReason: pgtype.Text{String: "profile_superseded", Valid: true},
-			})
-			if err != nil {
-				return nil, fmt.Errorf("invalidate superseded facts: %w", err)
-			}
-			for _, row := range invalidated {
-				docInvalidatedIDs = append(docInvalidatedIDs, row.ID)
-				res.InvalidatedFactIDs = append(res.InvalidatedFactIDs, row.ID)
-			}
-		}
+		res.InvalidatedFactIDs = append(res.InvalidatedFactIDs, docInvalidatedIDs...)
 
 		payload, _ := json.Marshal(map[string]any{
 			"content_hash":         req.ContentHash,
@@ -1155,6 +1133,38 @@ func (s *Service) BackfillProfile(ctx context.Context, name string, version int3
 	return res, nil
 }
 
+// Replace evidence only after the new facts have been materialized. Apply
+// the same rules to freshly extracted and cached content in one transaction.
+func replaceProfileEvidence(ctx context.Context, q *db.Queries, docID, contentHash, profileName string, version int32) ([]int64, error) {
+	hash := pgtype.Text{String: contentHash, Valid: true}
+	reason := pgtype.Text{String: "profile_superseded", Valid: true}
+	revoked, err := q.RevokeSupersededProfileEvidences(ctx, db.RevokeSupersededProfileEvidencesParams{
+		DocumentID: docID, ContentHash: hash, ProfileName: profileName, ProfileVersion: version, RevokedReason: reason,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("revoke superseded profile evidences: %w", err)
+	}
+	if revoked == 0 {
+		return []int64{}, nil
+	}
+	if err := q.RefreshReplacedContentFacts(ctx, db.RefreshReplacedContentFactsParams{
+		DocumentID: docID, ContentHash: hash, ProfileName: profileName, ProfileVersion: version,
+	}); err != nil {
+		return nil, fmt.Errorf("refresh replaced content facts: %w", err)
+	}
+	invalidated, err := q.InvalidateUnsupportedDocumentFacts(ctx, db.InvalidateUnsupportedDocumentFactsParams{
+		DocumentID: docID, InvalidatedReason: reason,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("invalidate superseded facts: %w", err)
+	}
+	ids := make([]int64, len(invalidated))
+	for i, row := range invalidated {
+		ids[i] = row.ID
+	}
+	return ids, nil
+}
+
 func (s *Service) materializeCachedProfileForDocument(ctx context.Context, docID string, revID int64, contentHash, profileName string, profileVersion int32) error {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -1195,28 +1205,9 @@ func (s *Service) materializeCachedProfileForDocument(ctx context.Context, docID
 		}
 	}
 
-	revoked, err := q.RevokeSupersededProfileEvidences(ctx, db.RevokeSupersededProfileEvidencesParams{
-		DocumentID:     docID,
-		ContentHash:    pgtype.Text{String: contentHash, Valid: true},
-		ProfileName:    profileName,
-		ProfileVersion: profileVersion,
-		RevokedReason:  pgtype.Text{String: "profile_superseded", Valid: true},
-	})
+	invalidatedIDs, err := replaceProfileEvidence(ctx, q, docID, contentHash, profileName, profileVersion)
 	if err != nil {
-		return fmt.Errorf("revoke superseded profile evidences: %w", err)
-	}
-	invalidatedIDs := make([]int64, 0)
-	if revoked > 0 {
-		invalidated, err := q.InvalidateUnsupportedDocumentFacts(ctx, db.InvalidateUnsupportedDocumentFactsParams{
-			DocumentID:        docID,
-			InvalidatedReason: pgtype.Text{String: "profile_superseded", Valid: true},
-		})
-		if err != nil {
-			return fmt.Errorf("invalidate superseded facts: %w", err)
-		}
-		for _, r := range invalidated {
-			invalidatedIDs = append(invalidatedIDs, r.ID)
-		}
+		return err
 	}
 
 	payload, _ := json.Marshal(map[string]any{
