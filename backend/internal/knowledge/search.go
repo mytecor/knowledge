@@ -165,6 +165,14 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 		return s.listAllActiveDocuments(ctx, q, scope)
 	}
 
+	if q.Condition != nil && containsOpenFactQuery(q.Condition) {
+		resolvedCond, err := s.resolveOpenFactQueries(ctx, q.Condition, scope)
+		if err != nil {
+			return nil, err
+		}
+		q.Condition = resolvedCond
+	}
+
 	indexStarted := time.Now()
 
 	var (

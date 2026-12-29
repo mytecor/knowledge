@@ -51,7 +51,18 @@ type (
 	EventView                = knowledge.EventView
 	CompileQueryOptions      = knowledge.CompileQueryOptions
 	CompiledQuery            = knowledge.CompiledQuery
+	IndexedFactKey           = knowledge.IndexedFactKey
+	OpenNumericQuery         = knowledge.OpenNumericQuery
+	OpenKeyMatch             = knowledge.OpenKeyMatch
+	OpenResolveDecision      = knowledge.OpenResolveDecision
+	OpenResolverConfig       = knowledge.OpenResolverConfig
+	NumericInterval          = knowledge.NumericInterval
 )
+
+// QueryToInterval converts a comparison operator and numeric bound(s) into a NumericInterval.
+func QueryToInterval(op string, val float64, valMax *float64) NumericInterval {
+	return knowledge.QueryToInterval(op, val, valMax)
+}
 
 // ErrCacheMiss is returned by CompileQuery when CacheOnly is true and the query is not cached.
 var ErrCacheMiss = knowledge.ErrCacheMiss
@@ -214,6 +225,12 @@ func (e *Engine) GCOrphanedFactEmbeddings(ctx context.Context, limit int) (int64
 // Search executes a structured, natural-language, or hybrid client-assisted query.
 func (e *Engine) Search(ctx context.Context, q SearchQuery) (*SearchResult, error) {
 	return e.svc.Search(ctx, q)
+}
+
+// ResolveOpenConditions resolves any open-schema FactQuery numeric leaves in c
+// against currently indexed (fact_key, unit) pairs.
+func (e *Engine) ResolveOpenConditions(ctx context.Context, c *Condition, sources []string, unitConversions map[string]map[string]float64) (*Condition, error) {
+	return e.svc.ResolveOpenConditions(ctx, c, sources, unitConversions)
 }
 
 // CompileQuery compiles a natural-language query into a vector Condition tree

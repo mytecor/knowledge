@@ -580,9 +580,17 @@ type Condition struct {
 	// Exact / typed fact leaf
 	FactKey          string   `json:"fact_key,omitempty"`
 	FallbackFactKeys []string `json:"fallback_fact_keys,omitempty"`
-	Op               string   `json:"op,omitempty"` // eq, neq, gt, gte, lt, lte, contains, in
+	Op               string   `json:"op,omitempty"` // eq, neq, gt, gte, lt, lte, between, contains, in
 	Value            any      `json:"value,omitempty"`
+	ValueMax         *float64 `json:"value_max,omitempty"`
 	Unit             string   `json:"unit,omitempty"`
+
+	// Open-schema semantic-key numeric leaf (resolved automatically by knowledge
+	// against indexed (fact_key, unit) pairs with zero domain hardcoding).
+	FactQuery      string    `json:"fact_query,omitempty"`
+	FactVector     []float32 `json:"fact_vector,omitempty"`
+	FallbackText   string    `json:"fallback_text,omitempty"`
+	FallbackVector []float32 `json:"fallback_vector,omitempty"`
 
 	// Semantic / vector leaf (pgvector cosine similarity)
 	Vector *VectorPredicate `json:"vector,omitempty"`

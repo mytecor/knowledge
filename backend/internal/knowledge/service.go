@@ -43,6 +43,9 @@ type Service struct {
 	postingsIdx  *memPostingsIndex
 	scalarIdx    *memScalarIndex
 	vecIdx       *memVectorIndex
+
+	openNumMu       sync.Mutex
+	openNumResolver *OpenNumericResolver
 }
 
 type nlQueryFlight struct {
