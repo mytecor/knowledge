@@ -1,6 +1,9 @@
 package searchcore
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"math"
 	"slices"
@@ -32,10 +35,35 @@ type SubscriptionMatch struct {
 }
 
 type compiledSub struct {
-	sub     Subscription
-	cond    *Condition
-	sources map[string]struct{}
-	notMode string
+	sub        Subscription
+	cond       *Condition
+	sources    map[string]struct{}
+	notMode    string
+	triggerKey string // optional required FactKey when !IncludePartial
+}
+
+type sourceBucket struct {
+	always []int
+	byKey  map[string][]int
+}
+
+func (b *sourceBucket) add(subIdx int, triggerKey string) {
+	if triggerKey == "" {
+		b.always = append(b.always, subIdx)
+		return
+	}
+	if b.byKey == nil {
+		b.byKey = make(map[string][]int)
+	}
+	b.byKey[triggerKey] = append(b.byKey[triggerKey], subIdx)
+}
+
+type percolatorSnapshot struct {
+	subs     []compiledSub
+	wildcard sourceBucket
+	bySource map[string]sourceBucket
+	vecPool  []*VectorPredicate
+	vecIDMap map[*VectorPredicate]int
 }
 
 // Percolator reverse-matches an incoming DocumentSnapshot (its active facts and
@@ -44,7 +72,7 @@ type compiledSub struct {
 type Percolator struct {
 	mu   sync.Mutex
 	subs map[string]compiledSub
-	snap atomic.Pointer[[]compiledSub]
+	snap atomic.Pointer[percolatorSnapshot]
 }
 
 // NewPercolator creates an empty thread-safe Percolator.
@@ -52,8 +80,7 @@ func NewPercolator() *Percolator {
 	p := &Percolator{
 		subs: make(map[string]compiledSub),
 	}
-	empty := []compiledSub{}
-	p.snap.Store(&empty)
+	p.snap.Store(&percolatorSnapshot{})
 	return p
 }
 
@@ -62,7 +89,98 @@ func (p *Percolator) rebuildSnapshotLocked() {
 	for _, cs := range p.subs {
 		list = append(list, cs)
 	}
-	p.snap.Store(&list)
+
+	snap := &percolatorSnapshot{
+		subs:     list,
+		bySource: make(map[string]sourceBucket),
+		vecIDMap: make(map[*VectorPredicate]int),
+	}
+	vecKeyToID := make(map[string]int)
+
+	var registerVecs func(c *Condition)
+	registerVecs = func(c *Condition) {
+		if c == nil {
+			return
+		}
+		if c.Vector != nil && len(c.Vector.Vector) > 0 {
+			vk := percolatorVectorKey(c.Vector)
+			id, ok := vecKeyToID[vk]
+			if !ok {
+				id = len(snap.vecPool)
+				vecKeyToID[vk] = id
+				snap.vecPool = append(snap.vecPool, c.Vector)
+			}
+			snap.vecIDMap[c.Vector] = id
+			return
+		}
+		if c.Not != nil {
+			registerVecs(c.Not)
+		}
+		for _, ch := range c.And {
+			registerVecs(ch)
+		}
+		for _, ch := range c.Or {
+			registerVecs(ch)
+		}
+	}
+
+	for i, cs := range list {
+		registerVecs(cs.cond)
+		if len(cs.sources) == 0 {
+			snap.wildcard.add(i, cs.triggerKey)
+			continue
+		}
+		for src := range cs.sources {
+			b := snap.bySource[src]
+			b.add(i, cs.triggerKey)
+			snap.bySource[src] = b
+		}
+	}
+	p.snap.Store(snap)
+}
+
+func percolatorVectorKey(v *VectorPredicate) string {
+	h := sha256.New()
+	h.Write([]byte(v.Model))
+	h.Write([]byte{0})
+	h.Write([]byte(strings.TrimSpace(v.FactKeyPrefix)))
+	h.Write([]byte{0})
+	if len(v.FactKeys) > 0 {
+		keys := append([]string(nil), v.FactKeys...)
+		sort.Strings(keys)
+		for _, k := range keys {
+			h.Write([]byte(k))
+			h.Write([]byte{0})
+		}
+	}
+	var sbuf [8]byte
+	binary.LittleEndian.PutUint64(sbuf[:], math.Float64bits(v.MinSimilarity))
+	h.Write(sbuf[:])
+	var fbuf [4]byte
+	for _, f := range v.Vector {
+		binary.LittleEndian.PutUint32(fbuf[:], math.Float32bits(f))
+		h.Write(fbuf[:])
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func extractTriggerFactKey(c *Condition, includePartial bool) string {
+	if c == nil || includePartial {
+		return ""
+	}
+	if key := strings.TrimSpace(c.FactKey); key != "" && len(c.FallbackFactKeys) == 0 {
+		return key
+	}
+	if len(c.And) > 0 {
+		for _, ch := range c.And {
+			if ch != nil && ch.Not == nil && len(ch.And) == 0 && len(ch.Or) == 0 && ch.Vector == nil {
+				if key := strings.TrimSpace(ch.FactKey); key != "" && len(ch.FallbackFactKeys) == 0 {
+					return key
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func optimizePercolatorCondition(c *Condition) *Condition {
@@ -162,9 +280,10 @@ func (p *Percolator) Upsert(sub Subscription) error {
 	}
 
 	optCond := optimizePercolatorCondition(sub.Condition)
+	triggerKey := extractTriggerFactKey(optCond, sub.IncludePartial)
 
 	p.mu.Lock()
-	p.subs[id] = compiledSub{sub: sub, cond: optCond, sources: srcSet, notMode: notMode}
+	p.subs[id] = compiledSub{sub: sub, cond: optCond, sources: srcSet, notMode: notMode, triggerKey: triggerKey}
 	p.rebuildSnapshotLocked()
 	p.mu.Unlock()
 	return nil
@@ -181,7 +300,7 @@ func (p *Percolator) Delete(id string) {
 // Count returns the number of active subscriptions.
 func (p *Percolator) Count() int {
 	if s := p.snap.Load(); s != nil {
-		return len(*s)
+		return len(s.subs)
 	}
 	return 0
 }
@@ -190,6 +309,9 @@ type docEvalCtx struct {
 	facts      []FactView
 	factsByKey map[string][]FactView
 	vectors    map[string][]float32
+	vecIDMap   map[*VectorPredicate]int
+	vecDone    []bool
+	vecCache   []docEvalOutcome
 }
 
 // MatchDocument evaluates all active subscriptions against a single active DocumentSnapshot.
@@ -199,11 +321,10 @@ func (p *Percolator) MatchDocument(snap DocumentSnapshot, vectors map[string][]f
 		return nil
 	}
 
-	subsPtr := p.snap.Load()
-	if subsPtr == nil || len(*subsPtr) == 0 {
+	psnap := p.snap.Load()
+	if psnap == nil || len(psnap.subs) == 0 {
 		return nil
 	}
-	subs := *subsPtr
 
 	activeFacts := make([]FactView, 0, len(snap.Facts))
 	factsByKey := make(map[string][]FactView, len(snap.Facts))
@@ -217,15 +338,16 @@ func (p *Percolator) MatchDocument(snap DocumentSnapshot, vectors map[string][]f
 		facts:      activeFacts,
 		factsByKey: factsByKey,
 		vectors:    vectors,
+		vecIDMap:   psnap.vecIDMap,
+	}
+	if len(psnap.vecPool) > 0 {
+		dctx.vecDone = make([]bool, len(psnap.vecPool))
+		dctx.vecCache = make([]docEvalOutcome, len(psnap.vecPool))
 	}
 
 	var matches []SubscriptionMatch
-	for _, cs := range subs {
-		if len(cs.sources) > 0 {
-			if _, ok := cs.sources[snap.Source]; !ok {
-				continue
-			}
-		}
+	evalIdx := func(idx int) {
+		cs := psnap.subs[idx]
 		if cs.cond == nil {
 			matches = append(matches, SubscriptionMatch{
 				SubscriptionID: cs.sub.ID,
@@ -233,7 +355,7 @@ func (p *Percolator) MatchDocument(snap DocumentSnapshot, vectors map[string][]f
 				State:          MatchMatched,
 				Score:          1.0,
 			})
-			continue
+			return
 		}
 		out := evalDocCondition(cs.cond, dctx, cs.notMode)
 		switch out.state {
@@ -259,6 +381,24 @@ func (p *Percolator) MatchDocument(snap DocumentSnapshot, vectors map[string][]f
 				})
 			}
 		}
+	}
+
+	evalBucket := func(b sourceBucket) {
+		for _, idx := range b.always {
+			evalIdx(idx)
+		}
+		if len(b.byKey) > 0 {
+			for fk := range factsByKey {
+				for _, idx := range b.byKey[fk] {
+					evalIdx(idx)
+				}
+			}
+		}
+	}
+
+	evalBucket(psnap.wildcard)
+	if srcBucket, ok := psnap.bySource[snap.Source]; ok {
+		evalBucket(srcBucket)
 	}
 
 	sort.Slice(matches, func(i, j int) bool {
@@ -288,6 +428,15 @@ func evalDocCondition(c *Condition, dctx *docEvalCtx, notMode string) docEvalOut
 		return evalDocNot(c.Not, dctx, notMode)
 	}
 	if c.Vector != nil {
+		if len(dctx.vecDone) > 0 {
+			if pid, ok := dctx.vecIDMap[c.Vector]; ok {
+				if !dctx.vecDone[pid] {
+					dctx.vecCache[pid] = evalDocVector(c.Vector, dctx.facts, dctx.vectors)
+					dctx.vecDone[pid] = true
+				}
+				return dctx.vecCache[pid]
+			}
+		}
 		return evalDocVector(c.Vector, dctx.facts, dctx.vectors)
 	}
 	if strings.TrimSpace(c.FactKey) != "" {
@@ -362,13 +511,15 @@ func evalDocNot(child *Condition, dctx *docEvalCtx, notMode string) docEvalOutco
 	out := evalDocCondition(child, dctx, notMode)
 	switch out.state {
 	case MatchMatched:
-		for i := range out.matches {
-			out.matches[i].Polarity = Polarity("negative")
+		copied := make([]MatchedEvidence, len(out.matches))
+		copy(copied, out.matches)
+		for i := range copied {
+			copied[i].Polarity = Polarity("negative")
 		}
 		return docEvalOutcome{
 			state:   MatchNotMatched,
 			score:   0,
-			matches: out.matches,
+			matches: copied,
 		}
 	case MatchNotMatched:
 		return docEvalOutcome{state: MatchMatched, score: 1.0}

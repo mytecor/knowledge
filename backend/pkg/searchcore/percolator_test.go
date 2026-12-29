@@ -113,3 +113,64 @@ func TestPercolator_SemanticAndTypedSubscriptions(t *testing.T) {
 		t.Fatalf("expected 0 matches for deleted doc, got %+v", deletedMatches)
 	}
 }
+
+func TestPercolator_SharedVectorPoolAndInvertedIndex(t *testing.T) {
+	p := NewPercolator()
+	balconyVec := []float32{1, 0, 0}
+
+	// Register two subscriptions sharing the exact same vector predicate:
+	// one positive (under feed-a + price trigger), one negated (under wildcard).
+	if err := p.Upsert(Subscription{
+		ID:      "sub-pos",
+		Sources: []string{"feed-a"},
+		Condition: &Condition{
+			And: []*Condition{
+				{FactKey: "price", Op: "lte", Value: float64(700)},
+				{Vector: &VectorPredicate{Model: "emb", Vector: balconyVec, MinSimilarity: 0.8}},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("upsert sub-pos: %v", err)
+	}
+	if err := p.Upsert(Subscription{
+		ID:      "sub-neg",
+		NotMode: NotModeExclude,
+		Condition: &Condition{
+			Not: &Condition{Vector: &VectorPredicate{Model: "emb", Vector: balconyVec, MinSimilarity: 0.8}},
+		},
+	}); err != nil {
+		t.Fatalf("upsert sub-neg: %v", err)
+	}
+
+	// Shared vector pool must deduplicate the identical vector predicate into 1 entry.
+	snap := p.snap.Load()
+	if len(snap.vecPool) != 1 {
+		t.Fatalf("expected 1 pooled vector predicate, got %d", len(snap.vecPool))
+	}
+
+	vectors := map[string][]float32{
+		EmbeddingVectorKey("emb", 3, "h-balcony"): balconyVec,
+	}
+	doc := DocumentSnapshot{
+		DocumentID: "doc-1",
+		Source:     "feed-a",
+		Facts: []FactView{
+			{ID: 1, FactKey: "price", Polarity: Polarity("positive"), ValueNum: testNum(600)},
+			{
+				ID: 2, FactKey: "feature", Polarity: Polarity("positive"), ValueText: testStr("balcony"),
+				Embeddings: []FactEmbeddingRef{{Model: "emb", Dims: 3, TextHash: "h-balcony"}},
+			},
+		},
+	}
+
+	got := p.MatchDocument(doc, vectors)
+	if len(got) != 1 || got[0].SubscriptionID != "sub-pos" {
+		t.Fatalf("expected only sub-pos to match, got %+v", got)
+	}
+	// Ensure NOT in sub-neg did not mutate the shared pooled evidence polarity for sub-pos!
+	for _, ev := range got[0].Matches {
+		if ev.FactKey == "feature" && ev.Polarity != Polarity("positive") {
+			t.Fatalf("pooled vector match polarity was mutated by sibling NOT sub: %+v", ev)
+		}
+	}
+}

@@ -113,6 +113,7 @@ type Options struct {
 	EnableVecTextCache  bool
 	VecTextCacheTTL     time.Duration
 	EnablePostingsIndex bool
+	EnableVectorIndex   bool
 	// Optional custom provider overrides (primarily for testing or custom transports).
 	GLiNER   GLiNERExtractor
 	Embedder FactEmbedder
@@ -196,6 +197,18 @@ func NewEngine(pool *pgxpool.Pool, opts Options) *Engine {
 // asynchronously in the background.
 func (e *Engine) EnablePostingsIndex(ctx context.Context) error {
 	return e.svc.EnablePostingsIndex(ctx)
+}
+
+// EnableVectorIndex initializes the in-memory int8-quantized fact vector matrix
+// (with exact halfvec boundary re-scoring) and warms it asynchronously.
+func (e *Engine) EnableVectorIndex(ctx context.Context) {
+	e.svc.EnableVectorIndex(ctx)
+}
+
+// GCOrphanedFactEmbeddings deletes up to limit unreferenced rows from
+// fact_embedding_cache and invalidates in-memory vector caches if rows were removed.
+func (e *Engine) GCOrphanedFactEmbeddings(ctx context.Context, limit int) (int64, error) {
+	return e.svc.GCOrphanedFactEmbeddings(ctx, limit)
 }
 
 // Search executes a structured, natural-language, or hybrid client-assisted query.

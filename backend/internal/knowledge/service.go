@@ -41,6 +41,7 @@ type Service struct {
 
 	vecTextCache *vecTextLRUCache
 	postingsIdx  *memPostingsIndex
+	vecIdx       *memVectorIndex
 }
 
 type nlQueryFlight struct {
@@ -95,6 +96,15 @@ func (s *Service) EnablePostingsIndex(ctx context.Context) error {
 	}
 	s.postingsIdx.WarmAsync(ctx)
 	return nil
+}
+
+// EnableVectorIndex initializes the in-memory int8-quantized fact vector matrix
+// (with exact halfvec boundary re-scoring) and warms it asynchronously.
+func (s *Service) EnableVectorIndex(ctx context.Context) {
+	if s.vecIdx == nil {
+		s.vecIdx = newMemVectorIndex(s.pool)
+	}
+	s.vecIdx.WarmAsync(ctx)
 }
 
 // SetSearchPipeline wires the natural-language query parser (GLiNER2.5) and

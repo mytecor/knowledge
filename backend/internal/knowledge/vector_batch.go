@@ -106,6 +106,17 @@ func (c *vecTextLRUCache) Put(key string, items []textHashSim) {
 	c.evictLocked()
 }
 
+func (c *vecTextLRUCache) Reset() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.ll.Init()
+	clear(c.m)
+	c.totalItems = 0
+	c.mu.Unlock()
+}
+
 func (c *vecTextLRUCache) evictLocked() {
 	for c.ll.Len() > c.maxEntries || c.totalItems > c.maxTotalItems {
 		last := c.ll.Back()
@@ -287,8 +298,33 @@ func (s *Service) prefetchMatchedFactTexts(ctx context.Context, conds []*Conditi
 		merged[k] = v
 	}
 
+	var vecSnap *vectorIndexSnapshot
+	if s.vecIdx != nil {
+		if snap, err := s.vecIdx.Sync(ctx); err == nil && snap != nil {
+			vecSnap = snap
+		}
+	}
+
 	for _, gk := range groups {
 		batch := byGroup[gk]
+		if vecSnap != nil {
+			certain, boundaryIDs, _ := vecSnap.SearchBatch(gk.model, gk.dims, batch)
+			results, err := s.rescoreBoundaryExact(ctx, gk.dims, batch, certain, boundaryIDs)
+			if err != nil {
+				return err
+			}
+			for i, req := range batch {
+				items := results[i]
+				if items == nil {
+					items = []textHashSim{}
+				}
+				merged[req.key] = items
+				if s.vecTextCache != nil {
+					s.vecTextCache.Put(req.key, items)
+				}
+			}
+			continue
+		}
 		for start := 0; start < len(batch); start += vecBatchScanLimit {
 			end := min(start+vecBatchScanLimit, len(batch))
 			chunk := batch[start:end]

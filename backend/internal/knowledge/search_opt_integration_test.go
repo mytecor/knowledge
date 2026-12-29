@@ -154,10 +154,11 @@ func TestSearchOptimizations_PostingsParityUnitConversionsAndStructuralAnd(t *te
 		t.Fatalf("baseline hybrid search: %v", err)
 	}
 
-	// Enable postings index + vecTextCache on a second Service over the same pool.
+	// Enable postings index + int8 vector index + vecTextCache on a second Service over the same pool.
 	accelSvc := knowledge.NewService(pool)
 	accelSvc.SetEmbeddingConfig("mock-emb", 768)
 	accelSvc.EnableVecTextCache(0)
+	accelSvc.EnableVectorIndex(ctx)
 	if err := accelSvc.EnablePostingsIndex(ctx); err != nil {
 		t.Fatalf("enable postings index: %v", err)
 	}
@@ -189,6 +190,28 @@ func TestSearchOptimizations_PostingsParityUnitConversionsAndStructuralAnd(t *te
 		t.Fatalf("accelerated pure vector search: %v", err)
 	}
 	assertSearchResultsEqual(t, "pure-vector", baseVec, accelVec)
+
+	// 4. GCOrphanedFactEmbeddings cleans up unreferenced cache entries and keeps active ones intact.
+	orphanVec := unitVec768(99, 1, -1, 0)
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO fact_embedding_cache (model, dims, text_hash, embedding)
+		VALUES ('mock-emb', 768, 'orphan-hash-1', $1::text::halfvec)
+	`, knowledge.FormatVector(orphanVec)); err != nil {
+		t.Fatalf("insert orphan cache row: %v", err)
+	}
+	deleted, err := accelSvc.GCOrphanedFactEmbeddings(ctx, 100)
+	if err != nil {
+		t.Fatalf("GCOrphanedFactEmbeddings: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("expected 1 orphaned row deleted, got %d", deleted)
+	}
+	// Verify search still returns identical results after GC + vector index invalidation.
+	postGC, err := accelSvc.Search(ctx, pureVecQuery)
+	if err != nil {
+		t.Fatalf("post-GC search: %v", err)
+	}
+	assertSearchResultsEqual(t, "post-gc", baseVec, postGC)
 }
 
 func assertSearchResultsEqual(t *testing.T, label string, want, got *knowledge.SearchResult) {
