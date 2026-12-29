@@ -1429,25 +1429,25 @@ func (s *Service) evalFactPredicate(ctx context.Context, c *Condition, scope sea
 	if useCandHashJoin {
 		query = candCTE + `,
 		matched_facts AS MATERIALIZED (
-			SELECT df.id, df.document_id, df.fact_key, df.fact_type, df.polarity,
+			SELECT df.id, df.document_id, df.fact_key, df.polarity,
 			       df.value_text, df.value_num, df.value_bool, df.value_unit, df.confidence
 			FROM document_facts df
 			WHERE ` + strings.Join(clauses, "\n			  AND ") + `
 		)
-		SELECT mf.id, mf.document_id, mf.fact_key, mf.fact_type, mf.polarity,
+		SELECT mf.id, mf.document_id, mf.fact_key, mf.polarity,
 		       mf.value_text, mf.value_num, mf.value_bool, mf.value_unit, mf.confidence
 		FROM matched_facts mf
 		JOIN cand ON cand.document_id = mf.document_id`
 	} else if needDocJoin {
 		query = `
-		SELECT df.id, df.document_id, df.fact_key, df.fact_type, df.polarity,
+		SELECT df.id, df.document_id, df.fact_key, df.polarity,
 		       df.value_text, df.value_num, df.value_bool, df.value_unit, df.confidence
 		FROM document_facts df
 		JOIN documents d ON d.id = df.document_id
 		WHERE ` + strings.Join(clauses, "\n		  AND ")
 	} else {
 		query = `
-		SELECT df.id, df.document_id, df.fact_key, df.fact_type, df.polarity,
+		SELECT df.id, df.document_id, df.fact_key, df.polarity,
 		       df.value_text, df.value_num, df.value_bool, df.value_unit, df.confidence
 		FROM document_facts df
 		WHERE ` + strings.Join(clauses, "\n		  AND ")
@@ -1462,7 +1462,6 @@ func (s *Service) evalFactPredicate(ctx context.Context, c *Condition, scope sea
 	type scannedFact struct {
 		id         int64
 		factKey    string
-		factType   string
 		polarity   string
 		valText    *string
 		valNum     *float64
@@ -1542,7 +1541,7 @@ func (s *Service) evalFactPredicate(ctx context.Context, c *Condition, scope sea
 				docID string
 				row   scannedFact
 			)
-			if err := rows.Scan(&row.id, &docID, &row.factKey, &row.factType, &row.polarity, &row.valText, &row.valNum, &row.valBool, &row.valUnit, &row.confidence); err != nil {
+			if err := rows.Scan(&row.id, &docID, &row.factKey, &row.polarity, &row.valText, &row.valNum, &row.valBool, &row.valUnit, &row.confidence); err != nil {
 				return evalSet{}, err
 			}
 			if unit != "" && (row.valUnit == nil || !strings.EqualFold(*row.valUnit, unit)) {
@@ -1562,7 +1561,7 @@ func (s *Service) evalFactPredicate(ctx context.Context, c *Condition, scope sea
 			docID string
 			row   scannedFact
 		)
-		if err := rows.Scan(&row.id, &docID, &row.factKey, &row.factType, &row.polarity, &row.valText, &row.valNum, &row.valBool, &row.valUnit, &row.confidence); err != nil {
+		if err := rows.Scan(&row.id, &docID, &row.factKey, &row.polarity, &row.valText, &row.valNum, &row.valBool, &row.valUnit, &row.confidence); err != nil {
 			return evalSet{}, err
 		}
 		byDoc[docID] = append(byDoc[docID], row)

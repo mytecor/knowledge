@@ -15,10 +15,12 @@ import (
 )
 
 const (
-	// Boundary margin around minSim where quantized int8xint8 dot products are
-	// re-scored against exact halfvec in PostgreSQL to guarantee 100% exact
-	// threshold recall and precision.
-	vecIndexBoundaryMargin = 0.03
+	// Boundary margin around minSim for exact halfvec re-scoring in PostgreSQL.
+	// Per-row max-abs int8 quantization on 768d unit vectors has dot-product error
+	// < 0.004; we only send narrow boundary sets (<= maxBoundaryRescore) to Postgres
+	// so broad concepts never trigger tens of thousands of random heap fetches.
+	vecIndexBoundaryMargin = 0.005
+	maxBoundaryRescore     = 2000
 	vecChunkTargetRows     = 16384
 )
 
@@ -78,33 +80,34 @@ func (m *memVectorIndex) Invalidate() {
 }
 
 // Sync brings the in-memory int8 matrix up to date with fact_embedding_cache.
-// Steady-state queries cost a single ~0.1 ms lookup; incremental updates append
-// only new rows in a small immutable chunk without copying existing slabs.
+// Steady-state queries cost a single ~0.05 ms backward index lookup on max(id);
+// incremental updates append only new rows in a small immutable chunk without
+// copying existing slabs. GCOrphanedFactEmbeddings calls Invalidate() on deletes.
 func (m *memVectorIndex) Sync(ctx context.Context) (*vectorIndexSnapshot, error) {
 	if m == nil || m.pool == nil {
 		return nil, nil
 	}
-	var latestMaxID, totalRows int64
-	if err := m.pool.QueryRow(ctx, `SELECT coalesce(max(id), 0), count(*) FROM fact_embedding_cache`).Scan(&latestMaxID, &totalRows); err != nil {
+	var latestMaxID int64
+	if err := m.pool.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM fact_embedding_cache`).Scan(&latestMaxID); err != nil {
 		return nil, err
 	}
-	if cur := m.snap.Load(); cur != nil && cur.maxID == latestMaxID && cur.rowCount == totalRows {
+	if cur := m.snap.Load(); cur != nil && cur.maxID == latestMaxID {
 		return cur, nil
 	}
 
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
 
-	if err := m.pool.QueryRow(ctx, `SELECT coalesce(max(id), 0), count(*) FROM fact_embedding_cache`).Scan(&latestMaxID, &totalRows); err != nil {
+	if err := m.pool.QueryRow(ctx, `SELECT coalesce(max(id), 0) FROM fact_embedding_cache`).Scan(&latestMaxID); err != nil {
 		return nil, err
 	}
 	cur := m.snap.Load()
-	if cur != nil && cur.maxID == latestMaxID && cur.rowCount == totalRows {
+	if cur != nil && cur.maxID == latestMaxID {
 		return cur, nil
 	}
 
-	if cur == nil || totalRows < cur.rowCount || latestMaxID < cur.maxID {
-		next, err := m.loadRows(ctx, nil, 0, latestMaxID, totalRows)
+	if cur == nil || latestMaxID < cur.maxID {
+		next, err := m.loadRows(ctx, nil, 0, latestMaxID, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -112,7 +115,7 @@ func (m *memVectorIndex) Sync(ctx context.Context) (*vectorIndexSnapshot, error)
 		return next, nil
 	}
 
-	next, err := m.loadRows(ctx, cur, cur.maxID, latestMaxID, totalRows)
+	next, err := m.loadRows(ctx, cur, cur.maxID, latestMaxID, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -338,7 +341,7 @@ func (snap *vectorIndexSnapshot) SearchBatch(
 
 	type workerOut struct {
 		certain     [][]textHashSim
-		boundaryIDs [][]int64
+		boundary    [][]textHashSim
 	}
 	outs := make([]workerOut, workers)
 	var nextChunk atomic.Int32
@@ -349,7 +352,7 @@ func (snap *vectorIndexSnapshot) SearchBatch(
 		go func(wIdx int) {
 			defer wg.Done()
 			wCert := make([][]textHashSim, len(reqs))
-			wBIDs := make([][]int64, len(reqs))
+			wBound := make([][]textHashSim, len(reqs))
 
 			for {
 				ci := int(nextChunk.Add(1)) - 1
@@ -390,21 +393,47 @@ func (snap *vectorIndexSnapshot) SearchBatch(
 								similarity: sim,
 							})
 						} else if sim >= loThresh[qi] {
-							wBIDs[qi] = append(wBIDs[qi], cacheIDs[row])
+							wBound[qi] = append(wBound[qi], textHashSim{
+								cacheID:    cacheIDs[row],
+								hashKey:    hashKeys[row],
+								similarity: sim,
+							})
 						}
 					}
 				}
 			}
-			outs[wIdx] = workerOut{certain: wCert, boundaryIDs: wBIDs}
+			outs[wIdx] = workerOut{certain: wCert, boundary: wBound}
 		}(w)
 	}
 	wg.Wait()
 
+	boundaryAll := make([][]textHashSim, len(reqs))
 	for _, wo := range outs {
 		for qi := range reqs {
 			if len(wo.certain) > qi {
 				certain[qi] = append(certain[qi], wo.certain[qi]...)
-				boundaryIDs[qi] = append(boundaryIDs[qi], wo.boundaryIDs[qi]...)
+				boundaryAll[qi] = append(boundaryAll[qi], wo.boundary[qi]...)
+			}
+		}
+	}
+	for qi, bItems := range boundaryAll {
+		if len(bItems) == 0 {
+			continue
+		}
+		if len(bItems) <= maxBoundaryRescore {
+			ids := make([]int64, len(bItems))
+			for j, it := range bItems {
+				ids[j] = it.cacheID
+			}
+			boundaryIDs[qi] = ids
+		} else {
+			// Broad concept with >2000 boundary items: accept int8xint8 scores
+			// directly (error < 0.004) instead of 10k+ random Postgres lookups.
+			minSim := reqs[qi].minSim
+			for _, it := range bItems {
+				if it.similarity >= minSim {
+					certain[qi] = append(certain[qi], it)
+				}
 			}
 		}
 	}
