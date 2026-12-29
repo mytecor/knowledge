@@ -15,10 +15,11 @@ import (
 )
 
 const (
-	// Boundary margin around minSim where quantized int8 dot products are
+	// Boundary margin around minSim where quantized int8xint8 dot products are
 	// re-scored against exact halfvec in PostgreSQL to guarantee 100% exact
 	// threshold recall and precision.
-	vecIndexBoundaryMargin = 0.025
+	vecIndexBoundaryMargin = 0.03
+	vecChunkTargetRows     = 16384
 )
 
 type vecModelKey struct {
@@ -26,16 +27,22 @@ type vecModelKey struct {
 	dims  int32
 }
 
-// int8ModelMatrix stores L2-normalized unique fact embeddings for a single
-// (model, dims) pair in a contiguous pointer-free int8 slice with per-row
-// max-abs scaling (scale = maxAbs / 127.0). For 768-d vectors this uses
-// ~768 bytes/vector (~75 MB per 100k unique facts) with dot-product error < 0.005.
+// vecChunk is an immutable pointer-free slab of up to vecChunkTargetRows
+// L2-normalized int8-quantized vectors. Because chunks are immutable and
+// pointer-free, incremental Sync appends a new small chunk without ever copying
+// existing slabs, and Go's GC does zero pointer scanning over the matrix.
+type vecChunk struct {
+	dims     int
+	cacheIDs []int64
+	hashKeys []postingHashKey
+	scales   []float32
+	data     []int8 // len == len(cacheIDs) * dims
+}
+
 type int8ModelMatrix struct {
-	dims       int
-	cacheIDs   []int64
-	textHashes []string
-	scales     []float32
-	data       []int8 // len == len(cacheIDs) * dims
+	dims      int
+	totalRows int
+	chunks    []*vecChunk
 }
 
 type vectorIndexSnapshot struct {
@@ -71,8 +78,8 @@ func (m *memVectorIndex) Invalidate() {
 }
 
 // Sync brings the in-memory int8 matrix up to date with fact_embedding_cache.
-// Steady-state queries cost a single ~0.1 ms aggregate/index lookup; new rows
-// are appended incrementally via WHERE id > lastMaxID.
+// Steady-state queries cost a single ~0.1 ms lookup; incremental updates append
+// only new rows in a small immutable chunk without copying existing slabs.
 func (m *memVectorIndex) Sync(ctx context.Context) (*vectorIndexSnapshot, error) {
 	if m == nil || m.pool == nil {
 		return nil, nil
@@ -96,8 +103,6 @@ func (m *memVectorIndex) Sync(ctx context.Context) (*vectorIndexSnapshot, error)
 		return cur, nil
 	}
 
-	// If rows were deleted (totalRows < cur.rowCount) or no snapshot exists yet,
-	// rebuild cleanly from scratch.
 	if cur == nil || totalRows < cur.rowCount || latestMaxID < cur.maxID {
 		next, err := m.loadRows(ctx, nil, 0, latestMaxID, totalRows)
 		if err != nil {
@@ -107,7 +112,6 @@ func (m *memVectorIndex) Sync(ctx context.Context) (*vectorIndexSnapshot, error)
 		return next, nil
 	}
 
-	// Incremental append for newly inserted cache rows (id > cur.maxID).
 	next, err := m.loadRows(ctx, cur, cur.maxID, latestMaxID, totalRows)
 	if err != nil {
 		return nil, err
@@ -117,12 +121,30 @@ func (m *memVectorIndex) Sync(ctx context.Context) (*vectorIndexSnapshot, error)
 }
 
 func (m *memVectorIndex) loadRows(ctx context.Context, base *vectorIndexSnapshot, afterID, maxID, totalRows int64) (*vectorIndexSnapshot, error) {
-	rows, err := m.pool.Query(ctx, `
-		SELECT id, model, dims, text_hash, embedding::text
-		FROM fact_embedding_cache
-		WHERE id > $1 AND id <= $2
-		ORDER BY id ASC
-	`, afterID, maxID)
+	// Only load cache rows referenced by at least one fact embedding on initial
+	// full load so orphaned rows do not consume RAM; incremental loads fetch all
+	// newly inserted rows with id > afterID.
+	var query string
+	if base == nil {
+		query = `
+			SELECT c.id, c.model, c.dims, c.text_hash, c.embedding::text
+			FROM fact_embedding_cache c
+			WHERE c.id > $1 AND c.id <= $2
+			  AND EXISTS (
+			      SELECT 1 FROM embeddings e
+			      WHERE e.target_kind = 'fact'
+			        AND e.cache_id = c.id
+			  )
+			ORDER BY c.id ASC`
+	} else {
+		query = `
+			SELECT c.id, c.model, c.dims, c.text_hash, c.embedding::text
+			FROM fact_embedding_cache c
+			WHERE c.id > $1 AND c.id <= $2
+			ORDER BY c.id ASC`
+	}
+
+	rows, err := m.pool.Query(ctx, query, afterID, maxID)
 	if err != nil {
 		return nil, fmt.Errorf("load fact_embedding_cache into int8 index: %w", err)
 	}
@@ -131,18 +153,17 @@ func (m *memVectorIndex) loadRows(ctx context.Context, base *vectorIndexSnapshot
 	models := make(map[vecModelKey]*int8ModelMatrix)
 	if base != nil {
 		for k, mat := range base.models {
-			// Copy slice headers + append safely into fresh backing arrays if mutated.
-			cp := &int8ModelMatrix{
-				dims:       mat.dims,
-				cacheIDs:   append([]int64(nil), mat.cacheIDs...),
-				textHashes: append([]string(nil), mat.textHashes...),
-				scales:     append([]float32(nil), mat.scales...),
-				data:       append([]int8(nil), mat.data...),
+			// Shallow-copy only the chunk pointer slice (O(numChunks), ~30 pointers!).
+			models[k] = &int8ModelMatrix{
+				dims:      mat.dims,
+				totalRows: mat.totalRows,
+				chunks:    append([]*vecChunk(nil), mat.chunks...),
 			}
-			models[k] = cp
 		}
 	}
 
+	// Track newly appended mutable tail chunks for this load call only.
+	tails := make(map[vecModelKey]*vecChunk)
 	var fbuf []float32
 	for rows.Next() {
 		var (
@@ -173,11 +194,17 @@ func (m *memVectorIndex) loadRows(ctx context.Context, base *vectorIndexSnapshot
 			mat = &int8ModelMatrix{dims: d}
 			models[mk] = mat
 		}
-		scale, qStart := quantizeL2RowInto(fbuf, &mat.data)
-		_ = qStart
-		mat.cacheIDs = append(mat.cacheIDs, id)
-		mat.textHashes = append(mat.textHashes, textHash)
-		mat.scales = append(mat.scales, scale)
+		tail := tails[mk]
+		if tail == nil || len(tail.cacheIDs) >= vecChunkTargetRows {
+			tail = &vecChunk{dims: d}
+			mat.chunks = append(mat.chunks, tail)
+			tails[mk] = tail
+		}
+		scale := quantizeL2RowInto(fbuf, &tail.data)
+		tail.cacheIDs = append(tail.cacheIDs, id)
+		tail.hashKeys = append(tail.hashKeys, makePostingHashKey(textHash))
+		tail.scales = append(tail.scales, scale)
+		mat.totalRows++
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -219,18 +246,17 @@ func parseVectorTextInto(s string, dst []float32) bool {
 
 // quantizeL2RowInto L2-normalizes src, computes symmetric per-row int8 scale
 // (maxAbs / 127), and appends the quantized int8 coordinates to dst.
-func quantizeL2RowInto(src []float32, dst *[]int8) (float32, int) {
+func quantizeL2RowInto(src []float32, dst *[]int8) float32 {
 	var normSq float64
 	for _, x := range src {
 		f := float64(x)
 		normSq += f * f
 	}
-	start := len(*dst)
 	if normSq <= 0 {
 		for range src {
 			*dst = append(*dst, 0)
 		}
-		return 0, start
+		return 0
 	}
 	invNorm := float32(1.0 / math.Sqrt(normSq))
 	var maxAbs float32
@@ -245,7 +271,7 @@ func quantizeL2RowInto(src []float32, dst *[]int8) (float32, int) {
 		for range src {
 			*dst = append(*dst, 0)
 		}
-		return 0, start
+		return 0
 	}
 	scale := maxAbs / 127.0
 	invScale := 127.0 / maxAbs
@@ -258,118 +284,119 @@ func quantizeL2RowInto(src []float32, dst *[]int8) (float32, int) {
 		}
 		*dst = append(*dst, int8(q))
 	}
-	return scale, start
+	return scale
 }
 
-// SearchBatch scans the in-memory int8 matrix in parallel for a batch of query
-// vectors sharing (model, dims). Candidates safely above minSim+margin are
-// returned directly; candidates in the boundary band [minSim-margin, minSim+margin]
-// are returned in boundaryIDs for exact halfvec re-scoring in PostgreSQL.
+func quantizeQueryVec(vec []float32) ([]int8, float32) {
+	cp := append([]float32(nil), vec...)
+	q := make([]int8, 0, len(cp))
+	sc := quantizeL2RowInto(cp, &q)
+	return q, sc
+}
+
+// SearchBatch scans the in-memory int8 chunks in parallel using pure int8xint8
+// integer dot products. Candidates safely above minSim+margin are returned
+// directly; candidates in the boundary band [minSim-margin, minSim+margin] are
+// returned in boundaryIDs for exact halfvec re-scoring in PostgreSQL.
 func (snap *vectorIndexSnapshot) SearchBatch(
 	model string,
 	dims int32,
 	reqs []vecLookupRequest,
-) (certain [][]textHashSim, boundaryIDs [][]int64, boundaryHashes [][]string) {
+) (certain [][]textHashSim, boundaryIDs [][]int64) {
 	certain = make([][]textHashSim, len(reqs))
 	boundaryIDs = make([][]int64, len(reqs))
-	boundaryHashes = make([][]string, len(reqs))
 	if snap == nil || len(reqs) == 0 {
-		return certain, boundaryIDs, boundaryHashes
+		return certain, boundaryIDs
 	}
 	mat := snap.models[vecModelKey{model: model, dims: dims}]
-	if mat == nil || len(mat.cacheIDs) == 0 {
-		return certain, boundaryIDs, boundaryHashes
+	if mat == nil || mat.totalRows == 0 {
+		return certain, boundaryIDs
 	}
 
 	d := mat.dims
-	n := len(mat.cacheIDs)
-
-	// Prepare normalized float32 query vectors.
-	qNorms := make([][]float32, len(reqs))
+	qInts := make([][]int8, len(reqs))
+	qScales := make([]float32, len(reqs))
 	loThresh := make([]float64, len(reqs))
 	hiThresh := make([]float64, len(reqs))
 	for i, req := range reqs {
-		qNorms[i] = normalizeL2(req.vec)
+		qInts[i], qScales[i] = quantizeQueryVec(req.vec)
 		loThresh[i] = req.minSim - vecIndexBoundaryMargin
 		hiThresh[i] = req.minSim + vecIndexBoundaryMargin
 	}
 
+	numChunks := len(mat.chunks)
 	workers := runtime.GOMAXPROCS(0)
 	if workers < 1 {
 		workers = 1
 	}
-	if n < 2048 {
-		workers = 1
-	} else if workers > 8 {
+	if workers > numChunks {
+		workers = numChunks
+	}
+	if workers > 8 {
 		workers = 8
 	}
 
 	type workerOut struct {
-		certain        [][]textHashSim
-		boundaryIDs    [][]int64
-		boundaryHashes [][]string
+		certain     [][]textHashSim
+		boundaryIDs [][]int64
 	}
 	outs := make([]workerOut, workers)
-	chunkSize := (n + workers - 1) / workers
+	var nextChunk atomic.Int32
 
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
-		start := w * chunkSize
-		if start >= n {
-			break
-		}
-		end := min(start+chunkSize, n)
 		wg.Add(1)
-		go func(wIdx, lo, hi int) {
+		go func(wIdx int) {
 			defer wg.Done()
 			wCert := make([][]textHashSim, len(reqs))
 			wBIDs := make([][]int64, len(reqs))
-			wBHash := make([][]string, len(reqs))
 
-			data := mat.data
-			scales := mat.scales
-			cacheIDs := mat.cacheIDs
-			hashes := mat.textHashes
-
-			for row := lo; row < hi; row++ {
-				sc := scales[row]
-				if sc == 0 {
-					continue
+			for {
+				ci := int(nextChunk.Add(1)) - 1
+				if ci >= numChunks {
+					break
 				}
-				base := row * d
-				rowData := data[base : base+d]
-				for qi, qv := range qNorms {
-					var dot float32
-					// Unroll by 4 for tight inner loop throughput.
-					k := 0
-					for ; k+3 < d; k += 4 {
-						dot += float32(rowData[k])*qv[k] +
-							float32(rowData[k+1])*qv[k+1] +
-							float32(rowData[k+2])*qv[k+2] +
-							float32(rowData[k+3])*qv[k+3]
+				ch := mat.chunks[ci]
+				data := ch.data
+				scales := ch.scales
+				cacheIDs := ch.cacheIDs
+				hashKeys := ch.hashKeys
+				n := len(cacheIDs)
+
+				for row := 0; row < n; row++ {
+					sc := scales[row]
+					if sc == 0 {
+						continue
 					}
-					for ; k < d; k++ {
-						dot += float32(rowData[k]) * qv[k]
-					}
-					sim := float64(dot * sc)
-					if sim >= hiThresh[qi] {
-						wCert[qi] = append(wCert[qi], textHashSim{
-							cacheID:    cacheIDs[row],
-							textHash:   hashes[row],
-							similarity: sim,
-						})
-					} else if sim >= loThresh[qi] {
-						wBIDs[qi] = append(wBIDs[qi], cacheIDs[row])
-						wBHash[qi] = append(wBHash[qi], hashes[row])
+					base := row * d
+					rowData := data[base : base+d]
+					for qi, qv := range qInts {
+						var dot int32
+						k := 0
+						for ; k+3 < d; k += 4 {
+							dot += int32(rowData[k])*int32(qv[k]) +
+								int32(rowData[k+1])*int32(qv[k+1]) +
+								int32(rowData[k+2])*int32(qv[k+2]) +
+								int32(rowData[k+3])*int32(qv[k+3])
+						}
+						for ; k < d; k++ {
+							dot += int32(rowData[k]) * int32(qv[k])
+						}
+						sim := float64(dot) * float64(sc) * float64(qScales[qi])
+						if sim >= hiThresh[qi] {
+							wCert[qi] = append(wCert[qi], textHashSim{
+								cacheID:    cacheIDs[row],
+								hashKey:    hashKeys[row],
+								similarity: sim,
+							})
+						} else if sim >= loThresh[qi] {
+							wBIDs[qi] = append(wBIDs[qi], cacheIDs[row])
+						}
 					}
 				}
 			}
-			outs[wIdx] = workerOut{
-				certain:        wCert,
-				boundaryIDs:    wBIDs,
-				boundaryHashes: wBHash,
-			}
-		}(w, start, end)
+			outs[wIdx] = workerOut{certain: wCert, boundaryIDs: wBIDs}
+		}(w)
 	}
 	wg.Wait()
 
@@ -378,11 +405,10 @@ func (snap *vectorIndexSnapshot) SearchBatch(
 			if len(wo.certain) > qi {
 				certain[qi] = append(certain[qi], wo.certain[qi]...)
 				boundaryIDs[qi] = append(boundaryIDs[qi], wo.boundaryIDs[qi]...)
-				boundaryHashes[qi] = append(boundaryHashes[qi], wo.boundaryHashes[qi]...)
 			}
 		}
 	}
-	return certain, boundaryIDs, boundaryHashes
+	return certain, boundaryIDs
 }
 
 // rescoreBoundaryExact re-scores only the narrow boundary candidates against
@@ -436,7 +462,11 @@ func (s *Service) rescoreBoundaryExact(
 				rows.Close()
 				return nil, err
 			}
-			certain[i] = append(certain[i], textHashSim{cacheID: cid, textHash: th, similarity: sim})
+			certain[i] = append(certain[i], textHashSim{
+				cacheID:    cid,
+				hashKey:    makePostingHashKey(th),
+				similarity: sim,
+			})
 		}
 		rowsErr := rows.Err()
 		rows.Close()

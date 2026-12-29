@@ -28,6 +28,7 @@ const (
 
 type textHashSim struct {
 	cacheID    int64
+	hashKey    postingHashKey
 	textHash   string
 	similarity float64
 }
@@ -308,7 +309,7 @@ func (s *Service) prefetchMatchedFactTexts(ctx context.Context, conds []*Conditi
 	for _, gk := range groups {
 		batch := byGroup[gk]
 		if vecSnap != nil {
-			certain, boundaryIDs, _ := vecSnap.SearchBatch(gk.model, gk.dims, batch)
+			certain, boundaryIDs := vecSnap.SearchBatch(gk.model, gk.dims, batch)
 			results, err := s.rescoreBoundaryExact(ctx, gk.dims, batch, certain, boundaryIDs)
 			if err != nil {
 				return err

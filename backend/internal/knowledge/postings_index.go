@@ -788,7 +788,10 @@ func (snap *postingsSnapshot) EvalGroupIDsOnly(
 		}
 
 		for _, mt := range item.matched {
-			hk := makePostingHashKey(mt.textHash)
+			hk := mt.hashKey
+			if hk == (postingHashKey{}) {
+				hk = makePostingHashKey(mt.textHash)
+			}
 			if csr != nil {
 				if slot, ok := csr.hashToSlot[hk]; ok {
 					start := csr.offsets[slot]
@@ -1098,7 +1101,10 @@ func (snap *postingsSnapshot) evalDenseTree(
 			}
 
 			for _, mt := range matched {
-				hk := makePostingHashKey(mt.textHash)
+				hk := mt.hashKey
+				if hk == (postingHashKey{}) {
+					hk = makePostingHashKey(mt.textHash)
+				}
 				if csr != nil {
 					if slot, ok := csr.hashToSlot[hk]; ok {
 						start := csr.offsets[slot]
