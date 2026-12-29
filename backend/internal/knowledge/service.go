@@ -41,6 +41,7 @@ type Service struct {
 
 	vecTextCache *vecTextLRUCache
 	postingsIdx  *memPostingsIndex
+	scalarIdx    *memScalarIndex
 	vecIdx       *memVectorIndex
 }
 
@@ -85,8 +86,8 @@ func (s *Service) EnableVecTextCache(ttl time.Duration) {
 }
 
 // EnablePostingsIndex ensures the search_fact_postings projection schema and
-// triggers exist, initializes the in-memory CSR postings index, and warms it
-// asynchronously in the background.
+// triggers exist, initializes the in-memory CSR postings and scalar fact indexes,
+// and warms them asynchronously in the background.
 func (s *Service) EnablePostingsIndex(ctx context.Context) error {
 	if err := EnsurePostingsSchema(ctx, s.pool); err != nil {
 		return err
@@ -94,7 +95,32 @@ func (s *Service) EnablePostingsIndex(ctx context.Context) error {
 	if s.postingsIdx == nil {
 		s.postingsIdx = newMemPostingsIndex(s.pool)
 	}
+	if s.scalarIdx == nil {
+		s.scalarIdx = newMemScalarIndex(s.pool)
+	}
 	s.postingsIdx.WarmAsync(ctx)
+	s.scalarIdx.WarmAsync(ctx)
+	return nil
+}
+
+// WaitAcceleratorsReady blocks until any enabled in-memory search indexes
+// (postings, scalar, int8 vector) have completed their initial load.
+func (s *Service) WaitAcceleratorsReady(ctx context.Context) error {
+	if s.postingsIdx != nil {
+		if _, err := s.postingsIdx.Sync(ctx); err != nil {
+			return err
+		}
+	}
+	if s.scalarIdx != nil {
+		if _, err := s.scalarIdx.Sync(ctx); err != nil {
+			return err
+		}
+	}
+	if s.vecIdx != nil {
+		if _, err := s.vecIdx.Sync(ctx); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

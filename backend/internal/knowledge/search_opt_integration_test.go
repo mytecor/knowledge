@@ -162,6 +162,9 @@ func TestSearchOptimizations_PostingsParityUnitConversionsAndStructuralAnd(t *te
 	if err := accelSvc.EnablePostingsIndex(ctx); err != nil {
 		t.Fatalf("enable postings index: %v", err)
 	}
+	if err := accelSvc.WaitAcceleratorsReady(ctx); err != nil {
+		t.Fatalf("wait accelerators ready: %v", err)
+	}
 
 	accel, err := accelSvc.Search(ctx, hybridQuery)
 	if err != nil {

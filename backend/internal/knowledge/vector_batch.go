@@ -301,7 +301,7 @@ func (s *Service) prefetchMatchedFactTexts(ctx context.Context, conds []*Conditi
 
 	var vecSnap *vectorIndexSnapshot
 	if s.vecIdx != nil {
-		if snap, err := s.vecIdx.Sync(ctx); err == nil && snap != nil {
+		if snap, err := s.vecIdx.TrySync(ctx); err == nil && snap != nil {
 			vecSnap = snap
 		}
 	}

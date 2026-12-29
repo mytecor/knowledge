@@ -967,7 +967,7 @@ func (s *Service) evalAnd(ctx context.Context, children []*Condition, scope sear
 
 	if len(fastPos) > 0 {
 		var fastCombined evalSet
-		if canPushdownStructuralAndSQL(fastPos, curScope) {
+		if canPushdownStructuralAndSQL(fastPos, curScope) && (s.scalarIdx == nil || s.scalarIdx.snap.Load() == nil) {
 			var err error
 			fastCombined, err = s.evalStructuralAndSQL(ctx, fastPos, curScope)
 			if err != nil {
@@ -1334,6 +1334,12 @@ func kleeneOr(a, b MatchState) MatchState {
 }
 
 func (s *Service) evalFactPredicate(ctx context.Context, c *Condition, scope searchScope) (evalSet, error) {
+	if scope.idsOnly && scope.asOf == nil && s.scalarIdx != nil {
+		if snap, err := s.scalarIdx.TrySync(ctx); err == nil && snap != nil {
+			return snap.EvalFactPredicateIDsOnly(c, scope), nil
+		}
+	}
+
 	op := strings.ToLower(strings.TrimSpace(c.Op))
 	if op == "" {
 		op = "eq"

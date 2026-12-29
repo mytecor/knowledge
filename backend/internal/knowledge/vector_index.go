@@ -79,6 +79,17 @@ func (m *memVectorIndex) Invalidate() {
 	}
 }
 
+// TrySync returns the up-to-date snapshot if the initial background load has
+// already completed; while the initial load is still running it returns (nil, nil)
+// immediately so early requests after a restart fall back to SQL instead of
+// blocking on syncMu.
+func (m *memVectorIndex) TrySync(ctx context.Context) (*vectorIndexSnapshot, error) {
+	if m == nil || m.pool == nil || m.snap.Load() == nil {
+		return nil, nil
+	}
+	return m.Sync(ctx)
+}
+
 // Sync brings the in-memory int8 matrix up to date with fact_embedding_cache.
 // Steady-state queries cost a single ~0.05 ms backward index lookup on max(id);
 // incremental updates append only new rows in a small immutable chunk without
