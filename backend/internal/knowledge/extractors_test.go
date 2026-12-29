@@ -25,8 +25,8 @@ func TestParseProfileConfig_ExtractorValidationAndDefault(t *testing.T) {
 		t.Fatalf("expected default extractor %q, got %q", knowledge.ExtractorLLM, got)
 	}
 
-	if _, err := knowledge.ParseProfileConfig(json.RawMessage(`{"extractor":"gliner"}`)); !errors.Is(err, knowledge.ErrInvalidInput) {
-		t.Fatalf("expected ErrInvalidInput for gliner extractor, got %v", err)
+	if _, err := knowledge.ParseProfileConfig(json.RawMessage(`{"extractor":"unknown"}`)); !errors.Is(err, knowledge.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for unknown extractor, got %v", err)
 	}
 }
 

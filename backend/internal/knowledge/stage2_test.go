@@ -318,47 +318,30 @@ func TestSearch_FactKeyScopedVectorAndPositiveCandidateNarrowing(t *testing.T) {
 	}
 }
 
-type stage2MockGLiNER struct {
+type stage2MockLLM struct {
 	calls atomic.Int32
 	delay time.Duration
 }
 
-func (m *stage2MockGLiNER) ExtractGLiNER(ctx context.Context, text string, schema map[string]any, threshold float64, includeConf, includeSpans bool) (map[string]any, error) {
+func (m *stage2MockLLM) ChatCompletions(ctx context.Context, _ map[string]any) (string, error) {
 	m.calls.Add(1)
 	if m.delay > 0 {
 		select {
 		case <-time.After(m.delay):
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return "", ctx.Err()
 		}
 	}
-	// Strip "Filter: " prefix offset cleanly.
-	idxOf := func(sub string) map[string]any {
-		pos := strings.Index(text, sub)
-		if pos < 0 {
-			return nil
-		}
-		start := len([]rune(text[:pos]))
-		end := start + len([]rune(sub))
-		return map[string]any{"text": sub, "start": start, "end": end, "confidence": 0.95}
-	}
-	wanted := []any{}
-	excluded := []any{}
-	if s := idxOf("washing machine"); s != nil {
-		wanted = append(wanted, s)
-	}
-	if s := idxOf("air conditioner"); s != nil {
-		wanted = append(wanted, s)
-	}
-	if s := idxOf("stairs"); s != nil {
-		excluded = append(excluded, s)
-	}
-	return map[string]any{
-		"entities": map[string]any{
-			"wanted condition":   wanted,
-			"excluded condition": excluded,
-		},
-	}, nil
+	return `{
+		"root": 0,
+		"nodes": [
+			{"id": 0, "op": "and", "children": [1, 2, 3]},
+			{"id": 1, "op": "fact", "text": "washing machine"},
+			{"id": 2, "op": "fact", "text": "air conditioner"},
+			{"id": 3, "op": "not", "children": [4]},
+			{"id": 4, "op": "fact", "text": "stairs"}
+		]
+	}`, nil
 }
 
 type stage2MockEmbedder struct {
@@ -388,10 +371,10 @@ func TestSearch_EvidenceProvenanceNegativeThresholdAndIncludePartial(t *testing.
 	svc, _ := openTestService(t)
 	ctx := context.Background()
 
-	gliner := &stage2MockGLiNER{}
+	llm := &stage2MockLLM{}
 	embedder := &stage2MockEmbedder{}
 	svc.SetEmbeddingConfig("mock-emb-3d", 3)
-	svc.SetSearchPipeline(knowledge.NewGLiNERQueryParser(gliner, 0.25), embedder)
+	svc.SetSearchPipeline(knowledge.NewLLMQueryParser(llm, knowledge.LLMQueryParserConfig{Model: "mock-llm"}), embedder)
 
 	seedApt := func(id string, price float64, photoRef string, hasWasher, hasAC bool, stairsVec []float32) {
 		t.Helper()
@@ -564,12 +547,12 @@ func TestSearch_PersistentParserCacheAndSingleflight(t *testing.T) {
 	svc, pool := openTestService(t)
 	ctx := context.Background()
 
-	gliner := &stage2MockGLiNER{delay: 40 * time.Millisecond}
+	llm := &stage2MockLLM{delay: 40 * time.Millisecond}
 	embedder := &stage2MockEmbedder{}
 	svc.SetEmbeddingConfig("mock-emb-3d", 3)
-	svc.SetSearchPipeline(knowledge.NewGLiNERQueryParser(gliner, 0.25), embedder)
+	svc.SetSearchPipeline(knowledge.NewLLMQueryParser(llm, knowledge.LLMQueryParserConfig{Model: "mock-llm"}), embedder)
 
-	// 1. Fire 8 concurrent identical searches -> singleflight coalesces to 1 GLiNER + 1 embedder call.
+	// 1. Fire 8 concurrent identical searches -> singleflight coalesces to 1 LLM + 1 embedder call.
 	const concurrency = 8
 	var wg sync.WaitGroup
 	errs := make([]error, concurrency)
@@ -588,20 +571,20 @@ func TestSearch_PersistentParserCacheAndSingleflight(t *testing.T) {
 			t.Fatalf("concurrent search %d failed: %v", i, err)
 		}
 	}
-	if got := gliner.calls.Load(); got != 1 {
-		t.Fatalf("expected singleflight to invoke GLiNER exactly 1 time, got %d", got)
+	if got := llm.calls.Load(); got != 1 {
+		t.Fatalf("expected singleflight to invoke LLM exactly 1 time, got %d", got)
 	}
 	if got := embedder.calls.Load(); got != 1 {
 		t.Fatalf("expected singleflight to invoke embedder exactly 1 time, got %d", got)
 	}
 
-	// 2. Cold restart simulation: fresh Service + fresh GLiNERQueryParser (empty in-memory LRU)
-	//    against the same PostgreSQL database -> 0 GLiNER calls and 0 embedder calls!
-	gliner2 := &stage2MockGLiNER{}
+	// 2. Cold restart simulation: fresh Service + fresh LLMQueryParser (empty in-memory LRU)
+	//    against the same PostgreSQL database -> 0 LLM calls and 0 embedder calls!
+	llm2 := &stage2MockLLM{}
 	embedder2 := &stage2MockEmbedder{}
 	svc2 := knowledge.NewService(pool)
 	svc2.SetEmbeddingConfig("mock-emb-3d", 3)
-	svc2.SetSearchPipeline(knowledge.NewGLiNERQueryParser(gliner2, 0.25), embedder2)
+	svc2.SetSearchPipeline(knowledge.NewLLMQueryParser(llm2, knowledge.LLMQueryParserConfig{Model: "mock-llm"}), embedder2)
 
 	res, err := svc2.Search(ctx, knowledge.SearchQuery{
 		Query: "washing machine and air conditioner, without stairs",
@@ -612,8 +595,8 @@ func TestSearch_PersistentParserCacheAndSingleflight(t *testing.T) {
 	if res.ParsedQuery == nil {
 		t.Fatalf("expected parsed_query restored from query_parser_cache")
 	}
-	if got := gliner2.calls.Load(); got != 0 {
-		t.Fatalf("expected 0 GLiNER calls on persistent cache hit, got %d", got)
+	if got := llm2.calls.Load(); got != 0 {
+		t.Fatalf("expected 0 LLM calls on persistent cache hit, got %d", got)
 	}
 	if got := embedder2.calls.Load(); got != 0 {
 		t.Fatalf("expected 0 embedder calls on persistent cache hit, got %d", got)

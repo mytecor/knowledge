@@ -211,7 +211,7 @@ func (s *Server) routes(workerOnly, searchOnly bool) {
 		return
 	}
 
-	// Search (natural-language GLiNER + batch embeddings, hybrid client_hints, exact, vector, temporal, 3VL)
+	// Search (natural-language LLM + batch embeddings, hybrid client_hints, exact, vector, temporal, 3VL)
 	s.mux.HandleFunc("POST /v1/search", s.handleSearch)
 	s.mux.HandleFunc("POST /v1/search/parse", s.handleParseQuery)
 	if searchOnly {

@@ -10,12 +10,12 @@ import (
 	"github.com/mytecor/knowledge/backend/internal/llmclient"
 )
 
-type spyGLiNER struct {
+type spyLLM struct {
 	calls atomic.Int32
-	out   map[string]any
+	out   string
 }
 
-func (g *spyGLiNER) ExtractGLiNER(_ context.Context, _ string, _ map[string]any, _ float64, _, _ bool) (map[string]any, error) {
+func (g *spyLLM) ChatCompletions(_ context.Context, _ map[string]any) (string, error) {
 	g.calls.Add(1)
 	return g.out, nil
 }
@@ -49,18 +49,15 @@ func unitVec(dims, idx int) []float32 {
 }
 
 func TestValidateClientHints(t *testing.T) {
+	maxVal := 1000.0
 	valid := &ClientHints{
 		VectorSpace: "embeddinggemma-2-3d",
-		Spans: &ClientSpans{
-			Items: []QuerySpan{
-				{Kind: SpanKindWanted, Text: "balcony", Start: 0, End: 7},
-			},
-		},
 		AST: &QueryAST{
 			Op: QueryOpAnd,
 			Children: []*QueryAST{
 				{Op: QueryOpFact, Text: "balcony"},
 				{Op: QueryOpNot, Children: []*QueryAST{{Op: QueryOpFact, Text: "stairs"}}},
+				{Op: QueryOpCmp, Text: "500 to 1000 USD", Cmp: &QueryComparison{Fact: "price", Op: "between", Value: 500, ValueMax: &maxVal, Unit: "USD"}},
 			},
 		},
 		Vectors: map[string][]float32{
@@ -92,12 +89,6 @@ func TestValidateClientHints(t *testing.T) {
 			hints: &ClientHints{Vectors: map[string][]float32{"a": {float32(math.NaN()), 0, 0}}},
 		},
 		{
-			name: "span out of bounds",
-			hints: &ClientHints{
-				Spans: &ClientSpans{Items: []QuerySpan{{Kind: SpanKindWanted, Text: "x", Start: 0, End: 99}}},
-			},
-		},
-		{
 			name: "invalid ast op",
 			hints: &ClientHints{
 				AST: &QueryAST{Op: "xor", Children: []*QueryAST{{Op: QueryOpFact, Text: "a"}}},
@@ -107,6 +98,18 @@ func TestValidateClientHints(t *testing.T) {
 			name: "and with 1 child",
 			hints: &ClientHints{
 				AST: &QueryAST{Op: QueryOpAnd, Children: []*QueryAST{{Op: QueryOpFact, Text: "a"}}},
+			},
+		},
+		{
+			name: "cmp missing payload",
+			hints: &ClientHints{
+				AST: &QueryAST{Op: QueryOpCmp, Text: "under 500"},
+			},
+		},
+		{
+			name: "cmp between missing value_max",
+			hints: &ClientHints{
+				AST: &QueryAST{Op: QueryOpCmp, Cmp: &QueryComparison{Op: "between", Value: 100}},
 			},
 		},
 	}
@@ -119,19 +122,20 @@ func TestValidateClientHints(t *testing.T) {
 	}
 }
 
-func TestHybridResolve_Level1_ClientSpansSkipsServerGLiNER(t *testing.T) {
-	gliner := &spyGLiNER{}
+func TestHybridResolve_Level1_ClientASTSkipsServerParser(t *testing.T) {
+	llm := &spyLLM{out: `{"root":0,"nodes":[{"id":0,"op":"fact","text":"unused"}]}`}
 	emb := &spyEmbedder{dims: 3}
 	svc := &Service{}
 	svc.SetEmbeddingConfig("mock-emb", 3)
-	svc.SetSearchPipeline(NewGLiNERQueryParser(gliner, 0.25), emb)
+	svc.SetSearchPipeline(NewLLMQueryParser(llm, LLMQueryParserConfig{Model: "mock-llm"}), emb)
 
 	query := "balcony and ac"
 	hints := &ClientHints{
-		Spans: &ClientSpans{
-			Items: []QuerySpan{
-				{Kind: SpanKindWantedCondition, Text: "balcony", Start: 0, End: 7},
-				{Kind: SpanKindWantedCondition, Text: "ac", Start: 12, End: 14},
+		AST: &QueryAST{
+			Op: QueryOpAnd,
+			Children: []*QueryAST{
+				{Op: QueryOpFact, Text: "balcony"},
+				{Op: QueryOpFact, Text: "ac"},
 			},
 		},
 	}
@@ -139,11 +143,11 @@ func TestHybridResolve_Level1_ClientSpansSkipsServerGLiNER(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveHybridNLQuery failed: %v", err)
 	}
-	if gliner.calls.Load() != 0 {
-		t.Fatalf("expected 0 server GLiNER calls, got %d", gliner.calls.Load())
+	if llm.calls.Load() != 0 {
+		t.Fatalf("expected 0 server LLM calls, got %d", llm.calls.Load())
 	}
-	if trace.GLiNER != "client" {
-		t.Fatalf("expected gliner=client, got %q", trace.GLiNER)
+	if trace.Parser != "client" {
+		t.Fatalf("expected parser=client, got %q", trace.Parser)
 	}
 	if trace.Embeddings != "server" {
 		t.Fatalf("expected embeddings=server, got %q", trace.Embeddings)
@@ -169,7 +173,7 @@ func TestHybridResolve_Level2_EmbedderOnlyWithZeroServerML(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveHybridNLQuery failed: %v", err)
 	}
-	if trace.GLiNER != "disabled" || trace.Embeddings != "client" {
+	if trace.Parser != "disabled" || trace.Embeddings != "client" {
 		t.Fatalf("unexpected trace: %+v", trace)
 	}
 	if ast.Op != QueryOpFact || ast.Text != "balcony" {
@@ -202,8 +206,8 @@ func TestHybridResolve_PartialClientVectorsOnlyEmbedsMissingLeaves(t *testing.T)
 	if err != nil {
 		t.Fatalf("resolveHybridNLQuery failed: %v", err)
 	}
-	if trace.GLiNER != "client" || trace.Embeddings != "mixed" {
-		t.Fatalf("expected gliner=client embeddings=mixed, got %+v", trace)
+	if trace.Parser != "client" || trace.Embeddings != "mixed" {
+		t.Fatalf("expected parser=client embeddings=mixed, got %+v", trace)
 	}
 	if len(emb.inputs) != 1 || emb.inputs[0] != "pool" {
 		t.Fatalf("expected server embedder to receive only missing leaf [pool], got %v", emb.inputs)
@@ -213,7 +217,7 @@ func TestHybridResolve_PartialClientVectorsOnlyEmbedsMissingLeaves(t *testing.T)
 	}
 }
 
-func TestHybridResolve_Level0_GracefulFallbackWithoutGLiNER(t *testing.T) {
+func TestHybridResolve_Level0_GracefulFallbackWithoutParser(t *testing.T) {
 	emb := &spyEmbedder{dims: 3}
 	svc := &Service{}
 	svc.SetEmbeddingConfig("mock-emb", 3)
@@ -223,7 +227,7 @@ func TestHybridResolve_Level0_GracefulFallbackWithoutGLiNER(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolveHybridNLQuery failed: %v", err)
 	}
-	if trace.GLiNER != "disabled" || trace.Embeddings != "server" {
+	if trace.Parser != "disabled" || trace.Embeddings != "server" {
 		t.Fatalf("unexpected trace: %+v", trace)
 	}
 	if ast.Op != QueryOpFact || ast.Text != "bright balcony" {

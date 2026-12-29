@@ -23,7 +23,7 @@ flowchart LR
 | `backend/cmd/knowledge` | Env/flag configuration, worker mode selection, graceful shutdown |
 | `backend/internal/httpapi` | REST HTTP/JSON API |
 | `backend/internal/knowledge` | Revision diffing, invalidation, temporal search, extraction workers |
-| `backend/internal/llmclient` | OpenAI-compatible Chat Completions (LLM/VLM extraction and GLiNER search query parsing) and Batch API client |
+| `backend/internal/llmclient` | OpenAI-compatible Chat Completions (LLM/VLM extraction and universal LLM search query parsing) and Batch API client |
 | `backend/internal/db` | `sqlc`-generated PostgreSQL query layer |
 
 ---
@@ -178,17 +178,18 @@ stateDiagram-v2
 `POST /v1/search` supports both structured `condition` trees and natural-language `query` strings (EN / RU / VI), combined with `source` / `sources`, caller-supplied `document_ids` candidate scoping, `fact_keys` / `fact_key_prefix` vector scoping, `ids_only` compact responses (up to `limit=50000`), and `as_of` temporal snapshots (`valid_from <= as_of AND (valid_to IS NULL OR valid_to > as_of)`).
 
 For natural-language queries:
-1. **Persistent `query_parser_cache` + Singleflight** coalesces concurrent identical queries and skips GLiNER2.5 / `/v1/embeddings` calls on cache hits across restarts.
-2. **GLiNER2.5 Multi** extracts domain-agnostic polarity spans (`wanted condition`, `excluded condition`, `alternative condition`) in a single call (`include_spans: true`).
-3. **Unified `RETRIEVAL_QUERY` Batch + Span Reconciliation** embeds all uncached inter-span connectors, paren prefix words, and query leaves in one `/v1/embeddings` call, classifies operators against 5 universal English prototypes (`OR`, `NOT`, `AND`, `NOUN`, `PREP`) with zero language dictionaries, merges prepositional spans (e.g. `"Лестница на второй этаж"`), recovers uncovered negated modifiers (e.g. `"без ошибок базы"` -> `NOT("ошибок базы")`), and builds an arbitrary-depth recursive AST over balanced parentheses.
-4. **Multi-Phase Candidate Narrowing, Filtered HNSW & Provenance Enrichment** pushes exact typed predicates (`eq`, `gt`, `gte`, `lt`, `lte`, `in`, `contains`) into SQL indexes, narrows candidate `document_id`s through structural filters before positive and `NOT` vector branches (evaluating exact cosine similarity over candidates, or using `hnsw.iterative_scan = 'strict_order'` for global 768d ANN), supports separate `negative_similarity` thresholds and `include_partial` ranking (`full_count` / `partial_count`), and enriches returned `matches` with source provenance (`content_hash`, `content_kind`, `media_ref`, `excerpt`).
+1. **Persistent `query_parser_cache` + Singleflight** coalesces concurrent identical queries and skips LLM / `/v1/embeddings` calls on cache hits across restarts.
+2. **Universal LLM Query Parser** calls an OpenAI-compatible Chat Completions model (`response_format: json_schema` or `json_object`, `temperature: 0`) to produce a domain-agnostic boolean `QueryAST` with `and`/`or`/`not` combinators, atomic semantic/categorical `fact` leaves, and open-schema numeric `cmp` leaves (`fact`, `op`, `value`, `value_max`, `unit`, plus fallback `text`).
+3. **Unified `RETRIEVAL_QUERY` Batch + Open-Schema Resolution** embeds all uncached `fact` leaves, `cmp` attribute names, and fallback phrases in one `/v1/embeddings` batch, dynamically resolves `cmp` leaves against observed `(fact_key, unit)` pairs (`OpenNumericResolver`) and low-cardinality categorical `fact` leaves (`ResolveCategory`) with automatic vector fallback.
+4. **Multi-Phase Candidate Narrowing, Filtered HNSW & Provenance Enrichment** pushes exact typed predicates (`eq`, `gt`, `gte`, `lt`, `lte`, `between`, `in`, `contains`) into SQL indexes, narrows candidate `document_id`s through structural filters before positive and `NOT` vector branches (evaluating exact cosine similarity over candidates, or using `hnsw.iterative_scan = 'strict_order'` for global 768d ANN), supports separate `negative_similarity` thresholds and `include_partial` ranking (`full_count` / `partial_count`), and enriches returned `matches` with source provenance (`content_hash`, `content_kind`, `media_ref`, `excerpt`).
 
 ```mermaid
 flowchart LR
-    NL["NL Query (EN/RU/VI)"] --> GLiNER["GLiNER2.5 Multi (spans)"]
-    GLiNER --> AST["Deterministic AST Builder"]
+    NL["NL Query (any language/domain)"] --> LLM["Universal LLM Parser (json_schema)"]
+    LLM --> AST["Validated QueryAST (bool + fact + cmp)"]
     AST --> Emb["Batch Leaf Embeddings (768d)"]
-    Emb --> Vec["Parallel pgvector / HNSW"]
+    Emb --> Open["OpenNumeric / ResolveCategory"]
+    Open --> Vec["Parallel pgvector / HNSW + Scalar"]
     P1["Typed Facts / Hash"] --> Bool["Boolean Engine (K3 / Exclude)"]
     Vec --> Bool
     Bool --> Out["document_id + state + score + matches"]
@@ -243,8 +244,8 @@ sequenceDiagram
 | `PUT /v1/profiles`, `GET /v1/profiles` | Manage versioned Extraction Profiles (`llm`, `vlm`, `json_rules`) |
 | `POST /v1/profiles/{name}/{version}/backfill` | Trigger explicit backfill over existing documents (zero-downtime replacement) |
 | `POST /v1/embeddings` | Store fact vector embeddings (`target_kind = "fact"`) |
-| `POST /v1/search` | Combined search (NL GLiNER + batch embeddings, exact, vector, temporal, 3VL) |
-| `POST /v1/search/parse` | Parse a natural-language query into a recursive boolean `QueryAST` via GLiNER2.5 |
+| `POST /v1/search` | Combined search (NL LLM + batch embeddings, open numeric/category, exact, vector, temporal, 3VL) |
+| `POST /v1/search/parse` | Parse a natural-language query into a recursive boolean `QueryAST` via LLM |
 | `GET /v1/events` | Cursor-based event stream (`after`, `limit`, `type`, `document_id`) |
 | `GET /v1/jobs`, `GET /v1/jobs/{id}` | Inspect `extraction_jobs` queue (`status`, `job_kind`, `document_id`, `profile_name`, `limit`, `offset`) + status counts |
 | `POST /v1/jobs/{id}/retry`, `POST /v1/jobs/retry` | Reset `failed` / `cancelled` jobs back to `pending` (with active `dedupe_key` conflict protection) |
@@ -285,8 +286,12 @@ sequenceDiagram
 | `EMBEDDING_DIMS` | `768` | Requested embedding vector dimensionality |
 | `EMBEDDING_BATCH_SIZE` | `32` | Max `embed_fact` jobs per `/v1/embeddings` request (capped at 64) |
 | `EMBEDDING_POLL_INTERVAL` | `2s` | Polling interval when no `embed_fact` jobs are pending |
-| `SEARCH_GLINER_MODEL` | `fastino/gliner2.5-multi-v1` | GLiNER model name for realtime query parsing (`POST /v1/search`, `POST /v1/search/parse`) |
-| `SEARCH_GLINER_THRESHOLD` | `0.35` | Span confidence threshold for GLiNER query parsing |
+| `SEARCH_PARSER_ENABLED` | `true` | Enable server-side universal LLM query parser (`POST /v1/search`, `POST /v1/search/parse`) |
+| `SEARCH_LLM_BASE_URL` | `LLM_BASE_URL` | Base URL for realtime LLM query parser (falls back to `LLM_BASE_URL`) |
+| `SEARCH_LLM_API_KEY` | `LLM_API_KEY` | Interactive Bearer token for realtime LLM query parser (falls back to `LLM_API_KEY`) |
+| `SEARCH_LLM_MODEL` | `LLM_MODEL` | Model name for realtime LLM query parser (falls back to `LLM_MODEL`) |
+| `SEARCH_LLM_RESPONSE_FORMAT` | `json_schema` | Structured output mode for query parser (`json_schema` \| `json_object`) |
+| `SEARCH_LLM_MAX_TOKENS` | `512` | Max output tokens for query parser completions |
 
 ---
 
@@ -313,11 +318,11 @@ flowchart LR
 
 | Module | Dependencies | Responsibility |
 | --- | --- | --- |
-| `pkg/searchcore/queryplan` | Pure Go (zero DB/HTTP deps) | `QuerySpan`, `QueryAST`, `Condition`, `BuildQueryAST`, `SemanticOperatorClassifier` (with embedded static prototype vectors), tree validator, and hybrid progressive resolver. Compiles identically to server Go and browser WASM. |
+| `pkg/searchcore/queryplan` | Pure Go (zero DB/HTTP deps) | `QueryAST`, `QueryComparison`, `Condition`, tree validator, and hybrid progressive resolver. |
 | `pkg/searchcore/index` | `pgx` / `pgvector` | Read-only 3VL boolean evaluator, candidate narrowing, HNSW vector search, and local ephemeral query caches (`query_parser_cache`, `query_embedding_cache`). |
 | `pkg/searchcore/projector` | HTTP cursor client + `index` | Pull-based unidirectional sync from `GET /v1/events` (carrying active facts and precomputed `halfvec` embeddings) into `index`. |
 | `pkg/searchcore/percolator` | `queryplan` + `index` | Reverse-matches each newly ingested/updated document's active facts and embeddings against compiled subscription `Condition`s in memory (zero ML inference per incoming event). |
-| `cmd/searchd` | `pkg/searchcore` | Thin read-only HTTP server (`POST /v1/search`, `POST /v1/search/plan`, `GET /healthz`, `GET /metrics`) with optional ML fallback providers (`GLiNER` and `Embedder` independently toggleable). |
+| `cmd/searchd` | `pkg/searchcore` | Thin read-only HTTP server (`POST /v1/search`, `POST /v1/search/plan`, `GET /healthz`, `GET /metrics`) with optional ML fallback providers (`ParserLLM` and `Embedder` independently toggleable). |
 
 ### 8.3. Hybrid Progressive Query Execution (`client_hints`)
 
@@ -327,7 +332,6 @@ To offload interactive ML compute to browser or edge clients without blocking us
 {
   "query": "balcony and air conditioner",
   "client_hints": {
-    "spans": { "model": "gliner2.5-multi", "threshold": 0.25, "items": [] },
     "ast": null,
     "vector_space": "embeddinggemma-2-768",
     "vectors": { "balcony": [0.01, "..."] }
@@ -335,17 +339,17 @@ To offload interactive ML compute to browser or edge clients without blocking us
 }
 ```
 
-The planner (`queryplan.Resolve`) automatically completes only the stages the client did not finish:
+The planner (`resolveHybridNLQuery`) automatically completes only the stages the client did not finish:
 
 | Level | Client Provides | Server (`searchcore`) Executes | Behavior When Server ML Is Disabled |
 | --- | --- | --- | --- |
-| **0 (Raw NL)** | `query` only | GLiNER → AST/OpClassifier → leaf embeddings → `pgvector` | If GLiNER is disabled: single-vector `Embed(query)`; if Embedder is also disabled: lexical fallback or `503`. |
-| **1 (GLiNER-only)** | `query` + `client_hints.spans` | Skips GLiNER; runs `BuildQueryAST` → OpClassifier → leaf embeddings (reusing server cache) → `pgvector` | Requires server Embedder (or lexical fallback). |
-| **2 (Embedder-only)** | `query` + `client_hints.vectors` | Runs GLiNER (if enabled) and reuses matching client vectors, embedding only missing leaves → `pgvector` | If GLiNER is disabled: runs single-vector search directly from `client_hints.vectors[query]` (**0 server ML**). |
+| **0 (Raw NL)** | `query` only | LLM Parser → leaf embeddings → OpenNumeric/Category → `pgvector` | If Parser is disabled: single-vector `Embed(query)`; if Embedder is also disabled: error. |
+| **1 (AST-only)** | `client_hints.ast` | Skips LLM Parser; runs leaf embeddings (reusing server cache) → OpenNumeric/Category → `pgvector` | Requires server Embedder (unless vectors are also supplied). |
+| **2 (Embedder-only)** | `query` + `client_hints.vectors` | Runs LLM Parser (if enabled) and reuses matching client vectors, embedding only missing leaves → `pgvector` | If Parser is disabled: runs single-vector search directly from `client_hints.vectors[query]` (**0 server ML**). |
 | **3 (Full client)** | Pre-built vector `condition` | Validates tree shape, vector dimensions, finiteness, and unit L2 norm → `pgvector` (**0 server ML**) | Works with **0 server ML**. |
 
 ### 8.4. Validation, Cache Isolation, and Observability
 
-- **Cache-poisoning protection:** untrusted client-supplied `spans`, `ast`, and `vectors` are strictly request-scoped and **never written** into shared `query_parser_cache` or `query_embedding_cache`. Only server-computed outputs populate shared caches.
-- **Strict input guards:** `queryplan` enforces max AST depth, max node/vector count, vector-space compatibility, finite floats, exact dimensionality (`768`), and unit L2 norm (`|norm - 1| < 0.02`).
-- **Stage telemetry:** search responses expose `Server-Timing` and optional execution trace metadata (`gliner: client|server|skipped`, `embeddings: client|server|cache|mixed`) so operators can track client offload ratio and per-stage latency.
+- **Cache-poisoning protection:** untrusted client-supplied `ast` and `vectors` are strictly request-scoped and **never written** into shared `query_parser_cache` or `query_embedding_cache`. Only server-computed outputs populate shared caches.
+- **Strict input guards:** `ValidateClientHints` enforces max AST depth, max node/vector count, vector-space compatibility, finite floats, exact dimensionality (`768`), and unit L2 norm (`|norm - 1| < 0.02`).
+- **Stage telemetry:** search responses expose `Server-Timing` and optional execution trace metadata (`parser: client|server|cache|skipped|disabled`, `embeddings: client|server|cache|mixed|skipped|disabled`) so operators can track client offload ratio and per-stage latency.

@@ -22,8 +22,6 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
-const DefaultGLiNERModel = "fastino/gliner2.5-multi-v1"
-
 // Config configures the OpenAI-compatible LLM API client.
 type Config struct {
 	BaseURL        string
@@ -33,16 +31,6 @@ type Config struct {
 	MediaBaseURL   string
 	MediaAPIKey    string
 	MediaPublicURL string
-}
-
-// GLiNERRequest matches the Chat Completions contract for GLiNER2.5.
-type GLiNERRequest struct {
-	Model             string         `json:"model"`
-	Messages          []ChatMessage  `json:"messages"`
-	Schema            map[string]any `json:"schema"`
-	Threshold         float64        `json:"threshold,omitempty"`
-	IncludeConfidence bool           `json:"include_confidence,omitempty"`
-	IncludeSpans      bool           `json:"include_spans,omitempty"`
 }
 
 // ChatMessage is a single OpenAI chat message.
@@ -403,96 +391,4 @@ func fitDimensions(w, h, maxDim int) (int, int) {
 	}
 	newW := max(1, (w*maxDim+h/2)/h)
 	return newW, maxDim
-}
-
-// ExtractGLiNER sends text and a GLiNER schema to /v1/chat/completions and returns
-// the parsed JSON extraction result from choices[0].message.content.
-func (c *Client) ExtractGLiNER(
-	ctx context.Context,
-	text string,
-	schema map[string]any,
-	threshold float64,
-	includeConfidence bool,
-	includeSpans bool,
-) (map[string]any, error) {
-	if c.baseURL == "" {
-		return nil, errors.New("llm base URL is not configured")
-	}
-	if strings.TrimSpace(text) == "" {
-		return nil, errors.New("text is required")
-	}
-	if len(schema) == 0 {
-		return nil, errors.New("schema is required")
-	}
-	if threshold <= 0 {
-		threshold = 0.5
-	}
-
-	model := c.defaultModel
-	if model == "" {
-		model = DefaultGLiNERModel
-	}
-
-	reqBody := GLiNERRequest{
-		Model: model,
-		Messages: []ChatMessage{
-			{Role: "user", Content: text},
-		},
-		Schema:            schema,
-		Threshold:         threshold,
-		IncludeConfidence: includeConfidence,
-		IncludeSpans:      includeSpans,
-	}
-
-	payload, err := json.Marshal(reqBody)
-	if err != nil {
-		return nil, fmt.Errorf("marshal gliner request: %w", err)
-	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/v1/chat/completions", bytes.NewReader(payload))
-	if err != nil {
-		return nil, fmt.Errorf("create request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.apiKey)
-	}
-
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("call llm api: %w", err)
-	}
-	defer resp.Body.Close()
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, fmt.Errorf("read llm api response: %w", err)
-	}
-
-	var parsed chatCompletionResponse
-	if err := json.Unmarshal(body, &parsed); err != nil {
-		if resp.StatusCode >= 400 {
-			return nil, &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(body))}
-		}
-		return nil, fmt.Errorf("decode llm api response: %w", err)
-	}
-
-	if resp.StatusCode >= 400 {
-		apiErr := &APIError{StatusCode: resp.StatusCode, Message: http.StatusText(resp.StatusCode)}
-		if parsed.Error != nil {
-			apiErr.Code = parsed.Error.Code
-			apiErr.Message = parsed.Error.Message
-		}
-		return nil, apiErr
-	}
-
-	if len(parsed.Choices) == 0 {
-		return nil, errors.New("llm api returned empty choices")
-	}
-
-	var result map[string]any
-	if err := json.Unmarshal([]byte(parsed.Choices[0].Message.Content), &result); err != nil {
-		return nil, fmt.Errorf("decode gliner content json: %w", err)
-	}
-	return result, nil
 }

@@ -107,8 +107,8 @@ func main() {
 	httpIdleTimeout := envDuration("HTTP_IDLE_TIMEOUT", 60*time.Second)
 	shutdownTimeout := envDuration("SHUTDOWN_TIMEOUT", 30*time.Second)
 
-	// Optional background extraction worker(s) and realtime GLiNER query parser when LLM_BASE_URL is configured.
-	// Interactive search uses LLM_API_KEY; background workers prefer LLM_WORKER_API_KEY when set.
+	// Optional background extraction worker(s) and realtime LLM query parser when LLM_BASE_URL is configured.
+	// Interactive search uses SEARCH_LLM_API_KEY (fallback LLM_API_KEY); background workers prefer LLM_WORKER_API_KEY.
 	llmBaseURL := strings.TrimSpace(os.Getenv("LLM_BASE_URL"))
 	llmAPIKey := os.Getenv("LLM_API_KEY")
 	llmWorkerAPIKey := os.Getenv("LLM_WORKER_API_KEY")
@@ -121,21 +121,38 @@ func main() {
 	var workerWG sync.WaitGroup
 
 	var queryParser knowledge.QueryParser
-	glinerEnabled := envBool("SEARCH_GLINER_ENABLED", true)
-	if llmBaseURL != "" {
-		if enableAPI && glinerEnabled {
-			queryParserModel := strings.TrimSpace(os.Getenv("SEARCH_GLINER_MODEL"))
-			if queryParserModel == "" {
-				queryParserModel = llmclient.DefaultGLiNERModel
-			}
+	parserEnabled := envBool("SEARCH_PARSER_ENABLED", true)
+	if enableAPI && parserEnabled {
+		parserBaseURL := strings.TrimSpace(os.Getenv("SEARCH_LLM_BASE_URL"))
+		if parserBaseURL == "" {
+			parserBaseURL = llmBaseURL
+		}
+		parserAPIKey := os.Getenv("SEARCH_LLM_API_KEY")
+		if parserAPIKey == "" {
+			parserAPIKey = llmAPIKey
+		}
+		parserModel := strings.TrimSpace(os.Getenv("SEARCH_LLM_MODEL"))
+		if parserModel == "" {
+			parserModel = strings.TrimSpace(os.Getenv("LLM_MODEL"))
+		}
+		if parserBaseURL != "" && parserModel != "" {
 			queryParserClient := llmclient.NewClient(llmclient.Config{
-				BaseURL:    llmBaseURL,
-				APIKey:     llmAPIKey,
-				Model:      queryParserModel,
+				BaseURL:    parserBaseURL,
+				APIKey:     parserAPIKey,
+				Model:      parserModel,
 				HTTPClient: &http.Client{Timeout: llmInteractiveTimeout},
 			})
-			queryParser = knowledge.NewGLiNERQueryParser(queryParserClient, envFloat("SEARCH_GLINER_THRESHOLD", 0.25))
+			queryParser = knowledge.NewLLMQueryParser(queryParserClient, knowledge.LLMQueryParserConfig{
+				Model:          parserModel,
+				ResponseFormat: strings.TrimSpace(os.Getenv("SEARCH_LLM_RESPONSE_FORMAT")),
+				MaxTokens:      envInt("SEARCH_LLM_MAX_TOKENS", 512),
+			})
+		} else if parserBaseURL != "" {
+			logger.Warn("SEARCH_PARSER_ENABLED is true but neither SEARCH_LLM_MODEL nor LLM_MODEL is set; server-side NL query parser disabled")
 		}
+	}
+
+	if llmBaseURL != "" {
 
 		if enableWorkers {
 			mode := strings.ToLower(strings.TrimSpace(*llmModeFlag))
@@ -292,11 +309,6 @@ func main() {
 		svc.SetVectorSpace(vectorSpace)
 	}
 	if enableAPI && (queryParser != nil || queryEmbedder != nil) {
-		if gp, ok := queryParser.(*knowledge.GLiNERQueryParser); ok && queryEmbedder != nil {
-			embModel := strings.TrimSpace(os.Getenv("EMBEDDING_MODEL"))
-			embDims := envInt("EMBEDDING_DIMS", llmclient.DefaultEmbeddingDims)
-			gp.SetOperatorClassifier(knowledge.NewSemanticOperatorClassifier(queryEmbedder, embModel, embDims))
-		}
 		svc.SetSearchPipeline(queryParser, queryEmbedder)
 		logger.Info("semantic query search pipeline configured",
 			"query_parser_enabled", queryParser != nil,
@@ -488,18 +500,6 @@ func envInt(key string, fallback int) int {
 		return fallback
 	}
 	v, err := strconv.Atoi(raw)
-	if err != nil || v <= 0 {
-		return fallback
-	}
-	return v
-}
-
-func envFloat(key string, fallback float64) float64 {
-	raw := strings.TrimSpace(os.Getenv(key))
-	if raw == "" {
-		return fallback
-	}
-	v, err := strconv.ParseFloat(raw, 64)
 	if err != nil || v <= 0 {
 		return fallback
 	}

@@ -32,7 +32,7 @@ func TestHTTPClient_RoundTripAndAuth(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(SearchResult{
 				Total:     1,
 				FullCount: 1,
-				PlanTrace: &PlanTrace{GLiNER: "disabled", Embeddings: "client", PlanMs: 0.4, IndexMs: 12.1},
+				PlanTrace: &PlanTrace{Parser: "disabled", Embeddings: "client", PlanMs: 0.4, IndexMs: 12.1},
 				Hits:      []SearchHit{{DocumentID: "doc-1", State: MatchMatched, Score: 0.91}},
 			})
 		default:

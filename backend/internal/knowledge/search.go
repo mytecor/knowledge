@@ -2,8 +2,6 @@ package knowledge
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,7 +50,7 @@ type searchScope struct {
 	prefetchedVecEval map[string]evalSet
 }
 
-// Search evaluates a natural-language query (parsed via GLiNER2.5 + batch leaf
+// Search evaluates a natural-language query (parsed via LLM + batch leaf
 // embeddings) and/or a nested 3-valued boolean condition combining exact typed
 // filters, vector similarity (pgvector/HNSW),
 // content hashes, document/source scoping, partial matching, and temporal as_of snapshots.
@@ -148,6 +146,13 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 		if err != nil {
 			return nil, err
 		}
+		if containsOpenFactQuery(nlCond) {
+			resolvedNL, err := s.resolveOpenFactQueries(ctx, nlCond, scope)
+			if err != nil {
+				return nil, err
+			}
+			nlCond = resolvedNL
+		}
 		planTrace.PlanMs = float64(time.Since(planStarted).Microseconds()) / 1000.0
 	} else if q.Condition != nil {
 		embSrc := "skipped"
@@ -155,7 +160,7 @@ func (s *Service) Search(ctx context.Context, q SearchQuery) (*SearchResult, err
 			embSrc = "client"
 		}
 		planTrace = &PlanTrace{
-			GLiNER:     "skipped",
+			Parser:     "skipped",
 			Embeddings: embSrc,
 			PlanMs:     float64(time.Since(planStarted).Microseconds()) / 1000.0,
 		}
@@ -463,13 +468,7 @@ func (s *Service) resolveNLQuery(ctx context.Context, rawQuery string, needVecto
 		return nil, nil, fmt.Errorf("%w: query is required", ErrInvalidInput)
 	}
 
-	var cacheKey string
-	if gp, ok := s.queryParser.(*GLiNERQueryParser); ok {
-		cacheKey = gp.CacheKey(query)
-	} else {
-		sum := sha256.Sum256([]byte("custom|" + query))
-		cacheKey = hex.EncodeToString(sum[:])
-	}
+	cacheKey := s.queryParserCacheKey(query)
 	flightKey := fmt.Sprintf("%s|%v|%s|%d", cacheKey, needVectors, s.embeddingModel, s.embeddingDims)
 
 	s.nlFlightMu.Lock()
@@ -518,7 +517,7 @@ func (s *Service) parseAndEmbedUncoalesced(ctx context.Context, cacheKey, query 
 				if !needVectors {
 					return &cached, nil, nil
 				}
-				vecs, err := s.embedQueryLeaves(ctx, cached.Leaves(), nil)
+				vecs, err := s.embedQueryLeaves(ctx, cached.Leaves())
 				if err != nil {
 					return nil, nil, err
 				}
@@ -529,17 +528,8 @@ func (s *Service) parseAndEmbedUncoalesced(ctx context.Context, cacheKey, query 
 		}
 	}
 
-	// 2. Cache miss: invoke query parser (with unified vector batching when supported).
-	var (
-		ast         *QueryAST
-		precomputed map[string][]float32
-		err         error
-	)
-	if gp, ok := s.queryParser.(*GLiNERQueryParser); ok && needVectors {
-		ast, precomputed, err = gp.ParseQueryWithVectors(ctx, query, nil, s)
-	} else {
-		ast, err = s.queryParser.ParseQuery(ctx, query)
-	}
+	// 2. Cache miss: invoke query parser.
+	ast, err := s.queryParser.ParseQuery(ctx, query)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -558,7 +548,7 @@ func (s *Service) parseAndEmbedUncoalesced(ctx context.Context, cacheKey, query 
 	if !needVectors {
 		return ast, nil, nil
 	}
-	vectors, err := s.embedQueryLeaves(ctx, ast.Leaves(), precomputed)
+	vectors, err := s.embedQueryLeaves(ctx, ast.Leaves())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -633,7 +623,7 @@ func (s *Service) enrichHitEvidences(ctx context.Context, hits []SearchHit, incl
 	return nil
 }
 
-// GetQueryVectors implements QueryVectorCache against PostgreSQL query_embedding_cache.
+// GetQueryVectors loads cached query embeddings from PostgreSQL query_embedding_cache.
 func (s *Service) GetQueryVectors(ctx context.Context, model string, dims int32, taskType string, texts []string) (map[string][]float32, error) {
 	out := make(map[string][]float32, len(texts))
 	if len(texts) == 0 {
@@ -664,26 +654,9 @@ func (s *Service) GetQueryVectors(ctx context.Context, model string, dims int32,
 	return out, rows.Err()
 }
 
-// PutQueryVectors implements QueryVectorCache against PostgreSQL query_embedding_cache.
-func (s *Service) PutQueryVectors(ctx context.Context, model string, dims int32, taskType string, vectors map[string][]float32) {
-	for txt, vec := range vectors {
-		if len(vec) == 0 {
-			continue
-		}
-		_ = s.queries.UpsertQueryEmbeddingCache(ctx, db.UpsertQueryEmbeddingCacheParams{
-			Model:     model,
-			Dims:      int32(len(vec)),
-			TaskType:  taskType,
-			QueryText: txt,
-			Column5:   FormatVector(vec),
-		})
-	}
-}
-
 // embedQueryLeaves resolves embeddings for all unique AST leaves in one batch call,
-// reusing precomputed vectors (from unified ParseQueryWithVectors) and cached query
-// vectors from query_embedding_cache when available.
-func (s *Service) embedQueryLeaves(ctx context.Context, leaves []string, precomputed map[string][]float32) (map[string][]float32, error) {
+// reusing cached query vectors from query_embedding_cache when available.
+func (s *Service) embedQueryLeaves(ctx context.Context, leaves []string) (map[string][]float32, error) {
 	vectors := make(map[string][]float32, len(leaves))
 	if len(leaves) == 0 {
 		return vectors, nil
@@ -697,17 +670,6 @@ func (s *Service) embedQueryLeaves(ctx context.Context, leaves []string, precomp
 
 	missing := make([]string, 0, len(leaves))
 	for _, leaf := range leaves {
-		if vec, ok := precomputed[leaf]; ok && len(vec) == int(dims) {
-			vectors[leaf] = vec
-			_ = s.queries.UpsertQueryEmbeddingCache(ctx, db.UpsertQueryEmbeddingCacheParams{
-				Model:     s.embeddingModel,
-				Dims:      int32(len(vec)),
-				TaskType:  taskType,
-				QueryText: leaf,
-				Column5:   FormatVector(vec),
-			})
-			continue
-		}
 		cachedStr, err := s.queries.GetQueryEmbeddingCache(ctx, db.GetQueryEmbeddingCacheParams{
 			Model:     s.embeddingModel,
 			Dims:      dims,

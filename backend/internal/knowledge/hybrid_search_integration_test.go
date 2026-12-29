@@ -9,13 +9,13 @@ import (
 	"github.com/mytecor/knowledge/backend/pkg/searchcore"
 )
 
-type countingGLiNER struct {
+type countingLLM struct {
 	calls int
 }
 
-func (g *countingGLiNER) ExtractGLiNER(_ context.Context, _ string, _ map[string]any, _ float64, _, _ bool) (map[string]any, error) {
+func (g *countingLLM) ChatCompletions(_ context.Context, _ map[string]any) (string, error) {
 	g.calls++
-	return map[string]any{"entities": map[string]any{}}, nil
+	return `{"root":0,"nodes":[{"id":0,"op":"fact","text":"unused"}]}`, nil
 }
 
 type fixed768Embedder struct {
@@ -99,7 +99,7 @@ func TestHybridSearch_PostgresIntegrationAndCacheIsolation(t *testing.T) {
 	if res.Total != 1 || res.Hits[0].DocumentID != "doc-balcony" {
 		t.Fatalf("expected [doc-balcony], got %+v", res.Hits)
 	}
-	if res.PlanTrace == nil || res.PlanTrace.GLiNER != "disabled" || res.PlanTrace.Embeddings != "client" {
+	if res.PlanTrace == nil || res.PlanTrace.Parser != "disabled" || res.PlanTrace.Embeddings != "client" {
 		t.Fatalf("unexpected plan_trace: %+v", res.PlanTrace)
 	}
 
@@ -112,15 +112,16 @@ func TestHybridSearch_PostgresIntegrationAndCacheIsolation(t *testing.T) {
 		t.Fatalf("client-supplied vector polluted query_embedding_cache (%d rows)", cachedCount)
 	}
 
-	// 2. Level 1 (GLiNER-only on client) via public pkg/searchcore.NewEngine:
-	// Server GLiNER is wired but MUST NOT be called; server embedder runs only for "pool".
-	gliner := &countingGLiNER{}
+	// 2. Level 1 (AST on client) via public pkg/searchcore.NewEngine:
+	// Server LLM parser is wired but MUST NOT be called; server embedder runs only for "pool".
+	llm := &countingLLM{}
 	emb := &fixed768Embedder{vectors: map[string][]float32{"pool": poolVec}}
 	eng := searchcore.NewEngine(pool, searchcore.Options{
 		EmbeddingModel: "mock-emb",
 		EmbeddingDims:  768,
 		VectorSpace:    "mock-space-768",
-		GLiNER:         gliner,
+		ParserLLM:      llm,
+		ParserModel:    "mock-llm",
 		Embedder:       emb,
 	})
 	res2, err := eng.Search(ctx, searchcore.SearchQuery{
@@ -128,23 +129,22 @@ func TestHybridSearch_PostgresIntegrationAndCacheIsolation(t *testing.T) {
 		FactKeyPrefix: "fact:",
 		MinSimilarity: 0.9,
 		ClientHints: &searchcore.ClientHints{
-			Spans: &searchcore.ClientSpans{
-				Items: []searchcore.QuerySpan{
-					{Kind: knowledge.SpanKindWanted, Text: "pool", Start: 0, End: 4},
-				},
+			AST: &searchcore.QueryAST{
+				Op:   searchcore.QueryOpFact,
+				Text: "pool",
 			},
 		},
 	})
 	if err != nil {
 		t.Fatalf("Level 1 searchcore.Engine search failed: %v", err)
 	}
-	if gliner.calls != 0 {
-		t.Fatalf("expected 0 server GLiNER calls, got %d", gliner.calls)
+	if llm.calls != 0 {
+		t.Fatalf("expected 0 server LLM calls, got %d", llm.calls)
 	}
 	if res2.Total != 1 || res2.Hits[0].DocumentID != "doc-pool" {
 		t.Fatalf("expected [doc-pool], got %+v", res2.Hits)
 	}
-	if res2.PlanTrace == nil || res2.PlanTrace.GLiNER != "client" || res2.PlanTrace.Embeddings != "server" {
+	if res2.PlanTrace == nil || res2.PlanTrace.Parser != "client" || res2.PlanTrace.Embeddings != "server" {
 		t.Fatalf("unexpected plan_trace: %+v", res2.PlanTrace)
 	}
 

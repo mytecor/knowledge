@@ -29,13 +29,13 @@ type (
 	Condition                = knowledge.Condition
 	VectorPredicate          = knowledge.VectorPredicate
 	QueryAST                 = knowledge.QueryAST
-	QuerySpan                = knowledge.QuerySpan
+	QueryComparison          = knowledge.QueryComparison
 	ClientHints              = knowledge.ClientHints
-	ClientSpans              = knowledge.ClientSpans
 	PlanTrace                = knowledge.PlanTrace
 	MatchState               = knowledge.MatchState
 	Polarity                 = knowledge.Polarity
-	GLiNERExtractor          = knowledge.GLiNERExtractor
+	QueryChatCompleter       = knowledge.QueryChatCompleter
+	QueryParser              = knowledge.QueryParser
 	FactEmbedder             = knowledge.FactEmbedder
 	DocumentSnapshot         = knowledge.DocumentSnapshot
 	DocumentSummary          = knowledge.DocumentSummary
@@ -84,6 +84,7 @@ const (
 	NotModeExclude = knowledge.NotModeExclude
 
 	QueryOpFact = knowledge.QueryOpFact
+	QueryOpCmp  = knowledge.QueryOpCmp
 	QueryOpAnd  = knowledge.QueryOpAnd
 	QueryOpOr   = knowledge.QueryOpOr
 	QueryOpNot  = knowledge.QueryOpNot
@@ -107,16 +108,17 @@ func ValidateClientHints(hints *ClientHints, query string, expectedDims int, exp
 
 // Options configures an embedded searchcore Engine.
 type Options struct {
-	EmbeddingModel   string
-	EmbeddingDims    int32
-	VectorSpace      string
-	GLiNERBaseURL    string
-	GLiNERAPIKey     string
-	GLiNERModel      string
-	GLiNERThreshold  float64
-	EmbedderBaseURL  string
-	EmbedderAPIKey   string
-	InteractiveDelay time.Duration
+	EmbeddingModel       string
+	EmbeddingDims        int32
+	VectorSpace          string
+	ParserBaseURL        string
+	ParserAPIKey         string
+	ParserModel          string
+	ParserResponseFormat string
+	ParserMaxTokens      int
+	EmbedderBaseURL      string
+	EmbedderAPIKey       string
+	InteractiveDelay     time.Duration
 	// Optional read-path accelerators for search replicas:
 	// EnableVecTextCache caches exact vector-to-fact text_hash lookups in an LRU.
 	// EnablePostingsIndex enables the in-memory CSR postings index (call
@@ -126,8 +128,9 @@ type Options struct {
 	EnablePostingsIndex bool
 	EnableVectorIndex   bool
 	// Optional custom provider overrides (primarily for testing or custom transports).
-	GLiNER   GLiNERExtractor
-	Embedder FactEmbedder
+	ParserLLM   QueryChatCompleter
+	QueryParser QueryParser
+	Embedder    FactEmbedder
 }
 
 // Engine is an in-process Backend backed by PostgreSQL/pgvector.
@@ -136,8 +139,8 @@ type Engine struct {
 }
 
 // NewEngine constructs an embedded search engine over an existing pgxpool.Pool.
-// Both GLiNER and Embedder are optional; when omitted, the engine still serves
-// structured vector Conditions, cached queries, and client-supplied hints.
+// Both ParserLLM/QueryParser and Embedder are optional; when omitted, the engine still
+// serves structured vector Conditions, cached queries, and client-supplied hints.
 func NewEngine(pool *pgxpool.Pool, opts Options) *Engine {
 	svc := knowledge.NewService(pool)
 
@@ -158,26 +161,25 @@ func NewEngine(pool *pgxpool.Pool, opts Options) *Engine {
 		timeout = 30 * time.Second
 	}
 
-	var parser knowledge.QueryParser
-	gliner := opts.GLiNER
-	if gliner == nil && strings.TrimSpace(opts.GLiNERBaseURL) != "" {
-		gModel := strings.TrimSpace(opts.GLiNERModel)
-		if gModel == "" {
-			gModel = llmclient.DefaultGLiNERModel
+	parser := opts.QueryParser
+	if parser == nil {
+		parserLLM := opts.ParserLLM
+		parserModel := strings.TrimSpace(opts.ParserModel)
+		if parserLLM == nil && strings.TrimSpace(opts.ParserBaseURL) != "" && parserModel != "" {
+			parserLLM = llmclient.NewClient(llmclient.Config{
+				BaseURL:    strings.TrimSpace(opts.ParserBaseURL),
+				APIKey:     opts.ParserAPIKey,
+				Model:      parserModel,
+				HTTPClient: &http.Client{Timeout: timeout},
+			})
 		}
-		gliner = llmclient.NewClient(llmclient.Config{
-			BaseURL:    strings.TrimSpace(opts.GLiNERBaseURL),
-			APIKey:     opts.GLiNERAPIKey,
-			Model:      gModel,
-			HTTPClient: &http.Client{Timeout: timeout},
-		})
-	}
-	if gliner != nil {
-		threshold := opts.GLiNERThreshold
-		if threshold <= 0 {
-			threshold = 0.25
+		if parserLLM != nil {
+			parser = knowledge.NewLLMQueryParser(parserLLM, knowledge.LLMQueryParserConfig{
+				Model:          parserModel,
+				ResponseFormat: opts.ParserResponseFormat,
+				MaxTokens:      opts.ParserMaxTokens,
+			})
 		}
-		parser = knowledge.NewGLiNERQueryParser(gliner, threshold)
 	}
 
 	embedder := opts.Embedder
@@ -190,9 +192,6 @@ func NewEngine(pool *pgxpool.Pool, opts Options) *Engine {
 		})
 	}
 
-	if gp, ok := parser.(*knowledge.GLiNERQueryParser); ok && embedder != nil && model != "" {
-		gp.SetOperatorClassifier(knowledge.NewSemanticOperatorClassifier(embedder, model, int(dims)))
-	}
 	if parser != nil || embedder != nil {
 		svc.SetSearchPipeline(parser, embedder)
 	}
@@ -233,8 +232,8 @@ func (e *Engine) ResolveOpenConditions(ctx context.Context, c *Condition, source
 	return e.svc.ResolveOpenConditions(ctx, c, sources, unitConversions)
 }
 
-// CompileQuery compiles a natural-language query into a vector Condition tree
-// using the exact same GLiNER + EmbeddingGemma pipeline as Search.
+// CompileQuery compiles a natural-language query into a Condition tree
+// using the exact same LLM query parser + leaf embedding pipeline as Search.
 func (e *Engine) CompileQuery(ctx context.Context, opts CompileQueryOptions) (*CompiledQuery, error) {
 	return e.svc.CompileQuery(ctx, opts)
 }

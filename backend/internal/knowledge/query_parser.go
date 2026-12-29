@@ -7,7 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"math"
 	"strings"
 	"sync"
 )
@@ -17,49 +17,53 @@ type QueryNodeOp string
 
 const (
 	QueryOpFact QueryNodeOp = "fact"
+	QueryOpCmp  QueryNodeOp = "cmp"
 	QueryOpAnd  QueryNodeOp = "and"
 	QueryOpOr   QueryNodeOp = "or"
 	QueryOpNot  QueryNodeOp = "not"
 )
 
-// QuerySpanKind constants match GLiNER2.5 entity labels supported by the AST builder.
 const (
-	// Explicit nested logical group labels (containment-based recursive AST).
-	SpanKindFact     = "fact"
-	SpanKindAndGroup = "and_group"
-	SpanKindOrGroup  = "or_group"
-	SpanKindNotGroup = "not_group"
-
-	// Zero-shot multilingual polarity labels (domain-agnostic defaults + backward-compatible aliases).
-	SpanKindWantedCondition      = "wanted condition"
-	SpanKindExcludedCondition    = "excluded condition"
-	SpanKindAlternativeCondition = "alternative condition"
-
-	SpanKindWanted      = "wanted feature"
-	SpanKindExcluded    = "excluded feature"
-	SpanKindAlternative = "alternative feature"
+	queryParseCacheMaxEntries   = 256
+	defaultQueryParserMaxTokens = 512
+	llmQueryParserPromptVersion = "v1"
+	maxParsedASTDepth           = 12
+	maxParsedASTNodes           = 32
 )
 
-const queryParseCacheMaxEntries = 256
-
-// QuerySpan is a single labeled text span returned by GLiNER2.5 Multi.
-// Start and End are 0-based Unicode rune (character) offsets: [Start, End).
-type QuerySpan struct {
-	Kind       string  `json:"kind"`
-	Text       string  `json:"text"`
-	Start      int     `json:"start"`
-	End        int     `json:"end"`
-	Confidence float64 `json:"confidence,omitempty"`
+// QueryComparison represents a domain-agnostic numeric comparison leaf extracted
+// from a natural-language query. Resolved dynamically against indexed (fact_key, unit)
+// pairs by OpenNumericResolver with automatic semantic fallback.
+type QueryComparison struct {
+	Fact     string   `json:"fact,omitempty"`
+	Op       string   `json:"op"`
+	Value    float64  `json:"value"`
+	ValueMax *float64 `json:"value_max,omitempty"`
+	Unit     string   `json:"unit,omitempty"`
 }
 
-// QueryAST is a recursive boolean tree deterministically built from GLiNER2.5 spans.
+// Clone returns a deep copy of QueryComparison.
+func (c *QueryComparison) Clone() *QueryComparison {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	if c.ValueMax != nil {
+		v := *c.ValueMax
+		cp.ValueMax = &v
+	}
+	return &cp
+}
+
+// QueryAST is a recursive boolean tree parsed from a natural-language query.
 type QueryAST struct {
-	Op         QueryNodeOp `json:"op"`
-	Text       string      `json:"text,omitempty"`
-	Start      int         `json:"start,omitempty"`
-	End        int         `json:"end,omitempty"`
-	Confidence float64     `json:"confidence,omitempty"`
-	Children   []*QueryAST `json:"children,omitempty"`
+	Op         QueryNodeOp      `json:"op"`
+	Text       string           `json:"text,omitempty"`
+	Cmp        *QueryComparison `json:"cmp,omitempty"`
+	Start      int              `json:"start,omitempty"`
+	End        int              `json:"end,omitempty"`
+	Confidence float64          `json:"confidence,omitempty"`
+	Children   []*QueryAST      `json:"children,omitempty"`
 }
 
 // Clone returns a deep copy of the QueryAST so cached trees are never mutated by callers.
@@ -68,6 +72,9 @@ func (a *QueryAST) Clone() *QueryAST {
 		return nil
 	}
 	cp := *a
+	if a.Cmp != nil {
+		cp.Cmp = a.Cmp.Clone()
+	}
 	if len(a.Children) > 0 {
 		cp.Children = make([]*QueryAST, len(a.Children))
 		for i, ch := range a.Children {
@@ -77,16 +84,10 @@ func (a *QueryAST) Clone() *QueryAST {
 	return &cp
 }
 
-// GLiNERExtractor abstracts GLiNER2.5 inference calls used by GLiNERQueryParser.
-type GLiNERExtractor interface {
-	ExtractGLiNER(
-		ctx context.Context,
-		text string,
-		schema map[string]any,
-		threshold float64,
-		includeConfidence bool,
-		includeSpans bool,
-	) (map[string]any, error)
+// QueryChatCompleter abstracts OpenAI-compatible /v1/chat/completions calls used
+// by LLMQueryParser.
+type QueryChatCompleter interface {
+	ChatCompletions(ctx context.Context, reqBody map[string]any) (string, error)
 }
 
 // QueryParser parses a natural-language search query into a QueryAST.
@@ -94,152 +95,210 @@ type QueryParser interface {
 	ParseQuery(ctx context.Context, query string) (*QueryAST, error)
 }
 
+// QueryParserWithCacheKey is optionally implemented by QueryParser implementations
+// that provide a deterministic cache key for persistent query_parser_cache storage.
+type QueryParserWithCacheKey interface {
+	QueryParser
+	CacheKey(query string) string
+}
+
+// LLMQueryParserConfig configures LLMQueryParser behavior.
+type LLMQueryParserConfig struct {
+	Model          string
+	Temperature    *float64
+	MaxTokens      int
+	ResponseFormat string // "json_schema" (default) | "json_object"
+	SystemPrompt   string // optional override for default universal system prompt
+}
+
 type cachedASTEntry struct {
 	key string
 	ast *QueryAST
 }
 
-// GLiNERQueryParser parses natural-language queries in any language supported by
-// GLiNER2.5 Multi using a single fast inference call, deterministic Go AST assembly
-// (zero language-specific word dictionaries), and an in-memory LRU cache.
-type GLiNERQueryParser struct {
-	extractor    GLiNERExtractor
-	threshold    float64
-	schema       map[string]any
-	opClassifier *SemanticOperatorClassifier
+// LLMQueryParser parses natural-language queries in any language and domain into
+// a structured QueryAST (boolean and/or/not, semantic/categorical fact leaves, and
+// open-schema numeric cmp leaves) using an OpenAI-compatible Chat Completions LLM
+// with structured output and an in-memory LRU cache.
+type LLMQueryParser struct {
+	client         QueryChatCompleter
+	model          string
+	temperature    float64
+	maxTokens      int
+	responseFormat string
+	systemPrompt   string
 
 	cacheMu sync.Mutex
 	cache   map[string]*list.Element
 	recent  *list.List
 }
 
-// DefaultQueryParserSchema returns the compact, domain-agnostic GLiNER2.5 schema.
-func DefaultQueryParserSchema() map[string]any {
+const defaultUniversalQueryParserSystemPrompt = `You are a domain-agnostic multilingual search query parser.
+Convert the user's natural-language search query into a boolean AST JSON object with a flat node table: {"root": <int>, "nodes": [...]}.
+
+Node types (op):
+- "and": all children must match (children: 2+ node IDs).
+- "or": any child may match (children: 2+ node IDs).
+- "not": negation of a single child (children: exactly 1 node ID).
+- "fact": atomic semantic or categorical search condition. Set "text" to the concise atomic phrase in the query's language. Keep multi-word concepts intact (e.g. "washing machine", "sea view", "лестница на второй этаж"). Strip logical/negation words ("and", "or", "not", "without", "no", "и", "или", "без", "не") from "text" and represent them via "and"/"or"/"not" nodes.
+- "cmp": numeric comparison condition. Set:
+  - "fact": short attribute name (e.g. "price", "area", "distance to sea", "bedrooms", "year", "mileage", "weight"), or "" if implicit from the unit (e.g. currency -> "").
+  - "cmp_op": one of "eq", "neq", "gt", "gte", "lt", "lte", "between".
+  - "value": numeric value (expand shorthand like 500k -> 500000, 1.5m -> 1500000 for currency/counts; keep 1.5 with unit "km" for distances).
+  - "value_max": upper bound number when cmp_op is "between", otherwise null.
+  - "unit": normalized unit when present ("USD", "EUR", "RUB", "VND", "GBP", "JPY", "m", "km", "cm", "m2", "min", "h", "days", "weeks", "months", "years", "hp", "kw"), or "" for dimensionless counts.
+  - "text": original short phrase from the query as semantic fallback.
+
+Rules:
+1. Preserve parenthesized grouping and logical precedence (not > and > or).
+2. Negation over alternatives like "without A or B" / "без A и B" means neither A nor B: not(or(A, B)) or and(not(A), not(B)).
+3. For a simple single-concept query, return a single "fact" (or "cmp") node as root.
+4. Output ONLY valid JSON matching the schema. Do not add explanations or markdown.`
+
+// UniversalQueryASTJSONSchema returns the strict OpenAI json_schema response_format
+// for flat-table QueryAST generation (avoiding recursive $ref for broad provider compatibility).
+func UniversalQueryASTJSONSchema() map[string]any {
 	return map[string]any{
-		"entities": []string{
-			SpanKindWantedCondition,
-			SpanKindExcludedCondition,
-			SpanKindAlternativeCondition,
+		"type": "json_schema",
+		"json_schema": map[string]any{
+			"name":   "knowledge_query_ast",
+			"strict": true,
+			"schema": map[string]any{
+				"type":                 "object",
+				"additionalProperties": false,
+				"required":             []string{"root", "nodes"},
+				"properties": map[string]any{
+					"root": map[string]any{"type": "integer"},
+					"nodes": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type":                 "object",
+							"additionalProperties": false,
+							"required":             []string{"id", "op", "children", "text", "fact", "cmp_op", "value", "value_max", "unit"},
+							"properties": map[string]any{
+								"id": map[string]any{"type": "integer"},
+								"op": map[string]any{
+									"type": "string",
+									"enum": []string{"fact", "cmp", "and", "or", "not"},
+								},
+								"children": map[string]any{
+									"type":  []string{"array", "null"},
+									"items": map[string]any{"type": "integer"},
+								},
+								"text": map[string]any{"type": []string{"string", "null"}},
+								"fact": map[string]any{"type": []string{"string", "null"}},
+								"cmp_op": map[string]any{
+									"type": []string{"string", "null"},
+									"enum": []any{"eq", "neq", "gt", "gte", "lt", "lte", "between", nil},
+								},
+								"value":     map[string]any{"type": []string{"number", "null"}},
+								"value_max": map[string]any{"type": []string{"number", "null"}},
+								"unit":      map[string]any{"type": []string{"string", "null"}},
+							},
+						},
+					},
+				},
+			},
 		},
 	}
 }
 
-// NewGLiNERQueryParser constructs a GLiNER2.5-backed QueryParser.
-func NewGLiNERQueryParser(extractor GLiNERExtractor, threshold float64) *GLiNERQueryParser {
-	if threshold <= 0 || threshold > 1 {
-		threshold = 0.25
+// NewLLMQueryParser constructs an LLM-backed universal QueryParser.
+func NewLLMQueryParser(client QueryChatCompleter, cfg LLMQueryParserConfig) *LLMQueryParser {
+	model := strings.TrimSpace(cfg.Model)
+	if model == "" {
+		if dm, ok := client.(interface{ DefaultModel() string }); ok {
+			model = strings.TrimSpace(dm.DefaultModel())
+		}
 	}
-	return &GLiNERQueryParser{
-		extractor: extractor,
-		threshold: threshold,
-		schema:    DefaultQueryParserSchema(),
-		cache:     make(map[string]*list.Element),
-		recent:    list.New(),
+	temp := 0.0
+	if cfg.Temperature != nil {
+		temp = *cfg.Temperature
+	}
+	maxTokens := cfg.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = defaultQueryParserMaxTokens
+	}
+	respFmt := strings.ToLower(strings.TrimSpace(cfg.ResponseFormat))
+	if respFmt != "json_object" {
+		respFmt = "json_schema"
+	}
+	sysPrompt := strings.TrimSpace(cfg.SystemPrompt)
+	if sysPrompt == "" {
+		sysPrompt = defaultUniversalQueryParserSystemPrompt
+	}
+	return &LLMQueryParser{
+		client:         client,
+		model:          model,
+		temperature:    temp,
+		maxTokens:      maxTokens,
+		responseFormat: respFmt,
+		systemPrompt:   sysPrompt,
+		cache:          make(map[string]*list.Element),
+		recent:         list.New(),
 	}
 }
 
-// SetSchema overrides the GLiNER2.5 schema (for example, to use nested group labels
-// fact/and_group/or_group/not_group with a fine-tuned model) and clears the AST cache.
-func (p *GLiNERQueryParser) SetSchema(schema map[string]any) {
-	if len(schema) == 0 {
-		return
-	}
-	p.cacheMu.Lock()
-	defer p.cacheMu.Unlock()
-	p.schema = schema
-	p.cache = make(map[string]*list.Element)
-	p.recent = list.New()
-}
-
-// SetOperatorClassifier attaches an optional EmbeddingGemma-backed zero-dictionary
-// operator refiner to improve OR / NOT / double-negation handling across all languages.
-func (p *GLiNERQueryParser) SetOperatorClassifier(clf *SemanticOperatorClassifier) {
-	p.cacheMu.Lock()
-	defer p.cacheMu.Unlock()
-	p.opClassifier = clf
-	p.cache = make(map[string]*list.Element)
-	p.recent = list.New()
-}
-
-// ParseQuery invokes GLiNER2.5 Multi once with include_spans=true (with LRU caching)
-// and deterministically builds a recursive QueryAST in Go.
-func (p *GLiNERQueryParser) ParseQuery(ctx context.Context, query string) (*QueryAST, error) {
-	ast, _, err := p.parseInternal(ctx, query, false, nil, nil)
-	return ast, err
-}
-
-// ParseQueryWithVectors parses the query AND embeds all uncached operator candidates
-// and query leaves in a single unified RETRIEVAL_QUERY batch call when an operator
-// classifier is attached. When vecCache is provided, cached RETRIEVAL_QUERY vectors
-// are loaded before calling /v1/embeddings and all newly computed vectors are persisted.
-func (p *GLiNERQueryParser) ParseQueryWithVectors(
-	ctx context.Context,
-	query string,
-	cachedLeafVectors map[string][]float32,
-	vecCache QueryVectorCache,
-) (*QueryAST, map[string][]float32, error) {
-	return p.parseInternal(ctx, query, true, cachedLeafVectors, vecCache)
-}
-
-func (p *GLiNERQueryParser) parseInternal(
-	ctx context.Context,
-	query string,
-	includeLeafVectors bool,
-	cachedLeafVectors map[string][]float32,
-	vecCache QueryVectorCache,
-) (*QueryAST, map[string][]float32, error) {
+// ParseQuery invokes the configured LLM once with structured JSON output (with LRU caching)
+// and validates/normalizes the returned QueryAST.
+func (p *LLMQueryParser) ParseQuery(ctx context.Context, query string) (*QueryAST, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
-		return nil, nil, fmt.Errorf("%w: query is required", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: query is required", ErrInvalidInput)
 	}
-	if p == nil || p.extractor == nil {
-		return nil, nil, fmt.Errorf("query parser is not configured")
+	if p == nil || p.client == nil {
+		return nil, fmt.Errorf("query parser is not configured")
 	}
 
 	if cached := p.getCached(query); cached != nil {
-		return cached, cachedLeafVectors, nil
+		return cached, nil
 	}
 
-	// Universal prefix framing gives GLiNER2.5 clear search-filter context across all
-	// languages (preserving multi-word phrases and negated groups). Offsets are shifted
-	// back to the original query before AST construction.
-	const queryPrefix = "Filter: "
-	prefixRunes := len([]rune(queryPrefix))
-	framed := queryPrefix + query
+	reqBody := map[string]any{
+		"messages": []map[string]string{
+			{"role": "system", "content": p.systemPrompt},
+			{"role": "user", "content": query},
+		},
+		"temperature": p.temperature,
+		"max_tokens":  p.maxTokens,
+	}
+	if p.model != "" {
+		reqBody["model"] = p.model
+	}
+	if p.responseFormat == "json_object" {
+		reqBody["response_format"] = map[string]any{"type": "json_object"}
+	} else {
+		reqBody["response_format"] = UniversalQueryASTJSONSchema()
+	}
 
-	raw, err := p.extractor.ExtractGLiNER(ctx, framed, p.schema, p.threshold, true, true)
+	content, err := p.client.ChatCompletions(ctx, reqBody)
 	if err != nil {
-		return nil, nil, fmt.Errorf("gliner query parse: %w", err)
+		return nil, fmt.Errorf("llm query parse: %w", err)
 	}
 
-	rawSpans := ExtractQuerySpans(framed, raw)
-	spans := make([]QuerySpan, 0, len(rawSpans))
-	for _, s := range rawSpans {
-		if s.End <= prefixRunes {
-			continue
-		}
-		if s.Start < prefixRunes {
-			s.Start = prefixRunes
-		}
-		s.Start -= prefixRunes
-		s.End -= prefixRunes
-		spans = append(spans, s)
-	}
-
-	ast, err := BuildQueryAST(query, spans)
+	ast, err := DecodeLLMQueryAST(content, query)
 	if err != nil {
-		return nil, nil, err
-	}
-	leafVecs := cachedLeafVectors
-	if p.opClassifier != nil {
-		ast, leafVecs = refineASTWithEmbeddings(ctx, query, spans, ast, p.opClassifier, includeLeafVectors, cachedLeafVectors, vecCache)
+		return nil, fmt.Errorf("llm query parse decode: %w", err)
 	}
 
 	p.putCached(query, ast)
-	return ast.Clone(), leafVecs, nil
+	return ast.Clone(), nil
 }
 
-func (p *GLiNERQueryParser) getCached(key string) *QueryAST {
+// CacheKey returns a deterministic persistent cache key incorporating the parser's
+// model, response format, prompt version, and query text.
+func (p *LLMQueryParser) CacheKey(query string) string {
+	model := p.model
+	if model == "" {
+		model = "default"
+	}
+	promptHash := sha256.Sum256([]byte(p.systemPrompt))
+	h := sha256.New()
+	fmt.Fprintf(h, "llm-%s|%s|%s|%x|%s", llmQueryParserPromptVersion, model, p.responseFormat, promptHash[:6], strings.TrimSpace(query))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (p *LLMQueryParser) getCached(key string) *QueryAST {
 	p.cacheMu.Lock()
 	defer p.cacheMu.Unlock()
 	if el, ok := p.cache[key]; ok {
@@ -249,7 +308,10 @@ func (p *GLiNERQueryParser) getCached(key string) *QueryAST {
 	return nil
 }
 
-func (p *GLiNERQueryParser) putCached(key string, ast *QueryAST) {
+func (p *LLMQueryParser) putCached(key string, ast *QueryAST) {
+	if ast == nil {
+		return
+	}
 	p.cacheMu.Lock()
 	defer p.cacheMu.Unlock()
 	if el, ok := p.cache[key]; ok {
@@ -264,619 +326,352 @@ func (p *GLiNERQueryParser) putCached(key string, ast *QueryAST) {
 		if back == nil {
 			break
 		}
-		delete(p.cache, back.Value.(cachedASTEntry).key)
+		entry := back.Value.(cachedASTEntry)
+		delete(p.cache, entry.key)
 		p.recent.Remove(back)
 	}
 }
 
-// ExtractQuerySpans parses raw GLiNER2.5 JSON output into normalized QuerySpan values.
-func ExtractQuerySpans(query string, raw map[string]any) []QuerySpan {
-	if len(raw) == 0 {
-		return nil
-	}
-	source := raw
-	if entities, ok := raw["entities"].(map[string]any); ok {
-		source = entities
+type flatQueryASTPayload struct {
+	Root  *int                `json:"root"`
+	Nodes []flatQueryASTNode  `json:"nodes"`
+}
+
+type flatQueryASTNode struct {
+	ID       int      `json:"id"`
+	Op       string   `json:"op"`
+	Children []int    `json:"children,omitempty"`
+	Text     *string  `json:"text,omitempty"`
+	Fact     *string  `json:"fact,omitempty"`
+	CmpOp    *string  `json:"cmp_op,omitempty"`
+	Value    *float64 `json:"value,omitempty"`
+	ValueMax *float64 `json:"value_max,omitempty"`
+	Unit     *string  `json:"unit,omitempty"`
+}
+
+// DecodeLLMQueryAST decodes an LLM JSON response (either the canonical flat
+// {"root", "nodes"} representation or a direct recursive QueryAST object) into a
+// validated, normalized *QueryAST.
+func DecodeLLMQueryAST(rawContent, fallbackQuery string) (*QueryAST, error) {
+	cleaned := stripMarkdownJSONFence(rawContent)
+	if cleaned == "" {
+		return nil, fmt.Errorf("empty llm response")
 	}
 
-	queryRunes := []rune(query)
-	var out []QuerySpan
-
-	supportedKinds := []string{
-		SpanKindFact,
-		SpanKindAndGroup,
-		SpanKindOrGroup,
-		SpanKindNotGroup,
-		SpanKindWantedCondition,
-		SpanKindExcludedCondition,
-		SpanKindAlternativeCondition,
-		SpanKindWanted,
-		SpanKindExcluded,
-		SpanKindAlternative,
-	}
-	for _, kind := range supportedKinds {
-		val, ok := source[kind]
-		if !ok || val == nil {
-			continue
+	// 1. Try canonical flat indexed node table {"root": int, "nodes": [...]}.
+	var flat flatQueryASTPayload
+	if err := json.Unmarshal([]byte(cleaned), &flat); err == nil && flat.Root != nil && len(flat.Nodes) > 0 {
+		ast, err := buildASTFromFlatNodes(*flat.Root, flat.Nodes)
+		if err != nil {
+			return nil, err
 		}
-		items, ok := val.([]any)
+		norm := normalizeQueryAST(ast)
+		if norm == nil {
+			return fallbackSingleFactAST(fallbackQuery)
+		}
+		return norm, nil
+	}
+
+	// 2. Resilient fallback: direct recursive QueryAST JSON {"op": "...", ...}.
+	var direct QueryAST
+	if err := json.Unmarshal([]byte(cleaned), &direct); err == nil && strings.TrimSpace(string(direct.Op)) != "" {
+		budget := maxParsedASTNodes
+		if err := validateDecodedRecursiveAST(&direct, 0, &budget); err != nil {
+			return nil, err
+		}
+		norm := normalizeQueryAST(&direct)
+		if norm == nil {
+			return fallbackSingleFactAST(fallbackQuery)
+		}
+		return norm, nil
+	}
+
+	return nil, fmt.Errorf("invalid query AST JSON")
+}
+
+func fallbackSingleFactAST(query string) (*QueryAST, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, fmt.Errorf("%w: empty query AST", ErrInvalidInput)
+	}
+	return &QueryAST{Op: QueryOpFact, Text: q}, nil
+}
+
+func buildASTFromFlatNodes(rootID int, nodes []flatQueryASTNode) (*QueryAST, error) {
+	if len(nodes) > maxParsedASTNodes {
+		return nil, fmt.Errorf("query AST exceeds max nodes (%d > %d)", len(nodes), maxParsedASTNodes)
+	}
+	byID := make(map[int]flatQueryASTNode, len(nodes))
+	for _, n := range nodes {
+		if _, dup := byID[n.ID]; dup {
+			return nil, fmt.Errorf("duplicate AST node id %d", n.ID)
+		}
+		byID[n.ID] = n
+	}
+	if _, ok := byID[rootID]; !ok {
+		return nil, fmt.Errorf("root node id %d not found in nodes", rootID)
+	}
+
+	visiting := make(map[int]bool, len(nodes))
+	var build func(id, depth int) (*QueryAST, error)
+	build = func(id, depth int) (*QueryAST, error) {
+		if depth > maxParsedASTDepth {
+			return nil, fmt.Errorf("query AST exceeds max depth %d", maxParsedASTDepth)
+		}
+		if visiting[id] {
+			return nil, fmt.Errorf("cycle detected at AST node id %d", id)
+		}
+		n, ok := byID[id]
 		if !ok {
-			continue
+			return nil, fmt.Errorf("missing child AST node id %d", id)
 		}
-		normalizedKind := normalizePolaritySpanKind(kind)
-		for _, item := range items {
-			span, valid := decodeQuerySpan(normalizedKind, item, query, queryRunes)
-			if valid {
-				out = append(out, span)
+		visiting[id] = true
+		defer delete(visiting, id)
+
+		op := QueryNodeOp(strings.ToLower(strings.TrimSpace(n.Op)))
+		switch op {
+		case QueryOpFact:
+			txt := ""
+			if n.Text != nil {
+				txt = strings.TrimSpace(*n.Text)
 			}
-		}
-	}
-	return out
-}
-
-func normalizePolaritySpanKind(kind string) string {
-	switch kind {
-	case SpanKindWantedCondition:
-		return SpanKindWanted
-	case SpanKindExcludedCondition:
-		return SpanKindExcluded
-	case SpanKindAlternativeCondition:
-		return SpanKindAlternative
-	default:
-		return kind
-	}
-}
-
-func decodeQuerySpan(kind string, item any, query string, queryRunes []rune) (QuerySpan, bool) {
-	switch x := item.(type) {
-	case string:
-		txt := strings.TrimSpace(x)
-		if txt == "" {
-			return QuerySpan{}, false
-		}
-		start, end := findRuneSpan(query, txt)
-		return QuerySpan{
-			Kind:       kind,
-			Text:       txt,
-			Start:      start,
-			End:        end,
-			Confidence: 1.0,
-		}, true
-	case map[string]any:
-		txt, _ := x["text"].(string)
-		if txt == "" {
-			txt, _ = x["label"].(string)
-		}
-		conf := 1.0
-		if c, ok := asFloat64(x["confidence"]); ok {
-			conf = c
-		} else if c, ok := asFloat64(x["score"]); ok {
-			conf = c
-		}
-		start, hasStart := asInt(x["start"])
-		end, hasEnd := asInt(x["end"])
-
-		if hasStart && hasEnd && start >= 0 && end <= len(queryRunes) && start < end {
-			if strings.TrimSpace(txt) == "" {
-				txt = string(queryRunes[start:end])
+			if txt == "" && n.Fact != nil {
+				txt = strings.TrimSpace(*n.Fact)
 			}
-		} else {
-			txt = strings.TrimSpace(txt)
-			if txt == "" {
-				return QuerySpan{}, false
+			return &QueryAST{Op: QueryOpFact, Text: txt}, nil
+
+		case QueryOpCmp:
+			cmpOp := ""
+			if n.CmpOp != nil {
+				cmpOp = normalizeCmpOp(*n.CmpOp)
 			}
-			start, end = findRuneSpan(query, txt)
-		}
-
-		txt = strings.TrimSpace(txt)
-		if txt == "" {
-			return QuerySpan{}, false
-		}
-		return QuerySpan{
-			Kind:       kind,
-			Text:       txt,
-			Start:      start,
-			End:        end,
-			Confidence: conf,
-		}, true
-	default:
-		return QuerySpan{}, false
-	}
-}
-
-func findRuneSpan(query, needle string) (int, int) {
-	idx := strings.Index(query, needle)
-	if idx < 0 {
-		idx = strings.Index(strings.ToLower(query), strings.ToLower(needle))
-	}
-	if idx < 0 {
-		return 0, len([]rune(query))
-	}
-	start := len([]rune(query[:idx]))
-	end := start + len([]rune(needle))
-	return start, end
-}
-
-func asInt(v any) (int, bool) {
-	switch n := v.(type) {
-	case int:
-		return n, true
-	case int64:
-		return int(n), true
-	case float64:
-		return int(n), true
-	default:
-		return 0, false
-	}
-}
-
-// BuildQueryAST deterministically constructs a recursive boolean AST purely from
-// GLiNER2.5 spans without any language-specific word dictionaries.
-//
-// Supports both:
-//   - Nested group spans (fact, and_group, or_group, not_group) via [Start, End) containment
-//   - Polarity spans (wanted feature, excluded feature, alternative feature)
-func BuildQueryAST(query string, spans []QuerySpan) (*QueryAST, error) {
-	query = strings.TrimSpace(query)
-	if query == "" {
-		return nil, fmt.Errorf("%w: query is required", ErrInvalidInput)
-	}
-	qLen := len([]rune(query))
-
-	hasGroupSpans := false
-	hasPolaritySpans := false
-	for _, s := range spans {
-		switch s.Kind {
-		case SpanKindAndGroup, SpanKindOrGroup, SpanKindNotGroup:
-			hasGroupSpans = true
-		case SpanKindWanted, SpanKindExcluded, SpanKindAlternative:
-			hasPolaritySpans = true
-		}
-	}
-
-	if hasPolaritySpans && !hasGroupSpans {
-		return buildASTFromPolaritySpans(query, qLen, spans), nil
-	}
-	return buildASTFromGroupSpans(query, qLen, spans), nil
-}
-
-// buildASTFromPolaritySpans builds a language-agnostic AST from wanted/excluded/alternative spans.
-// Precedence on identical or overlapping span intervals: excluded > alternative > wanted.
-// If an excluded span lies inside an alternative span (e.g. alternative="без лестницы",
-// excluded="лестницы"), the negated node NOT("лестницы") is promoted into the OR alternatives.
-func buildASTFromPolaritySpans(query string, qLen int, spans []QuerySpan) *QueryAST {
-	type interval struct {
-		start int
-		end   int
-	}
-	bestByInterval := make(map[interval]QuerySpan, len(spans))
-	polarityRank := func(kind string) int {
-		switch kind {
-		case SpanKindExcluded:
-			return 3
-		case SpanKindAlternative:
-			return 2
-		case SpanKindWanted, SpanKindFact:
-			return 1
-		default:
-			return 0
-		}
-	}
-
-	for _, s := range spans {
-		s.Text = strings.TrimSpace(s.Text)
-		if s.Text == "" || polarityRank(s.Kind) == 0 {
-			continue
-		}
-		if s.Start < 0 {
-			s.Start = 0
-		}
-		if s.End > qLen {
-			s.End = qLen
-		}
-		if s.End <= s.Start {
-			continue
-		}
-		iv := interval{start: s.Start, end: s.End}
-		prev, exists := bestByInterval[iv]
-		if !exists || polarityRank(s.Kind) > polarityRank(prev.Kind) ||
-			(polarityRank(s.Kind) == polarityRank(prev.Kind) && s.Confidence > prev.Confidence) {
-			bestByInterval[iv] = s
-		}
-	}
-
-	var (
-		excludedSpans    []QuerySpan
-		alternativeSpans []QuerySpan
-		wantedSpans      []QuerySpan
-	)
-	for _, s := range bestByInterval {
-		switch s.Kind {
-		case SpanKindExcluded:
-			excludedSpans = append(excludedSpans, s)
-		case SpanKindAlternative:
-			alternativeSpans = append(alternativeSpans, s)
-		default:
-			wantedSpans = append(wantedSpans, s)
-		}
-	}
-
-	spansOverlap := func(a, b QuerySpan) bool {
-		return a.Start < b.End && b.Start < a.End
-	}
-
-	// Track which excluded spans are marked as alternatives (overlapped by an alternative span).
-	excludedIsAlt := make([]bool, len(excludedSpans))
-	filteredAlts := make([]QuerySpan, 0, len(alternativeSpans))
-	for _, alt := range alternativeSpans {
-		overlappedExcluded := false
-		for i, excl := range excludedSpans {
-			if spansOverlap(alt, excl) {
-				excludedIsAlt[i] = true
-				overlappedExcluded = true
-			}
-		}
-		if !overlappedExcluded {
-			filteredAlts = append(filteredAlts, alt)
-		}
-	}
-
-	// Drop wanted spans overlapped by any excluded or alternative span, while remembering
-	// multiple inner wanted spans enclosed inside a wider excluded span (e.g.
-	// excluded="холодильник и кондиционер" enclosing ["холодильник", "кондиционер"]
-	// becomes NOT(AND("холодильник", "кондиционер"))).
-	enclosedWantedByExcl := make([][]QuerySpan, len(excludedSpans))
-	filteredWanted := make([]QuerySpan, 0, len(wantedSpans))
-	for _, w := range wantedSpans {
-		overlapped := false
-		for i, excl := range excludedSpans {
-			if spansOverlap(w, excl) {
-				overlapped = true
-				if excl.Start <= w.Start && w.End <= excl.End && (w.Start > excl.Start || w.End < excl.End) {
-					enclosedWantedByExcl[i] = append(enclosedWantedByExcl[i], w)
+			if cmpOp == "" || n.Value == nil || math.IsNaN(*n.Value) || math.IsInf(*n.Value, 0) {
+				// Graceful degradation: if LLM emitted a malformed cmp with text, fall back to fact leaf.
+				if n.Text != nil && strings.TrimSpace(*n.Text) != "" {
+					return &QueryAST{Op: QueryOpFact, Text: strings.TrimSpace(*n.Text)}, nil
 				}
-				break
+				return nil, fmt.Errorf("invalid cmp node %d: missing op or finite value", id)
 			}
-		}
-		if !overlapped {
-			for _, alt := range filteredAlts {
-				if spansOverlap(w, alt) {
-					overlapped = true
-					break
+			val := *n.Value
+			var valMax *float64
+			if cmpOp == "between" {
+				if n.ValueMax == nil || math.IsNaN(*n.ValueMax) || math.IsInf(*n.ValueMax, 0) {
+					if n.Text != nil && strings.TrimSpace(*n.Text) != "" {
+						return &QueryAST{Op: QueryOpFact, Text: strings.TrimSpace(*n.Text)}, nil
+					}
+					return nil, fmt.Errorf("invalid between cmp node %d: missing value_max", id)
 				}
+				vmax := *n.ValueMax
+				if val > vmax {
+					val, vmax = vmax, val
+				}
+				valMax = &vmax
 			}
-		}
-		if !overlapped {
-			filteredWanted = append(filteredWanted, w)
-		}
-	}
-
-	var (
-		wanted       []*QueryAST
-		alternatives []*QueryAST
-		excluded     []*QueryAST
-	)
-	for _, s := range filteredWanted {
-		wanted = append(wanted, &QueryAST{
-			Op:         QueryOpFact,
-			Text:       s.Text,
-			Start:      s.Start,
-			End:        s.End,
-			Confidence: s.Confidence,
-		})
-	}
-	for _, s := range filteredAlts {
-		alternatives = append(alternatives, &QueryAST{
-			Op:         QueryOpFact,
-			Text:       s.Text,
-			Start:      s.Start,
-			End:        s.End,
-			Confidence: s.Confidence,
-		})
-	}
-	for i, s := range excludedSpans {
-		var inner *QueryAST
-		if len(enclosedWantedByExcl[i]) >= 2 {
-			children := make([]*QueryAST, 0, len(enclosedWantedByExcl[i]))
-			for _, w := range enclosedWantedByExcl[i] {
-				children = append(children, &QueryAST{
-					Op:         QueryOpFact,
-					Text:       w.Text,
-					Start:      w.Start,
-					End:        w.End,
-					Confidence: w.Confidence,
-				})
+			fact := ""
+			if n.Fact != nil {
+				fact = strings.TrimSpace(*n.Fact)
 			}
-			sortASTChildren(children)
-			inner = &QueryAST{
-				Op:       QueryOpAnd,
-				Start:    s.Start,
-				End:      s.End,
-				Children: children,
+			unit := ""
+			if n.Unit != nil {
+				unit = strings.TrimSpace(*n.Unit)
 			}
-		} else {
-			inner = &QueryAST{
-				Op:         QueryOpFact,
-				Text:       s.Text,
-				Start:      s.Start,
-				End:        s.End,
-				Confidence: s.Confidence,
+			txt := ""
+			if n.Text != nil {
+				txt = strings.TrimSpace(*n.Text)
 			}
-		}
-		notNode := &QueryAST{
-			Op:         QueryOpNot,
-			Start:      s.Start,
-			End:        s.End,
-			Confidence: s.Confidence,
-			Children:   []*QueryAST{inner},
-		}
-		if excludedIsAlt[i] {
-			alternatives = append(alternatives, notNode)
-		} else {
-			excluded = append(excluded, notNode)
-		}
-	}
+			return &QueryAST{
+				Op:   QueryOpCmp,
+				Text: txt,
+				Cmp: &QueryComparison{
+					Fact:     fact,
+					Op:       cmpOp,
+					Value:    val,
+					ValueMax: valMax,
+					Unit:     unit,
+				},
+			}, nil
 
-	sortASTChildren(wanted)
-	sortASTChildren(alternatives)
-	sortASTChildren(excluded)
-
-	// If GLiNER tagged only the second option of "A or B" as alternative, pair it
-	// with the immediately preceding wanted node into OR(A, B).
-	if len(alternatives) == 1 && len(wanted) > 0 {
-		alt := alternatives[0]
-		pairIdx := -1
-		for i, w := range wanted {
-			if w.End <= alt.Start {
-				pairIdx = i
+		case QueryOpNot:
+			if len(n.Children) == 0 {
+				return nil, fmt.Errorf("not node %d has no children", id)
 			}
+			children := make([]*QueryAST, 0, len(n.Children))
+			for _, cid := range n.Children {
+				ch, err := build(cid, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				children = append(children, ch)
+			}
+			if len(children) == 1 {
+				return &QueryAST{Op: QueryOpNot, Children: children}, nil
+			}
+			return &QueryAST{
+				Op: QueryOpNot,
+				Children: []*QueryAST{{
+					Op:       QueryOpAnd,
+					Children: children,
+				}},
+			}, nil
+
+		case QueryOpAnd, QueryOpOr:
+			if len(n.Children) == 0 {
+				return nil, fmt.Errorf("%s node %d has no children", op, id)
+			}
+			children := make([]*QueryAST, 0, len(n.Children))
+			for _, cid := range n.Children {
+				ch, err := build(cid, depth+1)
+				if err != nil {
+					return nil, err
+				}
+				children = append(children, ch)
+			}
+			return &QueryAST{Op: op, Children: children}, nil
+
+		default:
+			return nil, fmt.Errorf("unsupported AST node op %q at id %d", n.Op, id)
 		}
-		if pairIdx < 0 {
-			pairIdx = len(wanted) - 1
-		}
-		alternatives = []*QueryAST{wanted[pairIdx], alt}
-		wanted = append(wanted[:pairIdx], wanted[pairIdx+1:]...)
-		sortASTChildren(alternatives)
 	}
 
-	var top []*QueryAST
-	top = append(top, wanted...)
-	if len(alternatives) == 1 {
-		top = append(top, alternatives[0])
-	} else if len(alternatives) > 1 {
-		top = append(top, &QueryAST{
-			Op:       QueryOpOr,
-			Start:    alternatives[0].Start,
-			End:      alternatives[len(alternatives)-1].End,
-			Children: alternatives,
-		})
-	}
-	top = append(top, excluded...)
-
-	if len(top) == 0 {
-		return &QueryAST{
-			Op:         QueryOpFact,
-			Text:       query,
-			Start:      0,
-			End:        qLen,
-			Confidence: 1.0,
-		}
-	}
-	if len(top) == 1 {
-		return top[0]
-	}
-
-	sortASTChildren(top)
-	return normalizeQueryAST(&QueryAST{
-		Op:       QueryOpAnd,
-		Start:    0,
-		End:      qLen,
-		Children: top,
-	})
+	return build(rootID, 0)
 }
 
-func buildASTFromGroupSpans(query string, qLen int, spans []QuerySpan) *QueryAST {
-	type spanKey struct {
-		kind  string
-		start int
-		end   int
+func validateDecodedRecursiveAST(node *QueryAST, depth int, budget *int) error {
+	if node == nil {
+		return fmt.Errorf("nil AST node")
 	}
-	dedup := make(map[spanKey]QuerySpan, len(spans))
-	for _, s := range spans {
-		s.Text = strings.TrimSpace(s.Text)
-		if s.Text == "" {
-			continue
-		}
-		if _, ok := spanKindToOp(s.Kind); !ok {
-			continue
-		}
-		if s.Start < 0 {
-			s.Start = 0
-		}
-		if s.End > qLen {
-			s.End = qLen
-		}
-		if s.End <= s.Start {
-			continue
-		}
-		key := spanKey{kind: s.Kind, start: s.Start, end: s.End}
-		if prev, exists := dedup[key]; !exists || s.Confidence > prev.Confidence {
-			dedup[key] = s
-		}
+	if depth > maxParsedASTDepth {
+		return fmt.Errorf("query AST exceeds max depth %d", maxParsedASTDepth)
 	}
-
-	if len(dedup) == 0 {
-		return &QueryAST{
-			Op:         QueryOpFact,
-			Text:       query,
-			Start:      0,
-			End:        qLen,
-			Confidence: 1.0,
-		}
+	if *budget < 1 {
+		return fmt.Errorf("query AST exceeds max nodes %d", maxParsedASTNodes)
 	}
+	*budget--
 
-	cleaned := make([]QuerySpan, 0, len(dedup))
-	for _, s := range dedup {
-		cleaned = append(cleaned, s)
-	}
-
-	sort.Slice(cleaned, func(i, j int) bool {
-		a, b := cleaned[i], cleaned[j]
-		if a.Start != b.Start {
-			return a.Start < b.Start
+	node.Op = QueryNodeOp(strings.ToLower(strings.TrimSpace(string(node.Op))))
+	switch node.Op {
+	case QueryOpFact:
+		return nil
+	case QueryOpCmp:
+		if node.Cmp == nil {
+			return fmt.Errorf("cmp node missing cmp payload")
 		}
-		if a.End != b.End {
-			return a.End > b.End
+		node.Cmp.Op = normalizeCmpOp(node.Cmp.Op)
+		if node.Cmp.Op == "" || math.IsNaN(node.Cmp.Value) || math.IsInf(node.Cmp.Value, 0) {
+			return fmt.Errorf("invalid cmp node")
 		}
-		return spanPriority(a.Kind) < spanPriority(b.Kind)
-	})
-
-	var (
-		roots  []*QueryAST
-		groups []*QueryAST
-	)
-
-	for _, s := range cleaned {
-		op, _ := spanKindToOp(s.Kind)
-		node := &QueryAST{
-			Op:         op,
-			Text:       s.Text,
-			Start:      s.Start,
-			End:        s.End,
-			Confidence: s.Confidence,
+		if node.Cmp.Op == "between" {
+			if node.Cmp.ValueMax == nil || math.IsNaN(*node.Cmp.ValueMax) || math.IsInf(*node.Cmp.ValueMax, 0) {
+				return fmt.Errorf("between cmp node missing value_max")
+			}
+			if node.Cmp.Value > *node.Cmp.ValueMax {
+				v := node.Cmp.Value
+				node.Cmp.Value = *node.Cmp.ValueMax
+				*node.Cmp.ValueMax = v
+			}
 		}
-
-		parent := findTightestEnclosingGroup(groups, node)
-		if parent != nil {
-			parent.Children = append(parent.Children, node)
-		} else {
-			roots = append(roots, node)
+		return nil
+	case QueryOpNot, QueryOpAnd, QueryOpOr:
+		for _, ch := range node.Children {
+			if err := validateDecodedRecursiveAST(ch, depth+1, budget); err != nil {
+				return err
+			}
 		}
-
-		if op != QueryOpFact {
-			groups = append(groups, node)
-		}
-	}
-
-	normalizedRoots := make([]*QueryAST, 0, len(roots))
-	for _, r := range roots {
-		if nr := normalizeQueryAST(r); nr != nil {
-			normalizedRoots = append(normalizedRoots, nr)
-		}
-	}
-
-	if len(normalizedRoots) == 0 {
-		return &QueryAST{
-			Op:         QueryOpFact,
-			Text:       query,
-			Start:      0,
-			End:        qLen,
-			Confidence: 1.0,
-		}
-	}
-	if len(normalizedRoots) == 1 {
-		return normalizedRoots[0]
-	}
-
-	sortASTChildren(normalizedRoots)
-	return normalizeQueryAST(&QueryAST{
-		Op:       QueryOpAnd,
-		Start:    0,
-		End:      qLen,
-		Children: normalizedRoots,
-	})
-}
-
-func spanKindToOp(kind string) (QueryNodeOp, bool) {
-	switch kind {
-	case SpanKindFact, SpanKindWanted:
-		return QueryOpFact, true
-	case SpanKindAndGroup:
-		return QueryOpAnd, true
-	case SpanKindOrGroup:
-		return QueryOpOr, true
-	case SpanKindNotGroup, SpanKindExcluded:
-		return QueryOpNot, true
+		return nil
 	default:
-		return "", false
+		return fmt.Errorf("unsupported AST op %q", node.Op)
 	}
 }
 
-func spanPriority(kind string) int {
-	switch kind {
-	case SpanKindNotGroup, SpanKindExcluded:
-		return 0
-	case SpanKindAndGroup:
-		return 1
-	case SpanKindOrGroup:
-		return 2
-	case SpanKindFact, SpanKindWanted:
-		return 3
+func normalizeCmpOp(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "eq", "=", "==":
+		return "eq"
+	case "neq", "!=", "<>":
+		return "neq"
+	case "gt", ">":
+		return "gt"
+	case "gte", ">=":
+		return "gte"
+	case "lt", "<":
+		return "lt"
+	case "lte", "<=":
+		return "lte"
+	case "between":
+		return "between"
 	default:
-		return 4
+		return ""
 	}
-}
-
-func findTightestEnclosingGroup(groups []*QueryAST, child *QueryAST) *QueryAST {
-	var best *QueryAST
-	bestLen := -1
-	for _, g := range groups {
-		if g.Start > child.Start || g.End < child.End {
-			continue
-		}
-		if g.Start == child.Start && g.End == child.End && g.Op == child.Op {
-			continue
-		}
-		spanLen := g.End - g.Start
-		if best == nil || spanLen <= bestLen {
-			best = g
-			bestLen = spanLen
-		}
-	}
-	return best
 }
 
 func normalizeQueryAST(n *QueryAST) *QueryAST {
 	if n == nil {
 		return nil
 	}
-	if n.Op == QueryOpFact {
-		n.Text = strings.TrimSpace(n.Text)
-		if n.Text == "" {
+	switch n.Op {
+	case QueryOpFact:
+		txt := strings.TrimSpace(n.Text)
+		if txt == "" {
 			return nil
 		}
-		n.Children = nil
-		return n
-	}
-
-	children := make([]*QueryAST, 0, len(n.Children))
-	for _, ch := range n.Children {
-		if nc := normalizeQueryAST(ch); nc != nil {
-			children = append(children, nc)
+		return &QueryAST{
+			Op:         QueryOpFact,
+			Text:       txt,
+			Start:      n.Start,
+			End:        n.End,
+			Confidence: n.Confidence,
 		}
-	}
-	sortASTChildren(children)
 
-	switch n.Op {
-	case QueryOpNot:
-		if len(children) == 0 {
-			leafText := strings.TrimSpace(n.Text)
-			if leafText == "" {
+	case QueryOpCmp:
+		if n.Cmp == nil {
+			if txt := strings.TrimSpace(n.Text); txt != "" {
+				return &QueryAST{Op: QueryOpFact, Text: txt}
+			}
+			return nil
+		}
+		cmp := n.Cmp.Clone()
+		cmp.Op = normalizeCmpOp(cmp.Op)
+		cmp.Fact = strings.TrimSpace(cmp.Fact)
+		cmp.Unit = strings.TrimSpace(cmp.Unit)
+		if cmp.Op == "" || math.IsNaN(cmp.Value) || math.IsInf(cmp.Value, 0) {
+			if txt := strings.TrimSpace(n.Text); txt != "" {
+				return &QueryAST{Op: QueryOpFact, Text: txt}
+			}
+			return nil
+		}
+		if cmp.Op == "between" {
+			if cmp.ValueMax == nil || math.IsNaN(*cmp.ValueMax) || math.IsInf(*cmp.ValueMax, 0) {
+				if txt := strings.TrimSpace(n.Text); txt != "" {
+					return &QueryAST{Op: QueryOpFact, Text: txt}
+				}
 				return nil
 			}
-			return &QueryAST{
-				Op:         QueryOpNot,
-				Start:      n.Start,
-				End:        n.End,
-				Confidence: n.Confidence,
-				Children: []*QueryAST{{
-					Op:         QueryOpFact,
-					Text:       leafText,
-					Start:      n.Start,
-					End:        n.End,
-					Confidence: n.Confidence,
-				}},
+			if cmp.Value > *cmp.ValueMax {
+				v := cmp.Value
+				cmp.Value = *cmp.ValueMax
+				*cmp.ValueMax = v
 			}
+		} else {
+			cmp.ValueMax = nil
+		}
+		return &QueryAST{
+			Op:         QueryOpCmp,
+			Text:       strings.TrimSpace(n.Text),
+			Cmp:        cmp,
+			Start:      n.Start,
+			End:        n.End,
+			Confidence: n.Confidence,
+		}
+
+	case QueryOpNot:
+		children := make([]*QueryAST, 0, len(n.Children))
+		for _, ch := range n.Children {
+			if norm := normalizeQueryAST(ch); norm != nil {
+				children = append(children, norm)
+			}
+		}
+		if len(children) == 0 {
+			return nil
 		}
 		if len(children) == 1 {
 			if children[0].Op == QueryOpNot && len(children[0].Children) == 1 {
@@ -896,20 +691,22 @@ func normalizeQueryAST(n *QueryAST) *QueryAST {
 			End:        n.End,
 			Confidence: n.Confidence,
 			Children: []*QueryAST{{
-				Op:       QueryOpOr,
-				Start:    n.Start,
-				End:      n.End,
+				Op:       QueryOpAnd,
 				Children: children,
 			}},
 		}
 
 	case QueryOpAnd, QueryOpOr:
-		flat := make([]*QueryAST, 0, len(children))
-		for _, ch := range children {
-			if ch.Op == n.Op {
-				flat = append(flat, ch.Children...)
+		flat := make([]*QueryAST, 0, len(n.Children))
+		for _, ch := range n.Children {
+			norm := normalizeQueryAST(ch)
+			if norm == nil {
+				continue
+			}
+			if norm.Op == n.Op {
+				flat = append(flat, norm.Children...)
 			} else {
-				flat = append(flat, ch)
+				flat = append(flat, norm)
 			}
 		}
 		if len(flat) == 0 {
@@ -930,60 +727,46 @@ func normalizeQueryAST(n *QueryAST) *QueryAST {
 	}
 }
 
-func sortASTChildren(children []*QueryAST) {
-	sort.SliceStable(children, func(i, j int) bool {
-		if children[i].Start != children[j].Start {
-			return children[i].Start < children[j].Start
-		}
-		return children[i].End < children[j].End
-	})
-}
-
-// Leaves returns deduplicated atomic fact leaf texts in deterministic traversal order.
+// Leaves returns deduplicated texts that require query embeddings in deterministic
+// traversal order (fact leaf texts, cmp attribute names, and cmp fallback texts).
 func (a *QueryAST) Leaves() []string {
 	if a == nil {
 		return nil
 	}
 	var out []string
 	seen := make(map[string]struct{})
+	add := func(raw string) {
+		txt := strings.TrimSpace(raw)
+		if txt == "" {
+			return
+		}
+		if _, ok := seen[txt]; ok {
+			return
+		}
+		seen[txt] = struct{}{}
+		out = append(out, txt)
+	}
 	var visit func(*QueryAST)
 	visit = func(n *QueryAST) {
 		if n == nil {
 			return
 		}
-		if n.Op == QueryOpFact {
-			if _, ok := seen[n.Text]; !ok {
-				seen[n.Text] = struct{}{}
-				out = append(out, n.Text)
+		switch n.Op {
+		case QueryOpFact:
+			add(n.Text)
+		case QueryOpCmp:
+			if n.Cmp != nil {
+				add(n.Cmp.Fact)
 			}
-			return
-		}
-		for _, ch := range n.Children {
-			visit(ch)
+			add(n.Text)
+		default:
+			for _, ch := range n.Children {
+				visit(ch)
+			}
 		}
 	}
 	visit(a)
 	return out
-}
-
-// CacheKey returns a deterministic persistent cache key incorporating the parser's
-// model (when available), threshold, schema, operator classifier state, and query text.
-func (p *GLiNERQueryParser) CacheKey(query string) string {
-	p.cacheMu.Lock()
-	schemaJSON, _ := json.Marshal(p.schema)
-	hasOpClf := p.opClassifier != nil
-	threshold := p.threshold
-	p.cacheMu.Unlock()
-
-	model := "default"
-	if dm, ok := p.extractor.(interface{ DefaultModel() string }); ok {
-		if m := strings.TrimSpace(dm.DefaultModel()); m != "" {
-			model = m
-		}
-	}
-	h := sha256.New()
-	fmt.Fprintf(h, "gliner-v1|%s|%.4f|%v|%s|%s", model, threshold, hasOpClf, string(schemaJSON), strings.TrimSpace(query))
-	return hex.EncodeToString(h.Sum(nil))
 }
 
 // ConditionBuildOptions configures conversion of a QueryAST into a Condition tree.
@@ -994,6 +777,7 @@ type ConditionBuildOptions struct {
 	TopK               int
 	FactKeys           []string
 	FactKeyPrefix      string
+	ResolveCategory    bool
 }
 
 // ToCondition converts a QueryAST and precomputed leaf embeddings into an executable Condition tree.
@@ -1007,7 +791,8 @@ func (a *QueryAST) ToCondition(vectors map[string][]float32, model string, minSi
 }
 
 // ToConditionWithOptions converts a QueryAST into a Condition tree with separate
-// positive/negative similarity thresholds and optional fact_key scoping.
+// positive/negative similarity thresholds, optional fact_key scoping, open-schema
+// numeric comparison leaves, and optional categorical resolution.
 func (a *QueryAST) ToConditionWithOptions(vectors map[string][]float32, opts ConditionBuildOptions) (*Condition, error) {
 	if opts.NegativeSimilarity <= 0 {
 		opts.NegativeSimilarity = opts.MinSimilarity
@@ -1031,15 +816,45 @@ func (a *QueryAST) toConditionRec(vectors map[string][]float32, opts ConditionBu
 		}
 		return &Condition{
 			Vector: &VectorPredicate{
-				TargetKind:    "fact",
-				Model:         opts.Model,
-				Vector:        vec,
-				FactKeys:      opts.FactKeys,
-				FactKeyPrefix: opts.FactKeyPrefix,
-				MinSimilarity: minSim,
-				TopK:          opts.TopK,
+				TargetKind:      "fact",
+				Model:           opts.Model,
+				Vector:          vec,
+				FactKeys:        opts.FactKeys,
+				FactKeyPrefix:   opts.FactKeyPrefix,
+				MinSimilarity:   minSim,
+				TopK:            opts.TopK,
+				ResolveCategory: opts.ResolveCategory,
 			},
 		}, nil
+
+	case QueryOpCmp:
+		if a.Cmp == nil {
+			return nil, fmt.Errorf("%w: cmp node missing comparison payload", ErrInvalidInput)
+		}
+		var factVec []float32
+		if fact := strings.TrimSpace(a.Cmp.Fact); fact != "" {
+			factVec = vectors[fact]
+		}
+		var fbVec []float32
+		if txt := strings.TrimSpace(a.Text); txt != "" {
+			fbVec = vectors[txt]
+		}
+		var valMax *float64
+		if a.Cmp.ValueMax != nil {
+			v := *a.Cmp.ValueMax
+			valMax = &v
+		}
+		return &Condition{
+			FactQuery:      strings.TrimSpace(a.Cmp.Fact),
+			FactVector:     factVec,
+			Op:             a.Cmp.Op,
+			Value:          a.Cmp.Value,
+			ValueMax:       valMax,
+			Unit:           strings.TrimSpace(a.Cmp.Unit),
+			FallbackText:   strings.TrimSpace(a.Text),
+			FallbackVector: fbVec,
+		}, nil
+
 	case QueryOpNot:
 		if len(a.Children) != 1 {
 			return nil, fmt.Errorf("%w: invalid NOT node with %d children", ErrInvalidInput, len(a.Children))
@@ -1049,6 +864,7 @@ func (a *QueryAST) toConditionRec(vectors map[string][]float32, opts ConditionBu
 			return nil, err
 		}
 		return &Condition{Not: ch}, nil
+
 	case QueryOpAnd:
 		children := make([]*Condition, 0, len(a.Children))
 		for _, c := range a.Children {
@@ -1059,6 +875,7 @@ func (a *QueryAST) toConditionRec(vectors map[string][]float32, opts ConditionBu
 			children = append(children, cond)
 		}
 		return &Condition{And: children}, nil
+
 	case QueryOpOr:
 		children := make([]*Condition, 0, len(a.Children))
 		for _, c := range a.Children {
@@ -1069,6 +886,7 @@ func (a *QueryAST) toConditionRec(vectors map[string][]float32, opts ConditionBu
 			children = append(children, cond)
 		}
 		return &Condition{Or: children}, nil
+
 	default:
 		return nil, fmt.Errorf("%w: unsupported AST op %q", ErrInvalidInput, a.Op)
 	}
