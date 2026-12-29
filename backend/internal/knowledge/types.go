@@ -601,13 +601,14 @@ type Condition struct {
 
 // VectorPredicate matches documents by fact embedding similarity.
 type VectorPredicate struct {
-	TargetKind    string    `json:"target_kind,omitempty"` // fact (default)
-	Model         string    `json:"model"`
-	Vector        []float32 `json:"vector"`
-	FactKeys      []string  `json:"fact_keys,omitempty"`
-	FactKeyPrefix string    `json:"fact_key_prefix,omitempty"`
-	MinSimilarity float64   `json:"min_similarity,omitempty"`
-	TopK          int       `json:"top_k,omitempty"`
+	TargetKind      string    `json:"target_kind,omitempty"` // fact (default)
+	Model           string    `json:"model"`
+	Vector          []float32 `json:"vector"`
+	FactKeys        []string  `json:"fact_keys,omitempty"`
+	FactKeyPrefix   string    `json:"fact_key_prefix,omitempty"`
+	MinSimilarity   float64   `json:"min_similarity,omitempty"`
+	TopK            int       `json:"top_k,omitempty"`
+	ResolveCategory bool      `json:"resolve_category,omitempty"` // If true, attempt zero-schema low-cardinality categorical match before vector search
 }
 
 // SearchHit is a single document returned by Search.

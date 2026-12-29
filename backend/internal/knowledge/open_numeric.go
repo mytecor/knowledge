@@ -592,11 +592,15 @@ func isOpenFactCondition(c *Condition) bool {
 		strings.TrimSpace(c.Op) != "" && c.Value != nil
 }
 
+func isOpenCategoryCondition(c *Condition) bool {
+	return c != nil && c.Vector != nil && c.Vector.ResolveCategory && len(c.Vector.Vector) > 0
+}
+
 func containsOpenFactQuery(c *Condition) bool {
 	if c == nil {
 		return false
 	}
-	if isOpenFactCondition(c) {
+	if isOpenFactCondition(c) || isOpenCategoryCondition(c) {
 		return true
 	}
 	if c.Not != nil && containsOpenFactQuery(c.Not) {
@@ -613,6 +617,245 @@ func containsOpenFactQuery(c *Condition) bool {
 		}
 	}
 	return false
+}
+
+// IndexedCategoryValue represents one observed low-cardinality string value
+// for a fact_key in the knowledge index (discovered automatically, zero schema).
+type IndexedCategoryValue struct {
+	FactKey  string
+	Value    string // Normalized stored value (e.g. "apartment", "servicedapartment", "villa")
+	Label    string // Humanized phrase for embedding (e.g. "serviced apartment")
+	DocCount int
+}
+
+const (
+	categoryMinValues      = 2
+	categoryMaxValues      = 24
+	categoryMinSimilarity  = 0.81
+	categoryMinMargin      = 0.035
+	categoryCompoundMinSim = 0.79
+)
+
+func humanizeCategoryValue(val string) string {
+	s := strings.ToLower(strings.TrimSpace(val))
+	s = strings.ReplaceAll(s, "_", " ")
+	s = strings.ReplaceAll(s, "-", " ")
+	// Split common concatenated compound words like "servicedapartment" -> "serviced apartment"
+	// only when a clean word boundary isn't present; general fallback is the string itself.
+	if strings.HasPrefix(s, "serviced") && len(s) > len("serviced") && s[len("serviced")] != ' ' {
+		s = "serviced " + s[len("serviced"):]
+	}
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func isPlausibleCategoryValue(val string) bool {
+	s := strings.TrimSpace(val)
+	if len(s) < 2 || len(s) > 40 {
+		return false
+	}
+	if strings.Contains(s, "://") || strings.Contains(s, "/") || strings.Contains(s, "@") {
+		return false
+	}
+	// Skip IDs / slugs with digits or country-code prefixes like "vn-da-nang".
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			return false
+		}
+	}
+	if strings.Contains(s, "-") && len(strings.Split(s, "-")) >= 3 {
+		return false
+	}
+	return true
+}
+
+func (s *Service) discoverCategoricalValues(ctx context.Context, sources []string) ([]IndexedCategoryValue, error) {
+	type kv struct{ key, val string }
+	byKeyVals := make(map[string]map[string]int)
+
+	if s.scalarIdx != nil {
+		if snap, err := s.scalarIdx.TrySync(ctx); err == nil && snap != nil {
+			sourceAllowed := make(map[string]struct{}, len(sources))
+			for _, src := range sources {
+				sourceAllowed[src] = struct{}{}
+			}
+			docSeen := make(map[kv]map[uint32]struct{})
+			for k, rows := range snap.byKey {
+				for _, r := range rows {
+					if (r.flags & scalarFlagHasText) == 0 {
+						continue
+					}
+					if len(sourceAllowed) > 0 {
+						src := snap.sources[snap.docSourceIdx[r.docIdx]]
+						if _, ok := sourceAllowed[src]; !ok {
+							continue
+						}
+					}
+					if int(r.textIdx) >= len(snap.texts) {
+						continue
+					}
+					v := snap.texts[r.textIdx]
+					if !isPlausibleCategoryValue(v) {
+						continue
+					}
+					pair := kv{key: k, val: v}
+					if docSeen[pair] == nil {
+						docSeen[pair] = make(map[uint32]struct{})
+					}
+					docSeen[pair][r.docIdx] = struct{}{}
+				}
+			}
+			for pair, docs := range docSeen {
+				if byKeyVals[pair.key] == nil {
+					byKeyVals[pair.key] = make(map[string]int)
+				}
+				byKeyVals[pair.key][pair.val] = len(docs)
+			}
+		}
+	}
+
+	if len(byKeyVals) == 0 && s.pool != nil {
+		var (
+			rows interface {
+				Next() bool
+				Scan(...any) error
+				Close()
+			}
+			err error
+		)
+		if len(sources) > 0 {
+			rows, err = s.pool.Query(ctx, `
+				SELECT f.fact_key, lower(btrim(f.value_text)), count(DISTINCT f.document_id)::int
+				FROM document_facts f
+				JOIN documents d ON d.id = f.document_id
+				WHERE f.valid_to IS NULL AND f.value_text IS NOT NULL AND f.value_text <> ''
+				  AND d.deleted_at IS NULL AND d.source = ANY($1::text[])
+				GROUP BY 1, 2
+			`, sources)
+		} else {
+			rows, err = s.pool.Query(ctx, `
+				SELECT f.fact_key, lower(btrim(f.value_text)), count(DISTINCT f.document_id)::int
+				FROM document_facts f
+				JOIN documents d ON d.id = f.document_id
+				WHERE f.valid_to IS NULL AND f.value_text IS NOT NULL AND f.value_text <> ''
+				  AND d.deleted_at IS NULL
+				GROUP BY 1, 2
+			`)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("discover categorical values: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var k, v string
+			var cnt int
+			if err := rows.Scan(&k, &v, &cnt); err != nil {
+				return nil, err
+			}
+			if !isPlausibleCategoryValue(v) {
+				continue
+			}
+			if byKeyVals[k] == nil {
+				byKeyVals[k] = make(map[string]int)
+			}
+			byKeyVals[k][v] = cnt
+		}
+	}
+
+	var out []IndexedCategoryValue
+	for k, vals := range byKeyVals {
+		if len(vals) < categoryMinValues || len(vals) > categoryMaxValues {
+			continue
+		}
+		for v, cnt := range vals {
+			out = append(out, IndexedCategoryValue{
+				FactKey:  k,
+				Value:    v,
+				Label:    humanizeCategoryValue(v),
+				DocCount: cnt,
+			})
+		}
+	}
+	return out, nil
+}
+
+// ResolveCategory resolves a query vector against observed low-cardinality
+// categorical values using a strict similarity + margin gate so non-categorical
+// concepts cleanly fall back to normal VectorPredicate search.
+func (r *OpenNumericResolver) ResolveCategory(ctx context.Context, cats []IndexedCategoryValue, queryVec []float32) (*Condition, error) {
+	if r == nil || len(cats) == 0 || len(queryVec) == 0 {
+		return nil, nil
+	}
+	qVec := normalizeOpenVec(queryVec)
+	labels := make([]string, 0, len(cats))
+	for _, c := range cats {
+		labels = append(labels, c.Label)
+	}
+	vecs, err := r.embedTexts(ctx, labels)
+	if err != nil {
+		return nil, err
+	}
+
+	type scoredCat struct {
+		cat IndexedCategoryValue
+		sim float64
+	}
+	scored := make([]scoredCat, 0, len(cats))
+	for _, c := range cats {
+		lk := strings.ToLower(strings.Join(strings.Fields(c.Label), " "))
+		cv := vecs[lk]
+		if len(cv) == 0 {
+			continue
+		}
+		scored = append(scored, scoredCat{cat: c, sim: openDot(qVec, cv)})
+	}
+	if len(scored) == 0 {
+		return nil, nil
+	}
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].sim != scored[j].sim {
+			return scored[i].sim > scored[j].sim
+		}
+		return scored[i].cat.DocCount > scored[j].cat.DocCount
+	})
+
+	best := scored[0]
+	if best.sim < categoryMinSimilarity {
+		return nil, nil
+	}
+
+	// Find runner-up excluding compound specializations of the winning value
+	// in the same fact_key (e.g. "serviced apartment" when "apartment" won).
+	runnerUp := -2.0
+	matchedVals := []string{best.cat.Value}
+	for _, sc := range scored[1:] {
+		isCompoundSibling := sc.cat.FactKey == best.cat.FactKey &&
+			sc.cat.Value != best.cat.Value &&
+			strings.Contains(sc.cat.Value, best.cat.Value) &&
+			sc.sim >= categoryCompoundMinSim
+		if isCompoundSibling {
+			matchedVals = append(matchedVals, sc.cat.Value)
+			continue
+		}
+		if sc.sim > runnerUp {
+			runnerUp = sc.sim
+		}
+	}
+	if runnerUp > -1.5 && (best.sim-runnerUp) < categoryMinMargin {
+		return nil, nil
+	}
+
+	if len(matchedVals) == 1 {
+		return &Condition{
+			FactKey: best.cat.FactKey,
+			Op:      "eq",
+			Value:   matchedVals[0],
+		}, nil
+	}
+	return &Condition{
+		FactKey: best.cat.FactKey,
+		Op:      "in",
+		Value:   matchedVals,
+	}, nil
 }
 
 func (s *Service) discoverIndexedFactKeys(ctx context.Context, sources []string) ([]IndexedFactKey, error) {
@@ -726,10 +969,12 @@ func (s *Service) resolveOpenFactQueries(ctx context.Context, c *Condition, scop
 	if c == nil || !containsOpenFactQuery(c) {
 		return c, nil
 	}
-	keys, err := s.discoverIndexedFactKeys(ctx, scope.sources)
-	if err != nil {
-		return nil, err
-	}
+	var (
+		keysLoaded bool
+		keys       []IndexedFactKey
+		catsLoaded bool
+		cats       []IndexedCategoryValue
+	)
 	resolver := s.getOpenNumericResolver()
 
 	var walk func(node *Condition) (*Condition, error)
@@ -772,8 +1017,30 @@ func (s *Service) resolveOpenFactQueries(ctx context.Context, c *Condition, scop
 			cp.Not = r
 			return &cp, nil
 		}
+		if isOpenCategoryCondition(node) {
+			if !catsLoaded {
+				var err error
+				cats, err = s.discoverCategoricalValues(ctx, scope.sources)
+				if err != nil {
+					return nil, err
+				}
+				catsLoaded = true
+			}
+			if resolved, err := resolver.ResolveCategory(ctx, cats, node.Vector.Vector); err == nil && resolved != nil {
+				return resolved, nil
+			}
+			return node, nil
+		}
 		if !isOpenFactCondition(node) {
 			return node, nil
+		}
+		if !keysLoaded {
+			var err error
+			keys, err = s.discoverIndexedFactKeys(ctx, scope.sources)
+			if err != nil {
+				return nil, err
+			}
+			keysLoaded = true
 		}
 
 		val, ok := toFloat64(node.Value)

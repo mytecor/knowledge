@@ -102,4 +102,35 @@ func TestOpenNumericResolverAndIntervals(t *testing.T) {
 	if err != nil || cond == nil || cond.FactKey != "min_rental_months" || cond.Op != "lte" || cond.Value != float64(1) {
 		t.Fatalf("expected min_rental_months <= 1, got %+v err=%v", cond, err)
 	}
+
+	// Open categorical resolution: high-confidence category wins with compound sibling;
+	// non-categorical amenity cleanly falls back to nil (VectorPredicate).
+	catEmb := &mapTestEmbedder{vecs: map[string][]float32{
+		"apartment":          {1, 0, 0, 0},
+		"serviced apartment": {0.85, 0.52, 0, 0},
+		"villa":              {0, 1, 0, 0},
+		"house":              {0, 0.7, 0.71, 0},
+	}}
+	catResolver := NewOpenNumericResolver(catEmb, "embedding", 4, OpenResolverConfig{})
+	cats := []IndexedCategoryValue{
+		{FactKey: "property_type", Value: "apartment", Label: "apartment", DocCount: 5000},
+		{FactKey: "property_type", Value: "servicedapartment", Label: "serviced apartment", DocCount: 3000},
+		{FactKey: "property_type", Value: "villa", Label: "villa", DocCount: 1000},
+		{FactKey: "property_type", Value: "house", Label: "house", DocCount: 2000},
+	}
+	// Query close to "apartment" (0.98) + "serviced apartment" (0.93) -> in [apartment, servicedapartment]
+	cond, err = catResolver.ResolveCategory(ctx, cats, []float32{0.98, 0.20, 0, 0})
+	if err != nil || cond == nil || cond.FactKey != "property_type" || cond.Op != "in" {
+		t.Fatalf("expected property_type in [apartment, servicedapartment], got %+v err=%v", cond, err)
+	}
+	// Query close to "villa" (0.98) -> eq villa
+	cond, err = catResolver.ResolveCategory(ctx, cats, []float32{0, 0.98, 0.2, 0})
+	if err != nil || cond == nil || cond.FactKey != "property_type" || cond.Op != "eq" || cond.Value != "villa" {
+		t.Fatalf("expected property_type eq villa, got %+v err=%v", cond, err)
+	}
+	// Non-categorical amenity ("balcony" -> {0.5, 0.5, 0.5, 0.5}) -> nil fallback
+	cond, err = catResolver.ResolveCategory(ctx, cats, []float32{0.5, 0.5, 0.5, 0.5})
+	if err != nil || cond != nil {
+		t.Fatalf("expected nil fallback for non-categorical query, got %+v err=%v", cond, err)
+	}
 }
