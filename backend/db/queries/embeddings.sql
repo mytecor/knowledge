@@ -9,7 +9,7 @@ RETURNING id, target_kind, document_id, document_fact_id, content_hash, model, d
 
 -- name: SearchFactEmbeddings :many
 WITH matched_texts AS MATERIALIZED (
-    SELECT c.text_hash,
+    SELECT c.id AS cache_id,
            (1.0 - (c.embedding <=> sqlc.arg(query_vector)::halfvec))::float8 AS similarity
     FROM fact_embedding_cache c
     WHERE c.model = sqlc.arg(model)
@@ -27,9 +27,7 @@ best_per_doc AS MATERIALIZED (
     FROM matched_texts mt
     JOIN embeddings e
       ON e.target_kind = 'fact'
-     AND e.model = sqlc.arg(model)
-     AND e.dims = sqlc.arg(dims)
-     AND e.text_hash = mt.text_hash
+     AND e.cache_id = mt.cache_id
     JOIN document_facts df ON df.id = e.document_fact_id
     WHERE (sqlc.narg(fact_keys)::text[] IS NULL OR df.fact_key = ANY(sqlc.narg(fact_keys)::text[]))
       AND (sqlc.arg(fact_key_prefix)::text = '' OR df.fact_key LIKE sqlc.arg(fact_key_prefix)::text || '%')
@@ -52,7 +50,7 @@ WHERE (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::
 
 -- name: SearchFactEmbeddings768 :many
 WITH matched_texts AS MATERIALIZED (
-    SELECT c.text_hash,
+    SELECT c.id AS cache_id,
            (1.0 - (c.embedding::halfvec(768) <=> sqlc.arg(query_vector)::halfvec(768)))::float8 AS similarity
     FROM fact_embedding_cache c
     WHERE c.model = sqlc.arg(model)
@@ -70,9 +68,7 @@ best_per_doc AS MATERIALIZED (
     FROM matched_texts mt
     JOIN embeddings e
       ON e.target_kind = 'fact'
-     AND e.model = sqlc.arg(model)
-     AND e.dims = 768
-     AND e.text_hash = mt.text_hash
+     AND e.cache_id = mt.cache_id
     JOIN document_facts df ON df.id = e.document_fact_id
     WHERE (sqlc.narg(fact_keys)::text[] IS NULL OR df.fact_key = ANY(sqlc.narg(fact_keys)::text[]))
       AND (sqlc.arg(fact_key_prefix)::text = '' OR df.fact_key LIKE sqlc.arg(fact_key_prefix)::text || '%')
@@ -97,26 +93,23 @@ WHERE (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::
 WITH doc_embs AS MATERIALIZED (
     SELECT e.document_id,
            e.document_fact_id,
-           e.text_hash
+           e.cache_id
     FROM embeddings e
     WHERE e.target_kind = 'fact'
       AND e.model = sqlc.arg(model)
       AND e.dims = sqlc.arg(dims)
-      AND e.text_hash IS NOT NULL
+      AND e.cache_id IS NOT NULL
       AND e.document_id = ANY(sqlc.arg(document_ids)::text[])
 ),
-unique_hashes AS MATERIALIZED (
-    SELECT DISTINCT text_hash
+unique_caches AS MATERIALIZED (
+    SELECT DISTINCT cache_id
     FROM doc_embs
 ),
 matched_texts AS MATERIALIZED (
-    SELECT c.text_hash,
+    SELECT c.id AS cache_id,
            (1.0 - (c.embedding <=> sqlc.arg(query_vector)::halfvec))::float8 AS similarity
-    FROM unique_hashes uh
-    JOIN fact_embedding_cache c
-      ON c.model = sqlc.arg(model)
-     AND c.dims = sqlc.arg(dims)
-     AND c.text_hash = uh.text_hash
+    FROM unique_caches uc
+    JOIN fact_embedding_cache c ON c.id = uc.cache_id
     WHERE (c.embedding <=> sqlc.arg(query_vector)::halfvec) <= (1.0 - sqlc.arg(min_similarity)::float8)
 )
 SELECT de.document_id,
@@ -126,7 +119,7 @@ SELECT de.document_id,
        df.value_text,
        mt.similarity
 FROM matched_texts mt
-JOIN doc_embs de ON de.text_hash = mt.text_hash
+JOIN doc_embs de ON de.cache_id = mt.cache_id
 JOIN document_facts df ON df.id = de.document_fact_id
 JOIN documents d ON d.id = de.document_id
 WHERE (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::text[]))
@@ -139,7 +132,7 @@ WHERE (sqlc.narg(sources)::text[] IS NULL OR d.source = ANY(sqlc.narg(sources)::
 
 -- name: SearchFactEmbeddingsForDocuments :many
 WITH matched_texts AS MATERIALIZED (
-    SELECT c.text_hash,
+    SELECT c.id AS cache_id,
            (1.0 - (c.embedding <=> sqlc.arg(query_vector)::halfvec))::float8 AS similarity
     FROM fact_embedding_cache c
     WHERE c.model = sqlc.arg(model)
@@ -160,9 +153,7 @@ matched_embs AS MATERIALIZED (
     FROM matched_texts mt
     JOIN embeddings e
       ON e.target_kind = 'fact'
-     AND e.model = sqlc.arg(model)
-     AND e.dims = sqlc.arg(dims)
-     AND e.text_hash = mt.text_hash
+     AND e.cache_id = mt.cache_id
 ),
 scoped_embs AS MATERIALIZED (
     SELECT me.document_id,
@@ -238,11 +229,8 @@ SELECT e.document_fact_id,
        CASE WHEN (e.model || ':' || e.dims::text || ':' || e.text_hash) IN (SELECT unnest(sqlc.arg(known_keys)::text[]))
             THEN '' ELSE c.embedding::text END AS embedding_text
 FROM embeddings e
-JOIN fact_embedding_cache c
-  ON c.model = e.model
- AND c.dims = e.dims
- AND c.text_hash = e.text_hash
+JOIN fact_embedding_cache c ON c.id = e.cache_id
 WHERE e.target_kind = 'fact'
   AND e.document_fact_id = ANY(sqlc.arg(fact_ids)::bigint[])
-  AND e.text_hash IS NOT NULL
+  AND e.cache_id IS NOT NULL
 ORDER BY e.document_fact_id ASC, e.model ASC;

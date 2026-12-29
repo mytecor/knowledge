@@ -94,13 +94,10 @@ SELECT e.document_fact_id,
        CASE WHEN (e.model || ':' || e.dims::text || ':' || e.text_hash) IN (SELECT unnest($1::text[]))
             THEN '' ELSE c.embedding::text END AS embedding_text
 FROM embeddings e
-JOIN fact_embedding_cache c
-  ON c.model = e.model
- AND c.dims = e.dims
- AND c.text_hash = e.text_hash
+JOIN fact_embedding_cache c ON c.id = e.cache_id
 WHERE e.target_kind = 'fact'
   AND e.document_fact_id = ANY($2::bigint[])
-  AND e.text_hash IS NOT NULL
+  AND e.cache_id IS NOT NULL
 ORDER BY e.document_fact_id ASC, e.model ASC
 `
 
@@ -145,7 +142,7 @@ func (q *Queries) ListFactEmbeddingsByFactIDs(ctx context.Context, arg ListFactE
 
 const searchFactEmbeddings = `-- name: SearchFactEmbeddings :many
 WITH matched_texts AS MATERIALIZED (
-    SELECT c.text_hash,
+    SELECT c.id AS cache_id,
            (1.0 - (c.embedding <=> $3::halfvec))::float8 AS similarity
     FROM fact_embedding_cache c
     WHERE c.model = $4
@@ -163,9 +160,7 @@ best_per_doc AS MATERIALIZED (
     FROM matched_texts mt
     JOIN embeddings e
       ON e.target_kind = 'fact'
-     AND e.model = $4
-     AND e.dims = $5
-     AND e.text_hash = mt.text_hash
+     AND e.cache_id = mt.cache_id
     JOIN document_facts df ON df.id = e.document_fact_id
     WHERE ($7::text[] IS NULL OR df.fact_key = ANY($7::text[]))
       AND ($8::text = '' OR df.fact_key LIKE $8::text || '%')
@@ -245,7 +240,7 @@ func (q *Queries) SearchFactEmbeddings(ctx context.Context, arg SearchFactEmbedd
 
 const searchFactEmbeddings768 = `-- name: SearchFactEmbeddings768 :many
 WITH matched_texts AS MATERIALIZED (
-    SELECT c.text_hash,
+    SELECT c.id AS cache_id,
            (1.0 - (c.embedding::halfvec(768) <=> $3::halfvec(768)))::float8 AS similarity
     FROM fact_embedding_cache c
     WHERE c.model = $4
@@ -263,9 +258,7 @@ best_per_doc AS MATERIALIZED (
     FROM matched_texts mt
     JOIN embeddings e
       ON e.target_kind = 'fact'
-     AND e.model = $4
-     AND e.dims = 768
-     AND e.text_hash = mt.text_hash
+     AND e.cache_id = mt.cache_id
     JOIN document_facts df ON df.id = e.document_fact_id
     WHERE ($6::text[] IS NULL OR df.fact_key = ANY($6::text[]))
       AND ($7::text = '' OR df.fact_key LIKE $7::text || '%')
@@ -343,7 +336,7 @@ func (q *Queries) SearchFactEmbeddings768(ctx context.Context, arg SearchFactEmb
 
 const searchFactEmbeddingsForDocuments = `-- name: SearchFactEmbeddingsForDocuments :many
 WITH matched_texts AS MATERIALIZED (
-    SELECT c.text_hash,
+    SELECT c.id AS cache_id,
            (1.0 - (c.embedding <=> $4::halfvec))::float8 AS similarity
     FROM fact_embedding_cache c
     WHERE c.model = $5
@@ -364,9 +357,7 @@ matched_embs AS MATERIALIZED (
     FROM matched_texts mt
     JOIN embeddings e
       ON e.target_kind = 'fact'
-     AND e.model = $5
-     AND e.dims = $6
-     AND e.text_hash = mt.text_hash
+     AND e.cache_id = mt.cache_id
 ),
 scoped_embs AS MATERIALIZED (
     SELECT me.document_id,
@@ -455,26 +446,23 @@ const searchFactEmbeddingsForSmallCandidates = `-- name: SearchFactEmbeddingsFor
 WITH doc_embs AS MATERIALIZED (
     SELECT e.document_id,
            e.document_fact_id,
-           e.text_hash
+           e.cache_id
     FROM embeddings e
     WHERE e.target_kind = 'fact'
       AND e.model = $5
       AND e.dims = $6
-      AND e.text_hash IS NOT NULL
+      AND e.cache_id IS NOT NULL
       AND e.document_id = ANY($7::text[])
 ),
-unique_hashes AS MATERIALIZED (
-    SELECT DISTINCT text_hash
+unique_caches AS MATERIALIZED (
+    SELECT DISTINCT cache_id
     FROM doc_embs
 ),
 matched_texts AS MATERIALIZED (
-    SELECT c.text_hash,
+    SELECT c.id AS cache_id,
            (1.0 - (c.embedding <=> $8::halfvec))::float8 AS similarity
-    FROM unique_hashes uh
-    JOIN fact_embedding_cache c
-      ON c.model = $5
-     AND c.dims = $6
-     AND c.text_hash = uh.text_hash
+    FROM unique_caches uc
+    JOIN fact_embedding_cache c ON c.id = uc.cache_id
     WHERE (c.embedding <=> $8::halfvec) <= (1.0 - $9::float8)
 )
 SELECT de.document_id,
@@ -484,7 +472,7 @@ SELECT de.document_id,
        df.value_text,
        mt.similarity
 FROM matched_texts mt
-JOIN doc_embs de ON de.text_hash = mt.text_hash
+JOIN doc_embs de ON de.cache_id = mt.cache_id
 JOIN document_facts df ON df.id = de.document_fact_id
 JOIN documents d ON d.id = de.document_id
 WHERE ($1::text[] IS NULL OR d.source = ANY($1::text[]))

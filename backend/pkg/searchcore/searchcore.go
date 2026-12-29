@@ -106,6 +106,13 @@ type Options struct {
 	EmbedderBaseURL  string
 	EmbedderAPIKey   string
 	InteractiveDelay time.Duration
+	// Optional read-path accelerators for search replicas:
+	// EnableVecTextCache caches exact vector-to-fact text_hash lookups in an LRU.
+	// EnablePostingsIndex enables the in-memory CSR postings index (call
+	// Engine.EnablePostingsIndex(ctx) to initialize its schema and warm it).
+	EnableVecTextCache  bool
+	VecTextCacheTTL     time.Duration
+	EnablePostingsIndex bool
 	// Optional custom provider overrides (primarily for testing or custom transports).
 	GLiNER   GLiNERExtractor
 	Embedder FactEmbedder
@@ -177,8 +184,18 @@ func NewEngine(pool *pgxpool.Pool, opts Options) *Engine {
 	if parser != nil || embedder != nil {
 		svc.SetSearchPipeline(parser, embedder)
 	}
+	if opts.EnableVecTextCache {
+		svc.EnableVecTextCache(opts.VecTextCacheTTL)
+	}
 
 	return &Engine{svc: svc}
+}
+
+// EnablePostingsIndex ensures the search_fact_postings projection schema and
+// triggers exist, initializes the in-memory CSR postings index, and warms it
+// asynchronously in the background.
+func (e *Engine) EnablePostingsIndex(ctx context.Context) error {
+	return e.svc.EnablePostingsIndex(ctx)
 }
 
 // Search executes a structured, natural-language, or hybrid client-assisted query.

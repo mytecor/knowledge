@@ -549,24 +549,25 @@ type PlanTrace struct {
 // typed filters, vector similarity, content hash lookup, document/source scoping,
 // and temporal as_of queries.
 type SearchQuery struct {
-	Query              string       `json:"query,omitempty"`
-	ClientHints        *ClientHints `json:"client_hints,omitempty"`
-	Condition          *Condition   `json:"condition,omitempty"`
-	Source             string     `json:"source,omitempty"`
-	Sources            []string   `json:"sources,omitempty"`
-	DocumentIDs        []string   `json:"document_ids,omitempty"`
-	FactKeys           []string   `json:"fact_keys,omitempty"`
-	FactKeyPrefix      string     `json:"fact_key_prefix,omitempty"`
-	AsOf               *time.Time `json:"as_of,omitempty"`
-	IncludeUnknown     bool       `json:"include_unknown,omitempty"`
-	IncludePartial     bool       `json:"include_partial,omitempty"`
-	IDsOnly            bool       `json:"ids_only,omitempty"`
-	NotMode            string     `json:"not_mode,omitempty"` // kleene | exclude
-	MinSimilarity      float64    `json:"min_similarity,omitempty"`
-	NegativeSimilarity float64    `json:"negative_similarity,omitempty"`
-	TopK               int        `json:"top_k,omitempty"`
-	Limit              int        `json:"limit,omitempty"`
-	Offset             int        `json:"offset,omitempty"`
+	Query              string                        `json:"query,omitempty"`
+	ClientHints        *ClientHints                  `json:"client_hints,omitempty"`
+	Condition          *Condition                    `json:"condition,omitempty"`
+	Source             string                        `json:"source,omitempty"`
+	Sources            []string                      `json:"sources,omitempty"`
+	DocumentIDs        []string                      `json:"document_ids,omitempty"`
+	FactKeys           []string                      `json:"fact_keys,omitempty"`
+	FactKeyPrefix      string                        `json:"fact_key_prefix,omitempty"`
+	UnitConversions    map[string]map[string]float64 `json:"unit_conversions,omitempty"`
+	AsOf               *time.Time                    `json:"as_of,omitempty"`
+	IncludeUnknown     bool                          `json:"include_unknown,omitempty"`
+	IncludePartial     bool                          `json:"include_partial,omitempty"`
+	IDsOnly            bool                          `json:"ids_only,omitempty"`
+	NotMode            string                        `json:"not_mode,omitempty"` // kleene | exclude
+	MinSimilarity      float64                       `json:"min_similarity,omitempty"`
+	NegativeSimilarity float64                       `json:"negative_similarity,omitempty"`
+	TopK               int                           `json:"top_k,omitempty"`
+	Limit              int                           `json:"limit,omitempty"`
+	Offset             int                           `json:"offset,omitempty"`
 }
 
 // Condition is a recursive boolean or leaf predicate evaluated per document.
@@ -577,10 +578,11 @@ type Condition struct {
 	Not *Condition   `json:"not,omitempty"`
 
 	// Exact / typed fact leaf
-	FactKey string `json:"fact_key,omitempty"`
-	Op      string `json:"op,omitempty"` // eq, neq, gt, gte, lt, lte, contains, in
-	Value   any    `json:"value,omitempty"`
-	Unit    string `json:"unit,omitempty"`
+	FactKey          string   `json:"fact_key,omitempty"`
+	FallbackFactKeys []string `json:"fallback_fact_keys,omitempty"`
+	Op               string   `json:"op,omitempty"` // eq, neq, gt, gte, lt, lte, contains, in
+	Value            any      `json:"value,omitempty"`
+	Unit             string   `json:"unit,omitempty"`
 
 	// Semantic / vector leaf (pgvector cosine similarity)
 	Vector *VectorPredicate `json:"vector,omitempty"`

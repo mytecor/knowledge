@@ -38,6 +38,9 @@ type Service struct {
 
 	nlFlightMu sync.Mutex
 	nlFlights  map[string]*nlQueryFlight
+
+	vecTextCache *vecTextLRUCache
+	postingsIdx  *memPostingsIndex
 }
 
 type nlQueryFlight struct {
@@ -69,6 +72,29 @@ func (s *Service) SetEmbeddingConfig(model string, dims int32) {
 // against ClientHints.VectorSpace when provided by clients.
 func (s *Service) SetVectorSpace(space string) {
 	s.vectorSpace = strings.TrimSpace(space)
+}
+
+// EnableVecTextCache enables the in-memory LRU cache for exact vector-to-fact
+// text_hash matches across Search requests. Pass ttl <= 0 for the default 5m TTL.
+func (s *Service) EnableVecTextCache(ttl time.Duration) {
+	if ttl <= 0 {
+		ttl = vecTextCacheTTL
+	}
+	s.vecTextCache = newVecTextLRUCache(vecTextCacheCap, vecTextCacheMaxItems, vecTextCacheMaxEntry, ttl)
+}
+
+// EnablePostingsIndex ensures the search_fact_postings projection schema and
+// triggers exist, initializes the in-memory CSR postings index, and warms it
+// asynchronously in the background.
+func (s *Service) EnablePostingsIndex(ctx context.Context) error {
+	if err := EnsurePostingsSchema(ctx, s.pool); err != nil {
+		return err
+	}
+	if s.postingsIdx == nil {
+		s.postingsIdx = newMemPostingsIndex(s.pool)
+	}
+	s.postingsIdx.WarmAsync(ctx)
+	return nil
 }
 
 // SetSearchPipeline wires the natural-language query parser (GLiNER2.5) and

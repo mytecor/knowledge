@@ -114,6 +114,7 @@ type Embedding struct {
 	Embedding      pgvector.Vector    `json:"embedding"`
 	CreatedAt      pgtype.Timestamptz `json:"created_at"`
 	TextHash       pgtype.Text        `json:"text_hash"`
+	CacheID        pgtype.Int8        `json:"cache_id"`
 }
 
 type ExtractionBatch struct {
@@ -181,6 +182,7 @@ type FactEmbeddingCache struct {
 	TextHash  string             `json:"text_hash"`
 	Embedding interface{}        `json:"embedding"`
 	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	ID        pgtype.Int8        `json:"id"`
 }
 
 type FactEvidence struct {

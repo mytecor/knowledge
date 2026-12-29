@@ -31,7 +31,9 @@ SELECT c.model, c.dims, c.text_hash,
        CASE WHEN sqlc.arg(with_vectors)::boolean THEN c.embedding::text ELSE '' END AS embedding_text
 FROM fact_embedding_cache c
 JOIN (
-    SELECT DISTINCT e.model, e.dims, e.text_hash
+    SELECT DISTINCT e.cache_id
     FROM embeddings e
-    WHERE e.document_id = ANY(sqlc.arg(document_ids)::text[]) AND e.target_kind = 'fact'
-) AS requested USING (model, dims, text_hash);
+    WHERE e.document_id = ANY(sqlc.arg(document_ids)::text[])
+      AND e.target_kind = 'fact'
+      AND e.cache_id IS NOT NULL
+) AS requested ON requested.cache_id = c.id;

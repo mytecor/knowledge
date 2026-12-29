@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // Subscription defines a compiled continuous-query / saved-search subscription
@@ -32,6 +33,7 @@ type SubscriptionMatch struct {
 
 type compiledSub struct {
 	sub     Subscription
+	cond    *Condition
 	sources map[string]struct{}
 	notMode string
 }
@@ -40,15 +42,99 @@ type compiledSub struct {
 // precomputed fact vectors) against registered Subscriptions in memory with
 // zero database queries and zero ML calls.
 type Percolator struct {
-	mu   sync.RWMutex
+	mu   sync.Mutex
 	subs map[string]compiledSub
+	snap atomic.Pointer[[]compiledSub]
 }
 
 // NewPercolator creates an empty thread-safe Percolator.
 func NewPercolator() *Percolator {
-	return &Percolator{
+	p := &Percolator{
 		subs: make(map[string]compiledSub),
 	}
+	empty := []compiledSub{}
+	p.snap.Store(&empty)
+	return p
+}
+
+func (p *Percolator) rebuildSnapshotLocked() {
+	list := make([]compiledSub, 0, len(p.subs))
+	for _, cs := range p.subs {
+		list = append(list, cs)
+	}
+	p.snap.Store(&list)
+}
+
+func optimizePercolatorCondition(c *Condition) *Condition {
+	if c == nil {
+		return nil
+	}
+	if len(c.And) > 0 {
+		children := make([]*Condition, len(c.And))
+		for i, ch := range c.And {
+			children[i] = optimizePercolatorCondition(ch)
+		}
+		sort.SliceStable(children, func(i, j int) bool {
+			return percolatorCondCost(children[i]) < percolatorCondCost(children[j])
+		})
+		return &Condition{And: children}
+	}
+	if len(c.Or) > 0 {
+		children := make([]*Condition, len(c.Or))
+		for i, ch := range c.Or {
+			children[i] = optimizePercolatorCondition(ch)
+		}
+		return &Condition{Or: children}
+	}
+	if c.Not != nil {
+		return &Condition{Not: optimizePercolatorCondition(c.Not)}
+	}
+	return c
+}
+
+func percolatorCondCost(c *Condition) int {
+	if c == nil {
+		return 0
+	}
+	if c.Vector != nil {
+		return 3
+	}
+	if c.Not != nil {
+		if percolatorContainsVector(c.Not) {
+			return 4
+		}
+		return 2
+	}
+	if len(c.And) > 0 || len(c.Or) > 0 {
+		if percolatorContainsVector(c) {
+			return 3
+		}
+		return 2
+	}
+	return 1 // cheap exact FactKey leaf
+}
+
+func percolatorContainsVector(c *Condition) bool {
+	if c == nil {
+		return false
+	}
+	if c.Vector != nil {
+		return true
+	}
+	if c.Not != nil {
+		return percolatorContainsVector(c.Not)
+	}
+	for _, ch := range c.And {
+		if percolatorContainsVector(ch) {
+			return true
+		}
+	}
+	for _, ch := range c.Or {
+		if percolatorContainsVector(ch) {
+			return true
+		}
+	}
+	return false
 }
 
 // Upsert registers or replaces a Subscription by ID.
@@ -75,8 +161,11 @@ func (p *Percolator) Upsert(sub Subscription) error {
 		}
 	}
 
+	optCond := optimizePercolatorCondition(sub.Condition)
+
 	p.mu.Lock()
-	p.subs[id] = compiledSub{sub: sub, sources: srcSet, notMode: notMode}
+	p.subs[id] = compiledSub{sub: sub, cond: optCond, sources: srcSet, notMode: notMode}
+	p.rebuildSnapshotLocked()
 	p.mu.Unlock()
 	return nil
 }
@@ -85,14 +174,22 @@ func (p *Percolator) Upsert(sub Subscription) error {
 func (p *Percolator) Delete(id string) {
 	p.mu.Lock()
 	delete(p.subs, strings.TrimSpace(id))
+	p.rebuildSnapshotLocked()
 	p.mu.Unlock()
 }
 
 // Count returns the number of active subscriptions.
 func (p *Percolator) Count() int {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return len(p.subs)
+	if s := p.snap.Load(); s != nil {
+		return len(*s)
+	}
+	return 0
+}
+
+type docEvalCtx struct {
+	facts      []FactView
+	factsByKey map[string][]FactView
+	vectors    map[string][]float32
 }
 
 // MatchDocument evaluates all active subscriptions against a single active DocumentSnapshot.
@@ -102,19 +199,25 @@ func (p *Percolator) MatchDocument(snap DocumentSnapshot, vectors map[string][]f
 		return nil
 	}
 
+	subsPtr := p.snap.Load()
+	if subsPtr == nil || len(*subsPtr) == 0 {
+		return nil
+	}
+	subs := *subsPtr
+
 	activeFacts := make([]FactView, 0, len(snap.Facts))
+	factsByKey := make(map[string][]FactView, len(snap.Facts))
 	for _, f := range snap.Facts {
 		if f.ValidTo == nil {
 			activeFacts = append(activeFacts, f)
+			factsByKey[f.FactKey] = append(factsByKey[f.FactKey], f)
 		}
 	}
-
-	p.mu.RLock()
-	subs := make([]compiledSub, 0, len(p.subs))
-	for _, cs := range p.subs {
-		subs = append(subs, cs)
+	dctx := &docEvalCtx{
+		facts:      activeFacts,
+		factsByKey: factsByKey,
+		vectors:    vectors,
 	}
-	p.mu.RUnlock()
 
 	var matches []SubscriptionMatch
 	for _, cs := range subs {
@@ -123,7 +226,7 @@ func (p *Percolator) MatchDocument(snap DocumentSnapshot, vectors map[string][]f
 				continue
 			}
 		}
-		if cs.sub.Condition == nil {
+		if cs.cond == nil {
 			matches = append(matches, SubscriptionMatch{
 				SubscriptionID: cs.sub.ID,
 				DocumentID:     snap.DocumentID,
@@ -132,7 +235,7 @@ func (p *Percolator) MatchDocument(snap DocumentSnapshot, vectors map[string][]f
 			})
 			continue
 		}
-		out := evalDocCondition(cs.sub.Condition, activeFacts, vectors, cs.notMode)
+		out := evalDocCondition(cs.cond, dctx, cs.notMode)
 		switch out.state {
 		case MatchMatched:
 			matches = append(matches, SubscriptionMatch{
@@ -171,29 +274,29 @@ type docEvalOutcome struct {
 	matches         []MatchedEvidence
 }
 
-func evalDocCondition(c *Condition, facts []FactView, vectors map[string][]float32, notMode string) docEvalOutcome {
+func evalDocCondition(c *Condition, dctx *docEvalCtx, notMode string) docEvalOutcome {
 	if c == nil {
 		return docEvalOutcome{state: MatchMatched, score: 1.0}
 	}
 	if len(c.And) > 0 {
-		return evalDocAnd(c.And, facts, vectors, notMode)
+		return evalDocAnd(c.And, dctx, notMode)
 	}
 	if len(c.Or) > 0 {
-		return evalDocOr(c.Or, facts, vectors, notMode)
+		return evalDocOr(c.Or, dctx, notMode)
 	}
 	if c.Not != nil {
-		return evalDocNot(c.Not, facts, vectors, notMode)
+		return evalDocNot(c.Not, dctx, notMode)
 	}
 	if c.Vector != nil {
-		return evalDocVector(c.Vector, facts, vectors)
+		return evalDocVector(c.Vector, dctx.facts, dctx.vectors)
 	}
 	if strings.TrimSpace(c.FactKey) != "" {
-		return evalDocTypedFact(c, facts)
+		return evalDocTypedFact(c, dctx.factsByKey)
 	}
 	return docEvalOutcome{state: MatchUnknown}
 }
 
-func evalDocAnd(children []*Condition, facts []FactView, vectors map[string][]float32, notMode string) docEvalOutcome {
+func evalDocAnd(children []*Condition, dctx *docEvalCtx, notMode string) docEvalOutcome {
 	state := MatchMatched
 	var scoreSum float64
 	scoreCount := 0
@@ -201,15 +304,16 @@ func evalDocAnd(children []*Condition, facts []FactView, vectors map[string][]fl
 	var allMatches []MatchedEvidence
 
 	for _, ch := range children {
-		out := evalDocCondition(ch, facts, vectors, notMode)
+		out := evalDocCondition(ch, dctx, notMode)
+		if out.state == MatchNotMatched {
+			// Short-circuit: in Kleene K3, false AND anything is always false.
+			return docEvalOutcome{state: MatchNotMatched}
+		}
 		allMatches = append(allMatches, out.matches...)
 		posMatches += out.positiveMatches
 		if out.state == MatchMatched {
 			scoreSum += out.score
 			scoreCount++
-		}
-		if out.state == MatchNotMatched {
-			state = MatchNotMatched
 		} else if out.state == MatchUnknown && state == MatchMatched {
 			state = MatchUnknown
 		}
@@ -227,14 +331,14 @@ func evalDocAnd(children []*Condition, facts []FactView, vectors map[string][]fl
 	}
 }
 
-func evalDocOr(children []*Condition, facts []FactView, vectors map[string][]float32, notMode string) docEvalOutcome {
+func evalDocOr(children []*Condition, dctx *docEvalCtx, notMode string) docEvalOutcome {
 	state := MatchNotMatched
 	bestScore := 0.0
 	posMatches := 0
 	var allMatches []MatchedEvidence
 
 	for _, ch := range children {
-		out := evalDocCondition(ch, facts, vectors, notMode)
+		out := evalDocCondition(ch, dctx, notMode)
 		if out.state == MatchMatched {
 			state = MatchMatched
 			if out.score > bestScore {
@@ -254,8 +358,8 @@ func evalDocOr(children []*Condition, facts []FactView, vectors map[string][]flo
 	}
 }
 
-func evalDocNot(child *Condition, facts []FactView, vectors map[string][]float32, notMode string) docEvalOutcome {
-	out := evalDocCondition(child, facts, vectors, notMode)
+func evalDocNot(child *Condition, dctx *docEvalCtx, notMode string) docEvalOutcome {
+	out := evalDocCondition(child, dctx, notMode)
 	switch out.state {
 	case MatchMatched:
 		for i := range out.matches {
@@ -363,18 +467,17 @@ func evalDocVector(pred *VectorPredicate, facts []FactView, vectors map[string][
 	return docEvalOutcome{state: MatchUnknown}
 }
 
-func evalDocTypedFact(c *Condition, facts []FactView) docEvalOutcome {
+func evalDocTypedFact(c *Condition, factsByKey map[string][]FactView) docEvalOutcome {
 	key := strings.TrimSpace(c.FactKey)
 	op := strings.ToLower(strings.TrimSpace(c.Op))
 	if op == "" {
 		op = "eq"
 	}
-	sawKey := false
-	for _, f := range facts {
-		if f.FactKey != key {
-			continue
-		}
-		sawKey = true
+	keyFacts := factsByKey[key]
+	if len(keyFacts) == 0 {
+		return docEvalOutcome{state: MatchUnknown}
+	}
+	for _, f := range keyFacts {
 		if c.Unit != "" && (f.ValueUnit == nil || !strings.EqualFold(*f.ValueUnit, c.Unit)) {
 			continue
 		}
@@ -402,10 +505,7 @@ func evalDocTypedFact(c *Condition, facts []FactView) docEvalOutcome {
 			}
 		}
 	}
-	if sawKey {
-		return docEvalOutcome{state: MatchNotMatched}
-	}
-	return docEvalOutcome{state: MatchUnknown}
+	return docEvalOutcome{state: MatchNotMatched}
 }
 
 func matchFactOp(f FactView, op string, target any) bool {
