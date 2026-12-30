@@ -186,11 +186,13 @@ func EnsurePostingsSchema(ctx context.Context, pool *pgxpool.Pool) error {
 		BEGIN
 			IF TG_OP = 'DELETE' THEN
 				DELETE FROM search_fact_postings WHERE document_fact_id = OLD.id;
+				INSERT INTO search_postings_changelog (document_id) VALUES (OLD.document_id);
 				RETURN OLD;
 			END IF;
 
 			IF NEW.valid_to IS NOT NULL THEN
 				DELETE FROM search_fact_postings WHERE document_fact_id = NEW.id;
+				INSERT INTO search_postings_changelog (document_id) VALUES (NEW.document_id);
 				RETURN NEW;
 			END IF;
 
@@ -209,12 +211,22 @@ func EnsurePostingsSchema(ctx context.Context, pool *pgxpool.Pool) error {
 				    document_id = EXCLUDED.document_id,
 				    fact_key = EXCLUDED.fact_key,
 				    is_negative = EXCLUDED.is_negative;
-			ELSIF TG_OP = 'UPDATE' AND (OLD.fact_key IS DISTINCT FROM NEW.fact_key OR OLD.polarity IS DISTINCT FROM NEW.polarity OR OLD.document_id IS DISTINCT FROM NEW.document_id) THEN
+				INSERT INTO search_postings_changelog (document_id) VALUES (NEW.document_id);
+			ELSIF TG_OP = 'UPDATE' AND (
+				OLD.fact_key IS DISTINCT FROM NEW.fact_key OR
+				OLD.polarity IS DISTINCT FROM NEW.polarity OR
+				OLD.document_id IS DISTINCT FROM NEW.document_id OR
+				OLD.value_num IS DISTINCT FROM NEW.value_num OR
+				OLD.value_text IS DISTINCT FROM NEW.value_text OR
+				OLD.value_bool IS DISTINCT FROM NEW.value_bool OR
+				OLD.value_unit IS DISTINCT FROM NEW.value_unit
+			) THEN
 				UPDATE search_fact_postings
 				SET document_id = NEW.document_id,
 				    fact_key = NEW.fact_key,
 				    is_negative = (NEW.polarity = 'negative')
 				WHERE document_fact_id = NEW.id;
+				INSERT INTO search_postings_changelog (document_id) VALUES (NEW.document_id);
 			END IF;
 
 			RETURN NEW;
