@@ -412,7 +412,11 @@ func (r *OpenNumericResolver) Resolve(ctx context.Context, keys []IndexedFactKey
 	if bestSim >= minSim {
 		cutoff := math.Max(minSim, bestSim-r.cfg.SelfCompetingDelta)
 		seenKey := make(map[string]struct{})
-		var matches []OpenKeyMatch
+		type matchedCand struct {
+			match    OpenKeyMatch
+			docCount int
+		}
+		var matched []matchedCand
 		for _, sc := range scoredList {
 			if sc.sim < cutoff {
 				break
@@ -421,14 +425,46 @@ func (r *OpenNumericResolver) Resolve(ctx context.Context, keys []IndexedFactKey
 				continue
 			}
 			seenKey[sc.c.entry.raw.FactKey] = struct{}{}
-			matches = append(matches, OpenKeyMatch{
-				FactKey:    sc.c.entry.raw.FactKey,
-				StoredUnit: sc.c.entry.raw.Unit,
-				Scale:      sc.c.scale,
-				Similarity: sc.sim,
+			matched = append(matched, matchedCand{
+				match: OpenKeyMatch{
+					FactKey:    sc.c.entry.raw.FactKey,
+					StoredUnit: sc.c.entry.raw.Unit,
+					Scale:      sc.c.scale,
+					Similarity: sc.sim,
+				},
+				docCount: sc.c.entry.raw.DocCount,
 			})
 		}
-		if len(matches) > 0 {
+		// If a min_<stem> / max_<stem> interval bound pair both tied within
+		// SelfCompetingDelta, OR-ing them is logically unsound (an upper bound
+		// max_X >= v would satisfy offers whose lower bound min_X > v). Keep
+		// the more prevalent bound key by DocCount.
+		if len(matched) > 1 {
+			bestByStem := make(map[string]int, len(matched))
+			for i, mc := range matched {
+				stem, ok := boundPairStem(mc.match.FactKey)
+				if !ok {
+					continue
+				}
+				prevIdx, exists := bestByStem[stem]
+				if !exists || mc.docCount > matched[prevIdx].docCount {
+					bestByStem[stem] = i
+				}
+			}
+			filtered := matched[:0]
+			for i, mc := range matched {
+				if stem, ok := boundPairStem(mc.match.FactKey); ok && bestByStem[stem] != i {
+					continue
+				}
+				filtered = append(filtered, mc)
+			}
+			matched = filtered
+		}
+		if len(matched) > 0 {
+			matches := make([]OpenKeyMatch, len(matched))
+			for i, mc := range matched {
+				matches[i] = mc.match
+			}
 			dec.Method = "embedding"
 			dec.Matches = matches
 			return buildOpenNumericCondition(matches, q), dec, nil
@@ -476,6 +512,16 @@ func (r *OpenNumericResolver) dominantByDocCount(cands []openCand) (openCand, bo
 func isLowerBoundFactKey(key string) bool {
 	k := strings.ToLower(strings.TrimSpace(key))
 	return strings.HasPrefix(k, "min_") || strings.HasPrefix(k, "minimum_")
+}
+
+func boundPairStem(key string) (string, bool) {
+	k := strings.ToLower(strings.TrimSpace(key))
+	for _, prefix := range []string{"min_", "max_", "minimum_", "maximum_"} {
+		if strings.HasPrefix(k, prefix) && len(k) > len(prefix) {
+			return k[len(prefix):], true
+		}
+	}
+	return "", false
 }
 
 func buildOpenNumericCondition(matches []OpenKeyMatch, q OpenNumericQuery) *Condition {

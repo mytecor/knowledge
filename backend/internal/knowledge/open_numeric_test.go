@@ -103,6 +103,29 @@ func TestOpenNumericResolverAndIntervals(t *testing.T) {
 		t.Fatalf("expected min_rental_months <= 1, got %+v err=%v", cond, err)
 	}
 
+	// Bound-pair tie-break: when min_<stem> and max_<stem> both match within
+	// SelfCompetingDelta, pick the prevalent bound key instead of OR-ing them.
+	boundEmb := &mapTestEmbedder{vecs: map[string][]float32{
+		"min rental months": {0.99, 0.14, 0, 0},
+		"max rental months": {0.995, 0.10, 0, 0},
+		"deposit":           {0.50, 0.86, 0, 0},
+		"payment term":      {0.45, 0.89, 0, 0},
+		"месяца":            {1, 0, 0, 0},
+	}}
+	boundResolver := NewOpenNumericResolver(boundEmb, "embedding", 4, OpenResolverConfig{})
+	boundKeys := []IndexedFactKey{
+		{FactKey: "min_rental_months", Unit: "months", DocCount: 8000},
+		{FactKey: "max_rental_months", Unit: "months", DocCount: 120},
+		{FactKey: "deposit", Unit: "months", DocCount: 7500},
+		{FactKey: "payment_term", Unit: "months", DocCount: 6000},
+	}
+	cond, _, err = boundResolver.Resolve(ctx, boundKeys, OpenNumericQuery{
+		Fact: "месяца", Op: "ge", Value: 1, Unit: "month",
+	})
+	if err != nil || cond == nil || cond.FactKey != "min_rental_months" || cond.Op != "lte" || cond.Value != float64(1) {
+		t.Fatalf("expected min_rental_months <= 1 (not OR with max_rental_months), got %+v err=%v", cond, err)
+	}
+
 	// Open categorical resolution: high-confidence category wins with compound sibling;
 	// non-categorical amenity cleanly falls back to nil (VectorPredicate).
 	catEmb := &mapTestEmbedder{vecs: map[string][]float32{
