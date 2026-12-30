@@ -116,6 +116,8 @@ func newMemPostingsIndex(pool *pgxpool.Pool) *memPostingsIndex {
 	return &memPostingsIndex{pool: pool}
 }
 
+const currentPostingsSchemaVersion = "postings_schema_v2"
+
 // EnsurePostingsSchema idempotently creates the search_fact_postings and
 // search_postings_changelog tables, maintenance triggers, and runs a one-time
 // backfill for active fact embeddings.
@@ -123,6 +125,28 @@ func EnsurePostingsSchema(ctx context.Context, pool *pgxpool.Pool) error {
 	if pool == nil {
 		return nil
 	}
+	// Fast path: skip trigger/table DDL once the current postings schema version
+	// and initial backfill are recorded, so Blue-Green slot startups never take
+	// ACCESS EXCLUSIVE locks on embeddings, document_facts, search_fact_postings,
+	// or documents while a live slot is serving traffic.
+	var stateTableExists bool
+	if err := pool.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM information_schema.tables
+			WHERE table_schema = current_schema()
+			  AND table_name = 'search_schema_state'
+		)
+	`).Scan(&stateTableExists); err == nil && stateTableExists {
+		var appliedCount int
+		if err := pool.QueryRow(ctx, `
+			SELECT count(*)::int
+			FROM search_schema_state
+			WHERE key IN ($1, 'fact_postings_backfilled_v1')
+		`, currentPostingsSchemaVersion).Scan(&appliedCount); err == nil && appliedCount == 2 {
+			return nil
+		}
+	}
+
 	const ddl = `
 		CREATE TABLE IF NOT EXISTS search_schema_state (
 			key TEXT PRIMARY KEY,
@@ -334,6 +358,9 @@ func EnsurePostingsSchema(ctx context.Context, pool *pgxpool.Pool) error {
 				INSERT INTO search_schema_state (key) VALUES ('fact_postings_backfilled_v1')
 				ON CONFLICT (key) DO NOTHING;
 			END IF;
+
+			INSERT INTO search_schema_state (key) VALUES ('` + currentPostingsSchemaVersion + `')
+			ON CONFLICT (key) DO NOTHING;
 		END
 		$bf$;
 	`

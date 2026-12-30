@@ -79,6 +79,13 @@ func MigrateUp(ctx context.Context, dbURL string) (int, error) {
 	return len(results), err
 }
 
+// EnsurePostingsSchema ensures the search_fact_postings projection schema, triggers,
+// and one-time backfill are applied. Once recorded in search_schema_state, subsequent
+// calls return immediately without taking DDL locks.
+func EnsurePostingsSchema(ctx context.Context, pool *pgxpool.Pool) error {
+	return knowledge.EnsurePostingsSchema(ctx, pool)
+}
+
 const (
 	NotModeKleene  = knowledge.NotModeKleene
 	NotModeExclude = knowledge.NotModeExclude
